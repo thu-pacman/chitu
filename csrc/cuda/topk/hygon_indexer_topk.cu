@@ -843,18 +843,20 @@ __launch_bounds__(kThreads) void hygon_indexer_topk_float_wide_coarse(
     __shared__ uint32_t prefix;
     __shared__ uint32_t prefix_mask;
     if (tid == 0) {
-        prefix = 0;
-        prefix_mask = 0;
-        exact_strict_count = 0;
+        // [coarse 10 bits][       22 zeros       ]
+        prefix = static_cast<uint32_t>(selected_coarse) << remaining_low_bits;
+        // [11111111111111][       22 zeros       ]
+        prefix_mask = ~0u << remaining_low_bits;
+        exact_strict_count = coarse_strict_count;
     }
     __syncthreads();
 #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         if (tid < kRadix) {
             histogram[tid] = 0;
         }
         __syncthreads();
-        const auto shift = 24 - pass * 8;
+        const auto shift = 16 - pass * 8;
         const auto current_prefix = prefix;
         const auto current_mask = prefix_mask;
         for (int index = tid; index < length; index += kThreads) {

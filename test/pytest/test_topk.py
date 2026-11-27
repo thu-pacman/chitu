@@ -92,6 +92,30 @@ def test_topk_indices(
         ), f"indices mismatch when {i=}, {lengths[i].item()=}, {k=}, {dim=}"
 
 
+@pytest.mark.parametrize("width", [4096, 8192])
+def test_hygon_topk_refines_overflowing_float_bin(width):
+    if not is_hygon() or not has_hygon_indexer_topk:
+        pytest.skip("Hygon indexer TopK binding is required")
+
+    # The selected bin contains more indices than fit in the candidate buffer.
+    # Keep some strictly larger keys and put the maximum outside the valid row.
+    scores = torch.linspace(-1.001, -1.0001, width, device="cuda").view(1, -1)
+    scores[0, 20:120] = 1
+    scores[0, 0] = 2
+    start, length = 7, width - 16
+    indices = topk_indices(
+        scores,
+        2048,
+        lengths=torch.tensor([length], dtype=torch.int32, device="cuda"),
+        row_starts=torch.tensor([start], dtype=torch.int32, device="cuda"),
+        impl="hygon_indexer",
+    )[0].long()
+    assert indices.unique().numel() == indices.numel()
+    assert ((0 <= indices) & (indices < length)).all()
+    row = scores[0, start : start + length]
+    assert torch.equal(row[indices].sort().values, row.topk(2048).values.sort().values)
+
+
 @pytest.mark.parametrize("bs", [1, 64])
 @pytest.mark.parametrize("dim", [3072, 8192])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
