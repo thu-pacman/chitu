@@ -733,14 +733,12 @@ downgrades the draft to the per-step path, with a warning.
 
 ### Argument `infer.max_top_k_samples`
 
-Fixed candidate width for MTP draft proposals. Positive request top_k values
-above this width are clipped to it. Requests with top_k=-1 or 0 still use
-the full vocabulary for target sampling (top_p still applies); their draft
-proposal may be narrower. Verification uses the actual stored proposal
-probabilities, so different proposal and target widths remain correct.
+Fixed candidate width for MTP draft proposals and upper bound for request
+top_k. Zero selects 1, negative values select this limit, and larger
+positive values are clipped to it.
 
 The fixed draft width lets mtp_draft_single_graph capture one graph per
-batch size. A full-vocabulary target can require more memory and compute.
+batch size.
 
 Acceptable values: A positive integer.
 

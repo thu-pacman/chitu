@@ -21,8 +21,10 @@ from chitu.optdep import triton, torch_npu, chitu_backend
 
 has_triton_impl = bool(triton) and has_accelerator()
 
+
 if has_triton_impl:
     from chitu.ops.triton_ops import apply_frequency_penalty_triton
+    from chitu.ops.triton_ops.sampling import mtp_acceptance_triton, mtp_resample_triton
 
 
 @make_op_dispatcher
@@ -214,7 +216,7 @@ def apply_bitmask(logits: torch.Tensor, bitmask: torch.Tensor, indices: list[int
 
 def filter_logits_top_k_top_p(
     logits: torch.Tensor,
-    top_ks: torch.Tensor,
+    top_ks: torch.Tensor | None,
     top_ps: torch.Tensor,
     max_top_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -236,12 +238,8 @@ def filter_logits_top_k_top_p(
     and the residual are off by ``sum(p) / sum(q)`` and the output drifts from
     the target.
 
-    Precondition: every entry of `top_ks` must be >= 1. A non-positive k (the
-    OpenAI-compatible `top_k = -1`, "disable top-k") would make step 2's bound
-    `arange >= top_k` mask the whole row to -inf, i.e. produce an all-zero
-    distribution instead of an unrestricted one. Callers resolve "disabled" to
-    the vocabulary size on the host -- `SampleParams.resolved_top_k` -- so this
-    stays free of an extra per-step device op on the decode critical path.
+    Precondition: every entry of `top_ks` must be >= 1. A non-positive k would
+    mask the whole row to -inf. `SampleParams` normalizes request values on the host.
 
     Returns:
         filtered_probs: (N, max_top_k)  renormalized filtered probabilities
@@ -255,10 +253,11 @@ def filter_logits_top_k_top_p(
         max_top_k = vocab_size
 
     logits, token_ids = torch.topk(logits, k=max_top_k, dim=-1)  # reduce calculation
-    topk_mask = (
-        torch.arange(max_top_k, device=logits.device)[None, :] >= top_ks[:, None]
-    )
-    logits[topk_mask] = float("-inf")
+    if top_ks is not None:
+        topk_mask = (
+            torch.arange(max_top_k, device=logits.device)[None, :] >= top_ks[:, None]
+        )
+        logits[topk_mask] = float("-inf")
     # topp is applied on filtered probs by topk
 
     probs = torch.softmax(logits, dim=-1)
@@ -302,7 +301,7 @@ def gumbel_max_sample(
 
 def top_k_top_p_min_p_sampling_from_logits(
     logits: torch.Tensor,
-    top_ks: torch.Tensor,
+    top_ks: torch.Tensor | None,
     top_ps: torch.Tensor,
     max_top_k: int | None = None,
 ):
@@ -334,6 +333,7 @@ def _sparse_lookup(
     return (probs.unsqueeze(1) * matches).sum(-1)
 
 
+@make_op_dispatcher
 def compute_mtp_acceptance(
     q_probs: torch.Tensor,
     q_token_ids: torch.Tensor,
@@ -342,6 +342,7 @@ def compute_mtp_acceptance(
     draft_tokens: torch.Tensor,
     exact_match: torch.Tensor,
     greedy_mask: torch.Tensor,
+    impl: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute per-depth acceptance for MTP rejection sampling.
 
@@ -369,6 +370,43 @@ def compute_mtp_acceptance(
         accepted:       (bs, n_drafts) bool  per-depth acceptance
         accept_indices: (bs,) long            first rejected depth, or n_drafts if all accepted
     """
+    raise NotImplementedError
+
+
+@compute_mtp_acceptance.register_auto
+def _auto_compute_mtp_acceptance(
+    q_probs, q_token_ids, p_probs, p_token_ids, draft_tokens, exact_match, greedy_mask
+):
+    if (
+        has_triton_impl
+        and q_probs.is_cuda
+        and q_probs.dtype == p_probs.dtype == torch.float32
+    ):
+        return "triton"
+    return "torch"
+
+
+@compute_mtp_acceptance.register("triton", available=has_triton_impl)
+def _compute_mtp_acceptance_triton(
+    q_probs, q_token_ids, p_probs, p_token_ids, draft_tokens, exact_match, greedy_mask
+):
+    bs, n_drafts = draft_tokens.shape
+    return mtp_acceptance_triton(
+        q_probs,
+        q_token_ids,
+        p_probs,
+        p_token_ids,
+        draft_tokens,
+        exact_match,
+        greedy_mask,
+        torch.rand(bs, n_drafts, device=q_probs.device),
+    )
+
+
+@compute_mtp_acceptance.register("torch")
+def _compute_mtp_acceptance_torch(
+    q_probs, q_token_ids, p_probs, p_token_ids, draft_tokens, exact_match, greedy_mask
+):
     bs, n_drafts = draft_tokens.shape
     mtp_size = n_drafts + 1
 
@@ -397,6 +435,7 @@ def compute_mtp_acceptance(
     return accepted, accept_indices
 
 
+@make_op_dispatcher
 def resample_mtp_rejected(
     tokens: torch.Tensor,
     q_all_probs: torch.Tensor,
@@ -407,6 +446,7 @@ def resample_mtp_rejected(
     accept_indices: torch.Tensor,
     greedy_mask: torch.Tensor,
     mtp_size: int,
+    impl: str = "auto",
 ) -> torch.Tensor:
     """Resample rejected positions and finalize accepted positions for MTP.
 
@@ -441,6 +481,76 @@ def resample_mtp_rejected(
     Returns:
         tokens: (bs, mtp_size)  updated token ids
     """
+    raise NotImplementedError
+
+
+@resample_mtp_rejected.register_auto
+def _auto_resample_mtp_rejected(
+    tokens,
+    q_all_probs,
+    q_all_token_ids,
+    p_probs,
+    p_token_ids,
+    draft_tokens,
+    accept_indices,
+    greedy_mask,
+    mtp_size,
+):
+    if (
+        has_triton_impl
+        and q_all_probs.is_cuda
+        and q_all_probs.is_contiguous()
+        and q_all_probs.dtype == p_probs.dtype == torch.float32
+    ):
+        return "triton"
+    return "torch"
+
+
+@resample_mtp_rejected.register("triton", available=has_triton_impl)
+def _resample_mtp_rejected_triton(
+    tokens,
+    q_all_probs,
+    q_all_token_ids,
+    p_probs,
+    p_token_ids,
+    draft_tokens,
+    accept_indices,
+    greedy_mask,
+    mtp_size,
+):
+    bs = tokens.shape[0]
+    n_drafts = mtp_size - 1
+    K = q_all_probs.shape[-1]
+
+    def noise():
+        return q_all_probs.new_empty((bs * n_drafts, K)).exponential_()
+
+    return mtp_resample_triton(
+        tokens,
+        q_all_probs,
+        q_all_token_ids,
+        p_probs,
+        p_token_ids,
+        draft_tokens,
+        accept_indices,
+        greedy_mask,
+        noise(),
+        noise(),
+    )
+
+
+@resample_mtp_rejected.register("torch")
+def _resample_mtp_rejected_torch(
+    tokens,
+    q_all_probs,
+    q_all_token_ids,
+    p_probs,
+    p_token_ids,
+    draft_tokens,
+    accept_indices,
+    greedy_mask,
+    mtp_size,
+):
     bs = tokens.shape[0]
     n_drafts = mtp_size - 1
     K = q_all_probs.shape[-1]
