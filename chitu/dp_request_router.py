@@ -271,7 +271,9 @@ class LoadBalancer(RoutePolicy):
         )
 
         # router maintains its own state to comupte load score
-        self.router_reservations: dict[str, RouterLoadReservation] = {}
+        self.router_reservations: OrderedDict[str, RouterLoadReservation] = (
+            OrderedDict()
+        )
         self.router_running_requests: dict[int, int] = defaultdict(int)
         self.router_pending_tokens: dict[int, int] = defaultdict(int)
         self.router_reservation_timeout_s = max(
@@ -319,13 +321,14 @@ class LoadBalancer(RoutePolicy):
         self._reap_stale_router_reservations()
 
     def _reap_stale_router_reservations(self) -> None:
-        """Clean haning requests that never finish"""
+        """Release timed-out reservations in monotonic insertion order."""
         if self.router_reservation_timeout_s == 0:
             return
         deadline = time.monotonic() - self.router_reservation_timeout_s
-        for request_id, reservation in list(self.router_reservations.items()):
+        while self.router_reservations:
+            request_id, reservation = next(iter(self.router_reservations.items()))
             if reservation.reserved_at > deadline:
-                continue
+                break
             logger.warning(
                 "[REQUEST_ROUTER] expiring stale router load reservation, "
                 f"request_id={request_id}, local_instance_id={reservation.local_instance_id}, "

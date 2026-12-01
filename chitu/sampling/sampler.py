@@ -4,7 +4,7 @@
 
 import logging
 from typing import Optional
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import torch
 import xgrammar
 from xgrammar import GrammarMatcher, allocate_token_bitmask
@@ -206,9 +206,10 @@ class Sampler:
         assert args is not None  # "not initialized yet" is the only `None` case
         self.mtp_size = args.infer.mtp_size
 
-        # Fixed draft proposal width, also the cap for positive request top-k.
-        # Disabled top-k keeps a full-vocabulary target distribution; its draft
-        # proposal may be narrower without changing rejection sampling's target.
+        # Fixed candidate width for MTP draft proposals. The request's target
+        # distribution keeps its SampleParams semantics, even when its width
+        # differs from the proposal width. Verification uses the actual proposal
+        # probabilities, so this does not change the rejection-sampling target.
         self.max_top_k_samples = max(
             int(getattr(args.infer, "max_top_k_samples", 50)), 1
         )
@@ -262,10 +263,6 @@ class Sampler:
         self.all_greedy = all(s.sample_params.is_greedy for s in states)
         # The captured draft consumes these tensors even for all-greedy
         # batches. Keep the greedy mask available to the graph input path.
-        # `resolved_top_k` turns the "top-k disabled" sentinel (`top_k <= 0`,
-        # the documented `top_k: -1`) into the full vocabulary. Passing the raw
-        # value would make `torch.topk(k=-1)` raise, or -- worse, in a mixed
-        # batch where `max_top_k` stays positive -- blank the row to -inf.
         vocab_size = get_tokenizer_info().vocab_size
         top_ks = [s.sample_params.resolved_top_k(vocab_size) for s in states]
         self.draft_greedy_mask = create_tensor(
@@ -409,15 +406,7 @@ class Sampler:
         """get states of tasks, create new state if needed"""
         for task in tasks:
             if task.task_id not in self.states:
-                state = TaskSampleState.from_task(task)
-                # Preserve the server cap for positive request top-k. The
-                # disabled sentinel is not capped: its target uses all tokens.
-                # Keep the original request parameters unchanged.
-                if state.sample_params.top_k > self.max_top_k_samples:
-                    state.sample_params = replace(
-                        state.sample_params, top_k=self.max_top_k_samples
-                    )
-                self.states[task.task_id] = state
+                self.states[task.task_id] = TaskSampleState.from_task(task)
         return [self.states[task.task_id] for task in tasks]
 
     def _apply_test_tokens(self, tokens: torch.Tensor, states: list[TaskSampleState]):
@@ -462,8 +451,7 @@ class Sampler:
         run for takes the per-task path below.
 
         The proposal is rebuilt at its stored width, independently of the target filter
-        width: with top-k disabled the target may cover the full vocabulary while the
-        captured draft still uses a bounded proposal.
+        width.
         """
         K = self.mtp_size
         n_drafts = K - 1
@@ -727,8 +715,8 @@ class Sampler:
         logits: torch.Tensor,
         states: list[TaskSampleState],
         mtp_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sample tokens. Returns flat (tokens, logits)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Return sampled tokens, scaled logits and any MTP target distribution."""
         if mtp_size > 1:
             return self._sample_mtp(logits, states, mtp_size)
 
@@ -743,25 +731,27 @@ class Sampler:
             for state in states:
                 temperatures.append(state.sample_params.temperature)
                 top_ps.append(state.sample_params.top_p)
-                # `resolved_top_k`, not the raw value: `top_k <= 0` means
-                # "no top-k restriction", i.e. the whole vocabulary.
                 top_ks.append(state.sample_params.resolved_top_k(vocab_size))
             temperatures = create_tensor(temperatures, device=logits.device)
             top_ps = create_tensor(top_ps, device=logits.device)
             max_top_k_samples = max(top_ks)
-            top_ks = create_tensor(top_ks, device=logits.device)
+            per_row_top_ks = (
+                None
+                if min(top_ks) == max_top_k_samples
+                else create_tensor(top_ks, device=logits.device)
+            )
             logits = logits / temperatures.view(-1, 1)
             tokens = top_k_top_p_min_p_sampling_from_logits(
-                logits, top_ks, top_ps, max_top_k=max_top_k_samples
+                logits, per_row_top_ks, top_ps, max_top_k=max_top_k_samples
             )
-        return tokens, logits
+        return tokens, logits, None
 
     def _sample_mtp(
         self,
         logits: torch.Tensor,
         states: list[TaskSampleState],
         mtp_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Unified MTP sampling — per-request dispatch by temperature.
 
         All greedy: pure argmax (fast path, zero overhead).
@@ -770,35 +760,39 @@ class Sampler:
         """
         if all(s.sample_params.is_greedy for s in states):
             # Fast path: all greedy
-            return torch.argmax(logits, dim=-1), logits
+            return torch.argmax(logits, dim=-1), logits, None
 
         # Mixed: apply temperature, sample via top_k_top_p
-        vocab_size = logits.shape[-1]
-        bs = len(states)
-        logits = logits.view(bs, mtp_size, -1)
-        logits_flat = logits.reshape(bs * mtp_size, -1)
-
-        # Per-request target params (same sample_params as the draft proposal),
-        # expanded to the flat depth layout. Always rebuilt from the states so
-        # the batch composition of THIS step is used (no cached batch leftovers).
         temperatures = [
             s.sample_params.temperature for s in states for _ in range(mtp_size)
         ]
-        top_ks_list = [
+        flat = logits.reshape(-1, logits.shape[-1])
+        flat = flat / create_tensor(temperatures, device=logits.device).view(-1, 1)
+        target = self._filter_mtp_target(flat, states, mtp_size)
+        return gumbel_max_sample(*target), flat, target
+
+    @staticmethod
+    def _filter_mtp_target(
+        logits: torch.Tensor, states: list[TaskSampleState], mtp_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        vocab_size = logits.shape[-1]
+        top_ks = [
             s.sample_params.resolved_top_k(vocab_size)
             for s in states
             for _ in range(mtp_size)
         ]
-        top_ps_list = [s.sample_params.top_p for s in states for _ in range(mtp_size)]
-        temperatures = create_tensor(temperatures, device=logits.device)
-        top_ks_t = create_tensor(top_ks_list, device=logits.device)
-        top_ps_t = create_tensor(top_ps_list, device=logits.device)
-        max_top_k_samples = max(top_ks_list)
-        logits_flat = logits_flat / temperatures.view(-1, 1)
-        tokens = top_k_top_p_min_p_sampling_from_logits(
-            logits_flat, top_ks_t, top_ps_t, max_top_k=max_top_k_samples
+        top_ps = [s.sample_params.top_p for s in states for _ in range(mtp_size)]
+        max_top_k = max(top_ks)
+        return filter_logits_top_k_top_p(
+            logits.reshape(-1, vocab_size),
+            (
+                None
+                if min(top_ks) == max_top_k
+                else create_tensor(top_ks, device=logits.device)
+            ),
+            create_tensor(top_ps, device=logits.device),
+            max_top_k=max_top_k,
         )
-        return tokens, logits_flat
 
     def _verify_tokens(
         self,
@@ -809,6 +803,7 @@ class Sampler:
         states: list[TaskSampleState] | None = None,
         draft_tokens: torch.Tensor | None = None,
         draft_probs: tuple[torch.Tensor, torch.Tensor] | None = None,
+        target_distribution: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """View to MTP shape, verify draft. Returns (tokens, logits, accept_indices)."""
         if mtp_size <= 1:
@@ -852,6 +847,7 @@ class Sampler:
                 greedy_mask,
                 mtp_size,
                 states,
+                target_distribution,
             )
 
         batch_idx = torch.arange(bs, device=tokens.device)
@@ -870,6 +866,7 @@ class Sampler:
         greedy_mask: torch.Tensor,
         mtp_size: int,
         states: list[TaskSampleState],
+        target_distribution: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Mixed batch verification: filtered q → acceptance → vectorized resample.
 
@@ -879,28 +876,9 @@ class Sampler:
         """
         bs = tokens.shape[0]
         n_drafts = mtp_size - 1
-        V = logits.shape[-1]
-
-        # ---- build per-position filter params ----
-        top_ks_all, top_ps_all = [], []
-        for s in states:
-            for _ in range(mtp_size):
-                top_ks_all.append(s.sample_params.resolved_top_k(V))
-                top_ps_all.append(s.sample_params.top_p)
-        top_ks_all_t = create_tensor(top_ks_all, device=logits.device)
-        top_ps_all_t = create_tensor(top_ps_all, device=logits.device)
-        # A disabled top-k must keep the full target distribution even when
-        # the draft graph uses a narrower proposal. Rejection sampling reads
-        # the stored proposal probabilities, so the widths need not match.
-        max_top_k_samples = max(top_ks_all)
-
-        # filtered q for ALL positions
-        q_all_probs, q_all_token_ids = filter_logits_top_k_top_p(
-            logits.reshape(bs * mtp_size, V),
-            top_ks_all_t,
-            top_ps_all_t,
-            max_top_k=max_top_k_samples,
-        )  # (bs*mtp_size, K), (bs*mtp_size, K)
+        if target_distribution is None:
+            target_distribution = self._filter_mtp_target(logits, states, mtp_size)
+        q_all_probs, q_all_token_ids = target_distribution
 
         # ---- acceptance q: positions 0..n_drafts-1 = same positions as draft ----
         q_probs = q_all_probs.view(bs, mtp_size, -1)[:, :n_drafts].reshape(
@@ -972,7 +950,7 @@ class Sampler:
             self._apply_grammar_bitmask(logits, states, mtp_size, draft_tokens_list)
 
         with step_timer("sample.sample_tokens"):
-            tokens, logits = self._sample_tokens(logits, states, mtp_size)
+            tokens, logits, target = self._sample_tokens(logits, states, mtp_size)
 
         if mtp_size <= 1:
             self._apply_test_tokens(tokens, states)
@@ -986,6 +964,7 @@ class Sampler:
                 states=states,
                 draft_tokens=draft_tokens,
                 draft_probs=draft_probs,
+                target_distribution=target,
             )
 
         with step_timer("sample.make_results"):

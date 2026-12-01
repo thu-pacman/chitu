@@ -80,6 +80,21 @@ def _mark_schedulers_alive(router: RequestRouter, count: int) -> None:
         )
 
 
+def test_router_expires_oldest_reservations_after_reassignment(monkeypatch):
+    policy = _build_router().policy
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    policy._reserve_router_load("reassigned", 0, 10)
+    policy._reserve_router_load("expired", 0, 20)
+    now += 2
+    policy._reserve_router_load("reassigned", 1, 30)
+    now += 598
+    assert policy.get_router_load(0) == (0, 0)
+    assert policy.get_router_load(1) == (1, 30)
+    now += 2
+    assert policy.get_router_load(1) == (0, 0)
+
+
 def test_hit_aware_select_scheduler_prefers_instance_with_more_prefix_hits():
     router = _build_router(algorithm="prefix_cache_aware")
 

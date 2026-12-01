@@ -1153,7 +1153,7 @@ class TestSampleMTP:
         ]
         states = [TaskSampleState.from_task(t) for t in tasks]
 
-        tokens, out_logits = sampler._sample_mtp(logits, states, mtp_size)
+        tokens, out_logits, _ = sampler._sample_mtp(logits, states, mtp_size)
 
         assert tokens.shape == (bs * mtp_size,)
         for i in range(N):
@@ -1173,7 +1173,7 @@ class TestSampleMTP:
         tasks = [_make_task(_make_sample_params(temperature=1.0, top_k=50, top_p=1.0))]
         states = [TaskSampleState.from_task(t) for t in tasks]
 
-        tokens, out_logits = sampler._sample_mtp(logits, states, mtp_size)
+        tokens, out_logits, _ = sampler._sample_mtp(logits, states, mtp_size)
 
         assert out_logits.shape == (N, V)
         for i in range(N):
@@ -1199,7 +1199,7 @@ class TestSampleMTP:
         ]
         states = [TaskSampleState.from_task(t) for t in tasks]
 
-        tokens, out_logits = sampler._sample_mtp(logits, states, mtp_size)
+        tokens, out_logits, _ = sampler._sample_mtp(logits, states, mtp_size)
 
         assert tokens[0].item() == 10
         assert tokens[1].item() == 20
@@ -1551,13 +1551,21 @@ class TestFixedWidthDraftWithUnrestrictedTarget:
         )
         assert probs.shape == (trials, 2)
         logits = target.log().repeat(trials * 2, 1)
-        tokens, scaled_logits = sampler._sample_mtp(logits, states, 2)
+        tokens, scaled_logits, target_distribution = sampler._sample_mtp(
+            logits, states, 2
+        )
+
+        def unexpected_refilter(*args, **kwargs):
+            pytest.fail("MTP verification refiltered the sampled target distribution")
+
+        monkeypatch.setattr(sampler, "_filter_mtp_target", unexpected_refilter)
         tokens, _, _ = sampler._verify_tokens(
             scaled_logits,
             tokens,
             2,
             False,
             states=states,
+            target_distribution=target_distribution,
             draft_tokens=draft[:, None],
             draft_probs=(probs[:, None, :], ids[:, None, :]),
         )
@@ -1579,11 +1587,11 @@ class TestFixedWidthDraftWithUnrestrictedTarget:
         token, _ = Sampler.sample_draft_token(logits, *sampler.draft_sample_params(), 2)
         assert token.tolist() == [1]
 
-    def test_positive_top_k_keeps_main_server_cap(self, sampler):
+    def test_positive_top_k_preserves_target_params(self, sampler):
         sampler.max_top_k_samples = 2
         task = _make_task(_make_sample_params(top_k=8))
         state = sampler._get_states([task])[0]
-        assert state.sample_params.top_k == 2
+        assert state.sample_params.top_k == 8
         assert task.sample_params.top_k == 8
 
 
@@ -2436,21 +2444,30 @@ def _patch_cpu_create_tensor(monkeypatch):
     monkeypatch.setattr(sm, "create_tensor", plain)
 
 
-class TestTopKDisabledIsNotGreedy:
+class TestTopKNormalization:
     @pytest.mark.parametrize(
         "temperature,top_k,is_greedy",
-        [(0, -1, True), (0.7, 1, True), (0.7, -1, False), (0.7, 0, False)],
+        [(0, -1, True), (0.7, 1, True), (0.7, -1, False), (0.7, 0, True)],
     )
     def test_sampling_parameters(self, global_args, temperature, top_k, is_greedy):
         params = _make_sample_params(temperature=temperature, top_k=top_k)
         vocab_size = global_args.models.vocab_size
         assert params.is_greedy == is_greedy
-        assert params.resolved_top_k(vocab_size) == (1 if is_greedy else vocab_size)
+        assert params.resolved_top_k(vocab_size) == min(params.top_k, vocab_size)
+
+    @pytest.mark.parametrize(
+        "top_k,expected", [(-2, 5), (-1, 5), (0, 1), (1, 1), (3, 3), (5, 5), (8, 5)]
+    )
+    def test_top_k_bounds(self, global_args, monkeypatch, top_k, expected):
+        monkeypatch.setitem(global_args.infer, "max_top_k_samples", 5)
+        params = _make_sample_params(temperature=0.7, top_k=top_k)
+        assert params.top_k == expected
+        assert params.is_greedy == (expected == 1)
 
     def test_disabled_top_k_still_honours_top_p(
         self, sampler, global_args, monkeypatch
     ):
-        """Disabling top-k must still sample, within the top-p nucleus."""
+        """A negative top-k samples within the configured cap and top-p nucleus."""
         _patch_cpu_create_tensor(monkeypatch)
         sampler.mtp_size = 1
         torch.manual_seed(0)
@@ -2499,3 +2516,102 @@ class TestTopKDisabledIsNotGreedy:
         torch.testing.assert_close(rebuilt_ids[1], draft_ids[0])
         torch.testing.assert_close(rebuilt_probs[0, :, :5], draft_probs[1, :, :5])
         assert torch.count_nonzero(rebuilt_probs[0, :, 5:]) == 0
+
+
+@pytest.mark.parametrize(
+    "depth,target_k,draft_k",
+    [(1, 1, 1), (2, 50, 50), (3, 13, 50), (4, 127, 13), (5, 129, 50), (8, 256, 256)],
+)
+def test_mtp_acceptance_triton_matches_torch(depth, target_k, draft_k):
+    from chitu.ops import sampling
+
+    if not sampling.has_triton_impl or not torch.cuda.is_available():
+        pytest.skip("requires Triton on a CUDA-compatible device")
+
+    batch = 16
+    torch.manual_seed(97)
+    q = torch.rand(batch * depth, target_k, device="cuda")
+    p = torch.rand(batch, depth, draft_k, device="cuda")
+    qi = torch.randint(0, 19, q.shape, device="cuda")
+    pi = torch.randint(0, 19, p.shape, device="cuda")
+    draft = torch.randint(0, 23, (batch, depth * 2), device="cuda")[:, ::2]
+    exact = torch.rand(batch, depth, device="cuda") < 0.5
+    greedy = torch.rand(batch, device="cuda") < 0.5
+    # The first two requests cover 0/0 and positive/0 in probabilistic mode.
+    q[:depth] = 0
+    q[depth : 2 * depth, 0] = 1
+    qi[depth : 2 * depth, 0] = draft[1]
+    p[:2] = 0
+    greedy[:2] = False
+    args = (q, qi, p, pi, draft, exact, greedy)
+    assert sampling.compute_mtp_acceptance.resolve_impl(*args) == "triton"
+    for seed in (17, 23, 41):
+        torch.manual_seed(seed)
+        got = sampling.compute_mtp_acceptance(*args)
+        next_draw = torch.rand(1, device="cuda")
+        torch.manual_seed(seed)
+        expected = sampling.compute_mtp_acceptance(*args, impl="torch")
+        for actual, reference in zip(got, expected):
+            assert torch.equal(actual, reference)
+        assert torch.equal(next_draw, torch.rand(1, device="cuda"))
+
+
+@pytest.mark.parametrize(
+    "depth,target_k,draft_k",
+    [(1, 1, 1), (2, 50, 50), (3, 13, 50), (4, 127, 13), (5, 129, 50), (8, 256, 256)],
+)
+def test_mtp_resample_triton_matches_torch(depth, target_k, draft_k):
+    from chitu.ops import sampling
+
+    if not sampling.has_triton_impl or not torch.cuda.is_available():
+        pytest.skip("requires Triton on a CUDA-compatible device")
+
+    torch.manual_seed(97)
+    batch = 16
+    mtp = depth + 1
+    target = torch.rand(batch * mtp, target_k, device="cuda")
+    target_ids = torch.randint(0, 17, target.shape, device="cuda")
+    proposal = torch.rand(batch, depth, draft_k, device="cuda")
+    proposal_ids = torch.randint(0, 17, proposal.shape, device="cuda")
+    tokens = torch.randint(0, 17, (batch, mtp), device="cuda")
+    drafts = torch.randint(0, 17, (batch, depth * 2), device="cuda")[:, ::2]
+    rejected = torch.arange(batch, device="cuda") % mtp
+    greedy = torch.arange(batch, device="cuda") % 3 == 2
+    # A full overlap makes residual mass zero; fallback samples from the target.
+    target[:mtp] = 0
+    target[:mtp, 0] = 1
+    proposal[0] = 0
+    proposal[0, :, 0] = 1
+    proposal_ids[0, :, 0] = target_ids[:depth, 0]
+    args = (
+        tokens,
+        target,
+        target_ids,
+        proposal,
+        proposal_ids,
+        drafts,
+        rejected,
+        greedy,
+        mtp,
+    )
+    assert sampling.resample_mtp_rejected.resolve_impl(*args) == "triton"
+    for seed in (17, 23, 41):
+        torch.manual_seed(seed)
+        actual = sampling.resample_mtp_rejected(*args)
+        next_draw = torch.rand(1, device="cuda")
+        torch.manual_seed(seed)
+        expected = sampling.resample_mtp_rejected(*args, impl="torch")
+        assert torch.equal(actual, expected)
+        assert torch.equal(next_draw, torch.rand(1, device="cuda"))
+
+
+@pytest.mark.parametrize("k", [1, 7, 50, 65])
+def test_uniform_top_k_matches_per_row_limits(k):
+    from chitu.ops.sampling import filter_logits_top_k_top_p
+
+    logits = torch.randn(4, 65)
+    top_ps = torch.tensor([0.1, 0.7, 0.9, 1.0])
+    explicit = filter_logits_top_k_top_p(logits, torch.full((4,), k), top_ps, k)
+    uniform = filter_logits_top_k_top_p(logits, None, top_ps, k)
+    for actual, expected in zip(uniform, explicit):
+        assert torch.equal(actual, expected)

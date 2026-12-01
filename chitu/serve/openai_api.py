@@ -272,13 +272,13 @@ class ChatRequest(BaseModel):
     top_k: int = DocField(
         50,
         en=(
-            "Top-k sampling value. Use -1 (or 0) to disable top-k filtering and "
-            "sample over the full vocabulary (top_p still applies). top_k=1 is "
+            "Top-k sampling value. 0 selects 1; negative values select "
+            "infer.max_top_k_samples. Values above that limit are clipped. top_k=1 is "
             "greedy decoding, as is temperature=0."
         ),
         zh=(
-            "Top-k 采样值。设为 -1（或 0）可禁用 top-k 过滤，在整个词表上采样"
-            "（top_p 仍然生效）。top_k=1 等价于贪心解码，temperature=0 亦然。"
+            "Top-k 采样值。0 按 1 处理，负数按 infer.max_top_k_samples 处理，"
+            "超过上限的值按上限处理。top_k=1 等价于贪心解码，temperature=0 亦然。"
         ),
     )
     frequency_penalty: float = DocField(
@@ -857,11 +857,13 @@ class CompletionsRequest(BaseModel):
     top_k: int = DocField(
         50,
         en=(
-            "Top-k sampling value. Use -1 (or 0) to disable top-k filtering. "
+            "Top-k sampling value. 0 selects 1; negative values select "
+            "infer.max_top_k_samples. Values above that limit are clipped. "
             "top_k=1 is greedy decoding, as is temperature=0."
         ),
         zh=(
-            "Top-k 采样值。设为 -1（或 0）可禁用 top-k 过滤。"
+            "Top-k 采样值。0 按 1 处理，负数按 infer.max_top_k_samples 处理，"
+            "超过上限的值按上限处理。"
             "top_k=1 等价于贪心解码，temperature=0 亦然。"
         ),
     )

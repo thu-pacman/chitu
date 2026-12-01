@@ -61,17 +61,6 @@ class TaskStatus(Enum):
     PDDecodePrealloc = 4
 
 
-TOP_K_DISABLED = 0
-"""Canonical "no top-k restriction" value.
-
-The OpenAI-compatible API documents ``top_k = -1`` as "disable top-k filtering"
-(``chitu/serve/openai_api.py``). Every non-positive request value is normalized
-to this single sentinel by :meth:`SampleParams.__post_init__`, so consumers have
-exactly one value to test for -- and so it can never be confused with
-``top_k == 1``, which *is* greedy decoding.
-"""
-
-
 @dataclass
 class SampleParams:
     temperature: float
@@ -85,32 +74,29 @@ class SampleParams:
             # undefined) plus top_k == 1, i.e. argmax.
             self.temperature = 1
             self.top_k = 1
-        elif self.top_k <= 0:
-            self.top_k = TOP_K_DISABLED
+        else:
+            max_top_k = max(
+                int(getattr(get_global_args().infer, "max_top_k_samples", 50)), 1
+            )
+            self.top_k = (
+                max_top_k if self.top_k < 0 else max(1, min(self.top_k, max_top_k))
+            )
 
     @property
     def is_greedy(self) -> bool:
         """True iff decoding this request is deterministic argmax.
 
-        Greedy is ``temperature == 0`` (normalized to ``top_k == 1`` above) or an
-        explicit ``top_k == 1``. ``top_k <= 0`` means "no top-k restriction" and
-        is NOT greedy: the sampler used to define greedy as ``top_k <= 1``, which
-        silently decoded every documented ``top_k: -1`` request greedily
-        (argmax target, argmax MTP drafts, exact-match verify acceptance).
+        Greedy is ``temperature == 0`` or ``top_k == 1``. Both temperature
+        zero and top-k zero are normalized to ``top_k == 1``.
         """
         return self.temperature == 0 or self.top_k == 1
 
     def resolved_top_k(self, vocab_size: int) -> int:
         """``top_k`` as a concrete candidate count in ``[1, vocab_size]``.
 
-        The disabled sentinel -- and any value past the vocabulary -- becomes
-        ``vocab_size``, so the top-k filter never receives a non-positive k:
-        ``torch.topk(k=-1)`` raises, and a ``-1`` row bound in the top-k mask
-        (``arange >= top_k``) would blank the entire row to ``-inf``.
+        Values past the vocabulary are limited to ``vocab_size``.
         """
-        if self.top_k <= 0 or self.top_k > vocab_size:
-            return vocab_size
-        return self.top_k
+        return min(self.top_k, vocab_size)
 
 
 @dataclass
