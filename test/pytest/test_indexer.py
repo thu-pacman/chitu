@@ -683,6 +683,7 @@ def test_backend_factory_rejects_unknown_implementation():
     with pytest.raises(AssertionError, match="Unsupported indexer implementation"):
         DSAIndexer("unknown")
 
+
 @pytest.mark.parametrize(
     "impl", ["deepgemm", "torch", "triton", "torch_bf16", "triton_bf16"]
 )
