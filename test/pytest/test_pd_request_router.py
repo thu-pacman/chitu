@@ -10,7 +10,7 @@ selection helpers — no ZMQ or ``_pd_stats_collector_task`` integration.
 
 import asyncio
 import time
-
+import msgpack
 import pytest
 from omegaconf import OmegaConf
 from dataclasses import dataclass, field
@@ -19,7 +19,10 @@ from types import SimpleNamespace
 
 import chitu.dp_router as dp_router
 from chitu.distributed.coordinator import find_endpoint, init_coordinator, set_endpoint
-from chitu.distributed.pd_disaggregation.pd_request_router import PDRequestRouter
+from chitu.distributed.pd_disaggregation.pd_request_router import (
+    PDRequestRouter,
+    _pack_scheduler_message,
+)
 from chitu.dp_request_router import LoadBalancer, PrefixCacheAwarePolicy, SchedulerStats
 from chitu.dp_token_router import TokenRouter
 from chitu.global_vars import get_global_args, set_global_args
@@ -64,12 +67,18 @@ class TestPDRequestRouter(PDRequestRouter):
         super().__init__(config, pd_config)
         self._test_prefill_msg_queue: dict[int, list[dict[str, Any]]] = {}
         self._test_decode_msg_queue: dict[int, list[dict[str, Any]]] = {}
+        self._test_prefill_packed_requests: list[bytes | None] = []
+        self._test_decode_packed_requests: list[bytes | None] = []
         self._test_finished_reqs: set[str] = set()
 
     # override communications
 
     async def _send_to_prefill_scheduler(
-        self, local_instance_id: int, request_data: dict
+        self,
+        local_instance_id: int,
+        request_data: dict,
+        *,
+        packed_request: bytes | None = None,
     ):
         prefill_data = request_data.copy()
         prefill_data["target_role"] = "prefill"
@@ -77,9 +86,15 @@ class TestPDRequestRouter(PDRequestRouter):
         if self._test_prefill_msg_queue.get(local_instance_id) is None:
             self._test_prefill_msg_queue[local_instance_id] = []
         self._test_prefill_msg_queue[local_instance_id].append(prefill_data)
+        self._test_prefill_packed_requests.append(packed_request)
 
     async def _send_to_decode_scheduler(
-        self, local_instance_id: int, request_data: dict, prefill_scheduler_id: int
+        self,
+        local_instance_id: int,
+        request_data: dict,
+        prefill_scheduler_id: int,
+        *,
+        packed_request: bytes | None = None,
     ):
         decode_data = request_data.copy()
         decode_data["target_role"] = "decode"
@@ -88,6 +103,7 @@ class TestPDRequestRouter(PDRequestRouter):
         if self._test_decode_msg_queue.get(local_instance_id) is None:
             self._test_decode_msg_queue[local_instance_id] = []
         self._test_decode_msg_queue[local_instance_id].append(decode_data)
+        self._test_decode_packed_requests.append(packed_request)
 
     def finish_request_before_recv_stop(
         self, request, finish_reason: Optional[str] = None, error: Optional[str] = None
@@ -270,6 +286,65 @@ def test_pd_pending_request_ttft_deadline(
     finally:
         router.context.destroy(linger=0)
         token_router.context.destroy(linger=0)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_prepacked_request_keeps_the_scheduler_wire_format(role):
+    request = {
+        "prompt_tokens": [0, 256, 65536] * 500,
+        "generated_tokens": [17, 23],
+        "sample_params": {"temperature": 0.8},
+    }
+    message = {
+        "request_id": "r",
+        "request": request,
+        "type": "pd_request",
+        "prefill_generation": 2,
+        "decode_generation": 3,
+        "target_role": role,
+        "local_instance_id": 0,
+    }
+    if role == "decode":
+        message["prefill_scheduler_id"] = 1
+    expected = msgpack.packb(message)
+    assert _pack_scheduler_message(message, msgpack.packb(request)) == expected
+    assert _pack_scheduler_message(message, None) == expected
+
+
+@pytest.mark.parametrize(
+    "prompt_len,pixel_values",
+    [
+        (4, None),
+        (4, [[0.25, 0.5]]),
+        (1024, None),
+    ],
+)
+def test_pd_dispatch_prepacks_request(prompt_len, pixel_values):
+    cfg = _pd_router_config(routing_algorithm="round_robin")
+    router = TestPDRequestRouter(cfg, PDDisaggregationConfig())
+    request = UserRequest.create_mock(
+        prompt_len, "prepack-request", enable_thinking=False
+    )
+    request.pixel_values = pixel_values
+    pd_request = PendingPDRequest(
+        request_id=request.request_id,
+        original_request=request,
+        prefill_scheduler_id=0,
+        decode_scheduler_id=0,
+        status=PDRequestStatus.PENDING,
+    )
+    router.pending_pd_requests[request.request_id] = pd_request
+
+    try:
+        asyncio.run(router._process_pd_request(pd_request))
+    finally:
+        router.context.destroy(linger=0)
+
+    prefill_packed = router._test_prefill_packed_requests[-1]
+    decode_packed = router._test_decode_packed_requests[-1]
+    expected = msgpack.packb(request.to_dict())
+    assert prefill_packed == expected
+    assert decode_packed == expected
 
 
 def test_pd_prefill_prefix_among_prefers_more_prefix_hits():

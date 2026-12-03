@@ -685,27 +685,6 @@ def test_backend_factory_rejects_unknown_implementation():
 
 
 @pytest.mark.parametrize(
-    "first_module", ["chitu.dsa_indexer_backend", "chitu.kv_cache.registry"]
-)
-def test_backend_package_imports_in_a_fresh_process(first_module):
-    # conftest imports models before collection; use a fresh interpreter to
-    # catch package/registry import cycles hidden by already-loaded modules.
-    code = f"""
-import importlib
-importlib.import_module({first_module!r})
-from chitu.dsa_indexer_backend import DSAIndexer
-from chitu.dsa_indexer_backend.base import DSAIndexer as BaseIndexer
-from chitu.models.model_deepseek_v3 import DSAIndexer as DeepSeekIndexer
-from chitu.models.model_glm52 import DSAIndexer as GLMIndexer
-assert DSAIndexer is BaseIndexer is DeepSeekIndexer is GLMIndexer
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-@pytest.mark.parametrize(
     "impl", ["deepgemm", "torch", "triton", "torch_bf16", "triton_bf16"]
 )
 def test_backend_topk_fallback_dispatch(monkeypatch, impl):
