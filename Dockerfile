@@ -266,7 +266,13 @@ COPY ./script/pip-multi-indices.sh ./script/pip-multi-indices.sh
 # NOTE: We use `./script/pip-multi-indices.sh` to set `https://pypi.org/simple` as a fallback,
 #       because some optional dependencies (e.g. `mooncake-transfer-engine-cuda13`) is not avaiable
 #       in some PyPI mirrors.
+# NOTE: `autoawq[kernels]`, which the `quant` extra enables, depends on `flash-attn` from PyPI.
+#       `kernel_builder` builds and installs the same package from `third_party`, so this copy is
+#       thrown away. Compile it as a stub instead of building all its kernels, which is the most
+#       expensive part of this stage. Only do this when the local `flash_attn` extra is enabled:
+#       otherwise nothing would replace the stub.
 RUN --mount=type=cache,target=/root/.cache/pip/http-v2 \
+    if [[ ",${optional_deps}," == *",flash_attn,"* ]]; then export FLASH_ATTENTION_SKIP_CUDA_BUILD=TRUE; fi; \
     ./script/pip-multi-indices.sh install --no-build-isolation -r /tmp/requirements-pypi.txt \
     -c <(pip list --format freeze | grep -v -e "pillow" -e "fsspec" -e "numpy" -e "transformers" -e "pytest" -e "build" -e "click") \
     -i "${pypi_mirror}" \
@@ -311,10 +317,18 @@ COPY ./third_party/nvidia ./third_party/nvidia
 COPY ./third_party/cpu ./third_party/cpu
 COPY ./csrc/cpuinfer ./csrc/cpuinfer
 COPY --from=dependency_resolver /tmp/requirements-local.txt /tmp/requirements-local.txt
+COPY ./script/gen_flash_attn_cuda_archs.sh ./script/gen_flash_attn_cuda_archs.sh
 
 # Build wheels for the local kernels instead of installing them, so the final
 # image can install them without copying the whole conda environment.
-RUN pip wheel --no-build-isolation --no-deps -w /tmp/kernel-wheels -r /tmp/requirements-local.txt
+#
+# flash-attn reads `FLASH_ATTN_CUDA_ARCHS` from its setup.py instead of `TORCH_CUDA_ARCH_LIST`,
+# and only knows a subset of the architectures, so the list is derived from the image's
+# `TORCH_CUDA_ARCH_LIST` by `script/gen_flash_attn_cuda_archs.sh`. It prints nothing when no
+# architecture maps, and flash-attn then keeps its own default list.
+RUN flash_attn_cuda_archs="$(bash ./script/gen_flash_attn_cuda_archs.sh "${torch_cuda_arch_list}")"; \
+    if [ -n "${flash_attn_cuda_archs}" ]; then export FLASH_ATTN_CUDA_ARCHS="${flash_attn_cuda_archs}"; fi; \
+    pip wheel --no-build-isolation --no-deps -w /tmp/kernel-wheels -r /tmp/requirements-local.txt
 
 
 #####################################
@@ -347,9 +361,12 @@ WORKDIR /workspace/chitu
 COPY --from=kernel_builder /tmp/kernel-wheels /tmp/kernel-wheels
 
 # Install prebuilt wheels only. `--no-index --no-deps` keeps this stage from
-# downloading or resolving anything.
+# downloading or resolving anything. `--force-reinstall` makes these wheels win over an installed
+# wheel of the same version: `dependency_installer` may have installed the same distribution from
+# PyPI (FlashAttention is pulled there by `autoawq[kernels]`), and `pip` silently keeps the
+# installed copy when the version matches.
 RUN --mount=from=wheel_builder,source=/tmp/wheels,target=/tmp/wheels \
-  pip install --no-index --no-deps /tmp/kernel-wheels/*.whl /tmp/wheels/*.whl \
+  pip install --no-index --no-deps --force-reinstall /tmp/kernel-wheels/*.whl /tmp/wheels/*.whl \
   && rm -rf /tmp/kernel-wheels
 
 RUN rm -rf /tmp/*
