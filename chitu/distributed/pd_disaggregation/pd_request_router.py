@@ -79,6 +79,20 @@ pd_stage_logger = get_category_logger(LogCategory.PD_STAGE)
 pd_trace_logger = get_category_logger(LogCategory.PD_TRACE)
 
 
+def _pack_scheduler_message(message: dict, packed_request: bytes | None) -> bytes:
+    if packed_request is None:
+        return msgpack.packb(message)
+
+    # Keep the ordinary MessagePack map on the wire while sharing the nested
+    # request encoding between its Prefill and Decode envelopes.
+    packer = msgpack.Packer()
+    parts = [packer.pack_map_header(len(message))]
+    for key, value in message.items():
+        parts.append(packer.pack(key))
+        parts.append(packed_request if key == "request" else packer.pack(value))
+    return b"".join(parts)
+
+
 def _policy_name(policy) -> str:
     if isinstance(policy, PrefixCacheAwarePolicy):
         return "prefix_cache_aware"
@@ -1486,14 +1500,20 @@ class PDRequestRouter(RequestRouter):
         )
         with observe_pd_stage("router", "dispatch"):
             try:
+                # Both scheduler envelopes carry the same nested request, so
+                # serialize it once for both of them.
+                packed_request = msgpack.packb(request_data["request"])
                 await asyncio.gather(
                     self._send_to_prefill_scheduler(
-                        pd_request.prefill_scheduler_id, request_data
+                        pd_request.prefill_scheduler_id,
+                        request_data,
+                        packed_request=packed_request,
                     ),
                     self._send_to_decode_scheduler(
                         pd_request.decode_scheduler_id,
                         request_data,
                         pd_request.prefill_scheduler_id,
+                        packed_request=packed_request,
                     ),
                 )
             except Exception as e:
@@ -1536,7 +1556,11 @@ class PDRequestRouter(RequestRouter):
         )
 
     async def _send_to_prefill_scheduler(
-        self, local_instance_id: int, request_data: dict
+        self,
+        local_instance_id: int,
+        request_data: dict,
+        *,
+        packed_request: bytes | None = None,
     ):
         """Send request to Prefill Scheduler"""
         if local_instance_id not in self.prefill_sockets:
@@ -1547,7 +1571,7 @@ class PDRequestRouter(RequestRouter):
         prefill_data["target_role"] = "prefill"
         prefill_data["local_instance_id"] = local_instance_id
 
-        packed_data = msgpack.packb(prefill_data)
+        packed_data = _pack_scheduler_message(prefill_data, packed_request)
         pd_trace_logger.debug(
             f"[PD_TRACE][router.send_prefill] req_id={prefill_data.get('request_id')} sid={local_instance_id} "
             f"addr={self.prefill_schedulers.get(local_instance_id, {}).get('address')} packed_bytes={len(packed_data)} "
@@ -1562,7 +1586,12 @@ class PDRequestRouter(RequestRouter):
         logger.debug(f"request sent to prefill scheduler {local_instance_id}")
 
     async def _send_to_decode_scheduler(
-        self, local_instance_id: int, request_data: dict, prefill_scheduler_id: int
+        self,
+        local_instance_id: int,
+        request_data: dict,
+        prefill_scheduler_id: int,
+        *,
+        packed_request: bytes | None = None,
     ):
         """Send request to Decode Scheduler"""
         if local_instance_id not in self.decode_sockets:
@@ -1574,7 +1603,7 @@ class PDRequestRouter(RequestRouter):
         decode_data["local_instance_id"] = local_instance_id
         decode_data["prefill_scheduler_id"] = prefill_scheduler_id
 
-        packed_data = msgpack.packb(decode_data)
+        packed_data = _pack_scheduler_message(decode_data, packed_request)
         pd_trace_logger.debug(
             f"[PD_TRACE][router.send_decode] req_id={decode_data.get('request_id')} sid={local_instance_id} "
             f"addr={self.decode_schedulers.get(local_instance_id, {}).get('address')} prefill_sid={prefill_scheduler_id} "
