@@ -730,6 +730,14 @@ class BatchedSeqLenDeltaView:
     passes everything else (`.new`, `.old`, batch-level flags) through unchanged,
     because the k-axis is addressed via `.new` and is not sliced.
 
+    The two per-q-token vectors are cached per view. A view is expected to be
+    short-lived and used while the underlying `BatchedSeqLenDelta` is unchanged.
+    Creating a new view is required after updating the base delta.
+
+    Views are currently used by Prefill, which is not captured by CUDA graphs. If
+    a view becomes reachable from a CUDA graph, its cached tensors must use the
+    same CUDA-graph-safe mechanism as `BatchedSeqLenDelta`.
+
     Decode is single-pass and its delta tensors are captured in a CUDA graph, so
     decode must not be sliced/indexed.
     """
@@ -809,11 +817,11 @@ class BatchedSeqLenDeltaView:
             return torch.index_select(x, 0, self._indices.to(torch.long))
         return x[self._start : self._stop]
 
-    @property
+    @functools.cached_property
     def delta_position_ids_tensor_device(self):
         return self._select(self._base.delta_position_ids_tensor_device)
 
-    @property
+    @functools.cached_property
     def delta_seq_ids_tensor_device(self):
         return self._select(self._base.delta_seq_ids_tensor_device)
 

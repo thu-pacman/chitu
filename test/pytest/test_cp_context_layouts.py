@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -66,6 +68,30 @@ def test_interleaved_is_a_cp_context():
     ctx = _context(0)
     assert isinstance(ctx, CPContext)
     assert ctx.layout == "interleaved"
+
+
+def test_interleaved_query_ids_refresh_each_prefill_step():
+    ctx = _context(1)
+    positions = torch.arange(10, dtype=torch.int32)
+    sequences = positions // 5
+    delta = SimpleNamespace(
+        delta_position_ids_tensor_device=positions,
+        delta_seq_ids_tensor_device=sequences,
+    )
+    for offset in (0, 20):
+        ctx.prepare_prefill(10)
+        view = ctx.prepare_local_lengths(delta, 3, is_decode_stage=False)
+        assert view.delta_position_ids_tensor_device.tolist() == [
+            offset + i for i in (1, 5, 9)
+        ]
+        assert view.delta_seq_ids_tensor_device.tolist() == sequences[1::4].tolist()
+        assert (
+            view.delta_position_ids_tensor_device
+            is view.delta_position_ids_tensor_device
+        )
+        assert view.delta_seq_ids_tensor_device is view.delta_seq_ids_tensor_device
+        positions.add_(20)
+        sequences.add_(1)
 
 
 def test_interleaved_split_prefill_uses_interleaved_rows():

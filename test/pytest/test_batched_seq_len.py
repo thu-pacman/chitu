@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from chitu.batched_seq_len import BatchedSeqLenDelta
+from chitu.batched_seq_len import BatchedSeqLenDelta, BatchedSeqLenDeltaView
 
 
 @pytest.fixture
@@ -403,3 +403,31 @@ class TestBatchedSeqLenDeviceSet:
         # `python -O` must not be able to strip the check.
         with pytest.raises(ValueError, match="batch size"):
             sld.old.update_host_mirror([1, 2, 3])
+
+
+def test_delta_view_caches_selected_query_ids(device):
+    sld = BatchedSeqLenDelta(
+        [0, 0],
+        [5, 7],
+        device=device,
+        max_batch_size=2,
+        use_position_ids_static_tensor=False,
+        use_delta_position_ids_static_tensor=False,
+    )
+    view = BatchedSeqLenDeltaView(
+        sld, indices=torch.tensor([1, 3, 6], dtype=torch.long, device=device)
+    )
+
+    position_ids = view.delta_position_ids_tensor_device
+    seq_ids = view.delta_seq_ids_tensor_device
+    assert position_ids.tolist() == [1, 3, 1]
+    assert seq_ids.tolist() == [0, 0, 1]
+    assert view.delta_position_ids_tensor_device is position_ids
+    assert view.delta_seq_ids_tensor_device is seq_ids
+
+    sld.copy_from_list([1, 1], [4, 6])
+    refreshed = BatchedSeqLenDeltaView(
+        sld, indices=torch.tensor([1, 3, 6], dtype=torch.long, device=device)
+    )
+    assert refreshed.delta_position_ids_tensor_device.tolist() == [2, 1, 4]
+    assert refreshed.delta_seq_ids_tensor_device.tolist() == [0, 1, 1]
