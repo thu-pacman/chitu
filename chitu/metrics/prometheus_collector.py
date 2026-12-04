@@ -13,6 +13,7 @@ import atexit
 import torch
 
 from chitu.backend import Backend
+from chitu.distributed.coordinator import find_endpoint
 from chitu.distributed.parallel_state import (
     get_dp_group,
     get_tp_group,
@@ -485,13 +486,40 @@ class PrometheusMetricsCollector:
                         f"Failed to get local IP: {e}, use 127.0.0.1 as default"
                     )
                     ip = "127.0.0.1"
-                # 端口 0 表示由内核分配一个空闲端口，避免先用 get_free_port()
-                # 探测、再绑定之间被其他进程抢占。实际端口从 server_port 读取，
-                # 后面通过 self.port 暴露给监控端。
-                # Prometheus 从这个地址主动拉取指标。
-                # 需要 prometheus-client >= 0.20：更早版本的 start_http_server
-                # 返回 None，无法拿到 server_port。
-                self.collector_server, self.collector_thread = start_http_server(0)
+                # Port 0 lets the kernel allocate and bind a free port atomically,
+                # avoiding a race between probing and binding. The assigned port is
+                # read from server_port below. This requires prometheus-client >=
+                # 0.20; earlier versions return None from start_http_server().
+                #
+                # A restarted PD instance reuses its previous collector port so the
+                # Prometheus scrape target remains valid.
+                port = 0
+                if (
+                    not is_router
+                    and get_global_args().boot.restart_instance_id is not None
+                ):
+                    host_role = f"instance_{inst_id}_rank_{rank}"
+                    endpoint = find_endpoint(host_role, "prometheus_collector_port")
+                    if endpoint is not None:
+                        previous_ip, port = endpoint
+                        if previous_ip != ip:
+                            raise RuntimeError(
+                                f"Cannot reuse Prometheus collector endpoint for {host_role}: "
+                                f"previous IP {previous_ip} differs from local IP {ip}"
+                            )
+                    else:
+                        # An explicitly selected instance may be starting for the
+                        # first time, so restart_instance_id does not imply an
+                        # endpoint exists. This can also mean coordinator state was
+                        # lost, in which case an existing scrape target may go stale.
+                        logger.warning(
+                            f"No previous Prometheus collector endpoint for {host_role}; "
+                            "allocating a new port"
+                        )
+
+                    # Keep the existing Prometheus scrape target valid. A bind failure
+                    # must propagate instead of selecting another port.
+                self.collector_server, self.collector_thread = start_http_server(port)
                 self.ip = ip
                 self.port = self.collector_server.server_port
                 logger.info(f"Prometheus metrics server started on addr {self.addr}")
