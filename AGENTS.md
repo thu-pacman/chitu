@@ -72,6 +72,38 @@ Bad comment:
 
 Use the same name for the same thing. Use different names for different things.
 
+## Use symmetric description on symmetric items
+
+Avoid describing symmetric things differently, or readers may wonder if it imply some real differences. Keep real differences in description.
+
+Bad example (readers will be confused on the "stdout" vs "screen" difference):
+
+```
+def print_int(x: int):
+    """Print an integer number to stdout."""
+    ...
+```
+
+```
+def print_float(x: float):
+    """Display a floating-point number onto screen."""
+    ...
+```
+
+Good example:
+
+```
+def print_int(x: int):
+    """Print an integer number to stdout."""
+    ...
+```
+
+```
+def print_float(x: float):
+    """Print a floating-point number to stdout. May be inf or nan."""
+    ...
+```
+
 ## Abbreviations should not sacrifice clarity
 
 It's generally preferred NOT to use abbreviations. If you really need to use abbreviations, for example in a variable name or in a table cell, define it explicitly.
