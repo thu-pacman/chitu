@@ -96,7 +96,6 @@ from chitu.optdep import (
     triton,
 )
 
-
 has_triton_ops = bool(triton) and has_accelerator()
 # `chitu.ops.triton_ops` imports triton at module level, so it cannot be
 # imported on a platform without it -- Ascend, for one. Only the fp8 MLA cache

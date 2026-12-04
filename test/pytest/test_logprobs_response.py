@@ -179,7 +179,6 @@ def test_response_final_token_logprob_matches_sampled_token(
     stream = make_data_stream()
     stream.output_parser.params = SimpleNamespace(enable_reasoning=False)
     response.req.async_stream = stream
-    response.async_stream = stream
     accepted_tokens = accepted_prefix + [sampled_token]
     expected_text = "".join(str(token) for token in accepted_tokens)
     response.req.output = expected_text

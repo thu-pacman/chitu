@@ -20,7 +20,6 @@ from chitu.moe.load_balancer.base_dynamic_planner import (
 
 from chitu.optdep import torch_npu
 
-
 logger = getLogger(__name__)
 
 

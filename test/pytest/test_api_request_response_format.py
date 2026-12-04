@@ -613,7 +613,7 @@ def create_chat_client(monkeypatch, captured):
         req.async_stream = StaticStream([(VALID_SAFETY_JSON, False, (None, None))])
         req.finish_reason = FinishReason.STOP
 
-    monkeypatch.setattr(openai_api, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     return TestClient(api_server.app, raise_server_exceptions=False)
 
 
@@ -840,7 +840,7 @@ def create_responses_client(monkeypatch, captured):
         req.async_stream = StaticStream([("hi", False, (None, None))])
         req.finish_reason = FinishReason.STOP
 
-    monkeypatch.setattr(responses_api, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     api_server.set_server_status(initialized=True)
     return TestClient(api_server.app)
 

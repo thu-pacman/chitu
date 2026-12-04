@@ -8,7 +8,6 @@ import torch
 
 from chitu.optdep import triton
 
-
 if triton:
     from chitu.ops.triton_ops.triton_group_gemm import fused_moe_kernel_int8
     from chitu.ops.triton_ops.utils import to_triton_dtype

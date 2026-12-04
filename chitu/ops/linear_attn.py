@@ -9,7 +9,6 @@ from chitu.lazy import eval_lazy, make_lazy_op
 from chitu.ops.utils import check_checkpoint_args, make_op_dispatcher
 from chitu.device_type import is_enflame, is_hygon, is_muxi
 
-
 if is_muxi():
     has_fla = False
 else:

@@ -121,7 +121,7 @@ def test_responses_endpoint_returns_text_response(monkeypatch):
     monkeypatch.setattr(
         responses_api.UserRequest, "from_request_params", lambda params: fake_req
     )
-    monkeypatch.setattr(responses_api, "submit_request", _submit_request_passthrough)
+    monkeypatch.setattr(serve_common, "submit_request", _submit_request_passthrough)
 
     response = client.post(
         "/v1/responses",
@@ -158,7 +158,7 @@ def test_responses_endpoint_streams_sse_events(monkeypatch):
     monkeypatch.setattr(
         responses_api.UserRequest, "from_request_params", lambda params: fake_req
     )
-    monkeypatch.setattr(responses_api, "submit_request", _submit_request_passthrough)
+    monkeypatch.setattr(serve_common, "submit_request", _submit_request_passthrough)
 
     with client.stream(
         "POST",
@@ -203,7 +203,7 @@ def test_responses_endpoint_returns_function_call_item(monkeypatch):
     monkeypatch.setattr(
         responses_api.UserRequest, "from_request_params", lambda params: fake_req
     )
-    monkeypatch.setattr(responses_api, "submit_request", _submit_request_passthrough)
+    monkeypatch.setattr(serve_common, "submit_request", _submit_request_passthrough)
     monkeypatch.setattr(responses_api, "get_tool_parser_cls", lambda: DummyToolParser)
 
     response = client.post(

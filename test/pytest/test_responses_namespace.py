@@ -6,9 +6,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+import chitu.serve.common as serve_common
 import chitu.serve.responses_api as api
 from chitu.finish_reason import FinishReason
 from chitu.tool_call.type_def import ChoiceDelta
@@ -105,7 +106,7 @@ def client_and_params(monkeypatch):
     def from_params(params):
         captured.append(params)
         return SimpleNamespace(
-            request_id="req_namespace",
+            request_id=params.request_id,
             prompt_len=5,
             finish_reason=FinishReason.TOOL_CALLS,
             response_format_params=None,
@@ -125,17 +126,7 @@ def client_and_params(monkeypatch):
     async def submit(req):
         pass
 
-    async def run_with_abort(http_request, request_id, result):
-        return await result
-
-    monkeypatch.setattr(api, "submit_request", submit, raising=False)
-    monkeypatch.setattr(api, "run_with_client_abort", run_with_abort, raising=False)
-    monkeypatch.setattr(
-        api,
-        "stream_with_client_abort",
-        lambda http, req_id, stream: stream,
-        raising=False,
-    )
+    monkeypatch.setattr(serve_common, "submit_request", submit)
 
     async def source(req):
         # Prefix is itself a valid tool name: don't emit it as the identity
@@ -156,8 +147,10 @@ def client_and_params(monkeypatch):
     app = FastAPI()
 
     @app.post("/v1/responses")
-    async def responses(request: api.ResponsesCreateRequest):
-        return await api.handle_responses_request(request=request, priority=0)
+    async def responses(http_request: Request, request: api.ResponsesCreateRequest):
+        return await serve_common.serve_inference_request(
+            http_request, request, 0, prepare_request=api.prepare_responses
+        )
 
     with TestClient(app) as client:
         yield client, captured

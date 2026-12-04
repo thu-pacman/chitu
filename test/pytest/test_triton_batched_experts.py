@@ -13,7 +13,6 @@ from chitu.moe.batched_routed_activation import (
 
 from chitu.optdep import triton
 
-
 if triton:
     from chitu.moe.experts.triton_batched_experts import triton_batched_experts
 from chitu.testing import assert_close

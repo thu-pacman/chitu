@@ -101,7 +101,6 @@ from chitu.dsa_indexer_backend import DSAIndexer
 
 from chitu.optdep import torch_npu  # noqa: F401
 
-
 logger = getLogger(__name__)
 pd_stage_logger = get_category_logger(LogCategory.PD_STAGE)
 

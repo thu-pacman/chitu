@@ -19,7 +19,6 @@ from chitu.distributed.pd_disaggregation.kv_transfer.transfer_plan import (
     create_transfer_plan,
 )
 
-
 _P_LAYER_PARTITION = (20, 20, 20, 19)  # 78 backbone + one MTP layer.
 
 

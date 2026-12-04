@@ -150,7 +150,7 @@ Completes the user's raw sequence without treating it as chat, so no chat templa
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `conversation_id` | `string` | — | Unique identifier for the completion request. Generated automatically when omitted. |
+| `conversation_id` | `string` | — | Accepted for compatibility. The server assigns the completion ID. |
 | `prompt` | `string` \| `list[integer]` | **required** | Raw text prompt or token ID sequence to complete without applying a chat template. |
 | `max_tokens` | `integer` \| `null` | `null` | Maximum number of tokens to generate. Uses the server default when omitted. |
 | `stream` | `boolean` | `false` | Whether to stream the response using SSE. |

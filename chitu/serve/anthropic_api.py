@@ -8,9 +8,10 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Annotated, Optional, Literal
+from functools import partial
 from logging import getLogger
 
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chitu.serve.api_docs import DocField
@@ -36,11 +37,7 @@ if not DOC_GENERATION:
     from chitu.serve.common import (
         build_chat_template_kwargs,
         require_reportable,
-        submit_request,
-    )
-    from chitu.serve.abort import (
-        run_with_client_abort,
-        stream_with_client_abort,
+        PreparedRequest,
     )
 
 logger = getLogger(__name__)
@@ -847,12 +844,13 @@ async def anthropic_completion_stream_from_async_stream(
     )
 
 
-async def handle_messages_request(
-    *,
-    request: AnthropicMessagesRequest,
-    priority: int,
-    http_request: Optional[Any] = None,
-):
+async def prepare_messages(
+    request: AnthropicMessagesRequest, priority: int, request_id: str
+) -> JSONResponse | PreparedRequest:
+    """Prepare an Anthropic Messages request with its scheduling priority and engine ID.
+
+    Return a protocol validation error or the request and its response callbacks.
+    """
     try:
         tools = normalize_anthropic_tools(request.tools)
         tool_config = map_anthropic_tool_choice(request.tool_choice)
@@ -898,7 +896,7 @@ async def handle_messages_request(
 
     req_params = RequestParams(
         messages=internal_messages,
-        request_id=gen_req_id(),
+        request_id=request_id,
         logprobs=False,
         top_logprobs=None,
         max_new_tokens=max_new_tokens,
@@ -919,26 +917,28 @@ async def handle_messages_request(
     except (PromptTooLongError, InvalidToolCallArgumentsError) as e:
         return anthropic_error(400, "invalid_request_error", str(e))
 
-    await submit_request(user_req)
-    if request.stream:
-        return StreamingResponse(
-            stream_with_client_abort(
-                http_request,
-                user_req.request_id,
-                anthropic_stream_from_async_stream(
-                    user_req=user_req, response_model=response_model
-                ),
-            ),
-            media_type="text/event-stream",
-        )
+    return PreparedRequest(
+        user_request=user_req,
+        stream_events=partial(
+            anthropic_stream_from_async_stream,
+            user_req=user_req,
+            response_model=response_model,
+        ),
+        collect_response_body=partial(
+            _collect_messages_body, user_req, response_model, request.stop_sequences
+        ),
+    )
 
-    reasoning_text, response_text, tool_text = await run_with_client_abort(
-        http_request,
-        user_req.request_id,
-        collect_reasoning_and_text(user_req.async_stream),
+
+async def _collect_messages_body(
+    user_req: UserRequest, response_model: str, stop_sequences: list[str] | None
+) -> dict[str, Any]:
+    """Collect engine output using the requested stop sequences and encode the messages body."""
+    reasoning_text, response_text, tool_text = await collect_reasoning_and_text(
+        user_req.async_stream
     )
     output_text, stop_reason_override, stop_sequence = apply_stop_sequences_weak(
-        response_text, request.stop_sequences
+        response_text, stop_sequences
     )
     stop_reason = stop_reason_override or map_finish_reason_to_stop_reason(
         require_reportable(user_req)
@@ -970,18 +970,16 @@ async def handle_messages_request(
         content_blocks.append({"type": "text", "text": output_text})
     if tool_calls:
         content_blocks.extend(tool_calls_to_anthropic_blocks(tool_calls))
-    return JSONResponse(
-        {
-            "id": f"msg_{user_req.request_id}",
-            "type": "message",
-            "role": "assistant",
-            "model": response_model,
-            "content": content_blocks,
-            "stop_reason": stop_reason,
-            "stop_sequence": stop_sequence,
-            "usage": _messages_usage(user_req, user_req.async_stream.tokens_len),
-        }
-    )
+    return {
+        "id": f"msg_{user_req.request_id}",
+        "type": "message",
+        "role": "assistant",
+        "model": response_model,
+        "content": content_blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
+        "usage": _messages_usage(user_req, user_req.async_stream.tokens_len),
+    }
 
 
 async def collect_text(async_stream) -> str:
@@ -994,12 +992,13 @@ async def collect_text(async_stream) -> str:
     return "".join(chunks)
 
 
-async def handle_completion_request(
-    *,
-    request: AnthropicCompletionRequest,
-    priority: int,
-    http_request: Optional[Any] = None,
-):
+async def prepare_completion(
+    request: AnthropicCompletionRequest, priority: int, request_id: str
+) -> JSONResponse | PreparedRequest:
+    """Prepare a legacy Anthropic completion request with its scheduling priority and engine ID.
+
+    Return a protocol validation error or the request and its response callbacks.
+    """
     try:
         response_model = resolve_requested_model_or_error(request.model)
     except ValueError as e:
@@ -1020,7 +1019,7 @@ async def handle_completion_request(
     try:
         user_req = UserRequest.from_prompt_text(
             prompt_text,
-            gen_req_id(),
+            request_id,
             max_new_tokens=(
                 request.max_tokens_to_sample
                 if request.max_tokens_to_sample is not None
@@ -1039,37 +1038,34 @@ async def handle_completion_request(
     except Exception as e:
         return anthropic_error(400, "invalid_request_error", f"Tokenize error: {e}")
 
-    await submit_request(user_req)
-
-    if request.stream:
-        return StreamingResponse(
-            stream_with_client_abort(
-                http_request,
-                user_req.request_id,
-                anthropic_completion_stream_from_async_stream(
-                    req=user_req, response_model=response_model
-                ),
-            ),
-            media_type="text/event-stream",
-        )
-
-    output_text = await run_with_client_abort(
-        http_request,
-        user_req.request_id,
-        collect_text(user_req.async_stream),
+    return PreparedRequest(
+        user_request=user_req,
+        stream_events=partial(
+            anthropic_completion_stream_from_async_stream,
+            req=user_req,
+            response_model=response_model,
+        ),
+        collect_response_body=partial(
+            _collect_completion_body, user_req, response_model, request.stop_sequences
+        ),
     )
+
+
+async def _collect_completion_body(
+    user_req: UserRequest, response_model: str, stop_sequences: list[str] | None
+) -> dict[str, Any]:
+    """Collect engine output using the requested stop sequences and encode the completion body."""
+    output_text = await collect_text(user_req.async_stream)
     output_text, stop_reason_override, stop_sequence = apply_stop_sequences_weak(
-        output_text, request.stop_sequences
+        output_text, stop_sequences
     )
     stop_reason = stop_reason_override or map_finish_reason_to_completion_stop_reason(
         require_reportable(user_req)
     )
-    return JSONResponse(
-        {
-            "type": "completion",
-            "completion": output_text,
-            "stop_reason": stop_reason,
-            "stop_sequence": stop_sequence,
-            "model": response_model,
-        }
-    )
+    return {
+        "type": "completion",
+        "completion": output_text,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
+        "model": response_model,
+    }

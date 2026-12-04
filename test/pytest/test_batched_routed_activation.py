@@ -22,7 +22,6 @@ from chitu.testing import gen_token_to_expert_indices
 
 from chitu.optdep import chitu_backend, triton, torch_npu, muxi_layout_kernels
 
-
 if triton:
     from chitu.ops.triton_ops.moe_sum import (
         moe_sum_per_token_triton,

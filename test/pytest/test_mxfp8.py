@@ -13,7 +13,6 @@ from chitu.testing import assert_close
 
 from chitu.optdep import triton
 
-
 BLOCK_SIZE = 32
 SCALE_BLOCK_SHAPE = [1, 32]
 

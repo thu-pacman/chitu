@@ -15,7 +15,6 @@ from chitu.testing import assert_close, gen_token_to_expert_indices, AssertOpCal
 
 from chitu.optdep import triton, torch_npu, chitu_backend
 
-
 _I32_MAX = 2**31 - 1
 
 
