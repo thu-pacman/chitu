@@ -22,6 +22,7 @@ if has_triton_impl:
     from chitu.ops.triton_ops import (
         causal_conv1d_update_triton,
         causal_conv1d_update_gcu_b1_inplace,
+        causal_conv1d_update_all_state_triton,
         causal_conv1d_prefill_triton,
     )
 
@@ -192,6 +193,106 @@ def causal_conv1d_update_qwen3_next(
             this_hidden_states, old_hidden_states, weight
         )
     return causal_conv1d_update(this_hidden_states, old_hidden_states, weight)
+
+
+@make_op_dispatcher
+def causal_conv1d_update_all_state(
+    this_hidden_states: torch.Tensor,
+    old_hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    impl: str = "auto",
+):
+    """Apply causal convolution to multiple tokens and return every intermediate state.
+
+    Args:
+        this_hidden_states: (batch_size, num_tokens, hidden_size)
+        old_hidden_states: (batch_size, hidden_size, state_len)
+        weight: (hidden_size, 1, state_len)
+
+    Returns:
+        outputs: (batch_size, num_tokens, hidden_size)
+        new_hidden_states: (batch_size, num_tokens, hidden_size, state_len)
+
+    ``new_hidden_states[:, i]`` is the state after consuming
+    ``this_hidden_states[:, i]``. The outputs include the same SiLU activation as
+    ``causal_conv1d_update``.
+    """
+    raise NotImplementedError
+
+
+@causal_conv1d_update_all_state.register_auto
+def _auto_causal_conv1d_update_all_state():
+    if has_triton_impl:
+        return "triton"
+    return "torch"
+
+
+@causal_conv1d_update_all_state.register("torch")
+def causal_conv1d_update_all_state_torch(
+    this_hidden_states: torch.Tensor,
+    old_hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+):
+    batch_size, num_tokens, hidden_size = this_hidden_states.shape
+    state_len = old_hidden_states.shape[-1]
+    assert old_hidden_states.shape == (batch_size, hidden_size, state_len)
+    assert weight.shape == (hidden_size, 1, state_len)
+    assert state_len > 0
+
+    if batch_size == 0 or num_tokens == 0:
+        return (
+            torch.empty_like(this_hidden_states),
+            torch.empty(
+                (batch_size, num_tokens, hidden_size, state_len),
+                dtype=old_hidden_states.dtype,
+                device=old_hidden_states.device,
+            ),
+        )
+
+    # The window for token i is the last state_len values of
+    # [old_state, this_hidden_states[:, : i + 1]]. Dropping the oldest old-state
+    # element before unfold gives exactly one window per token, with no unused
+    # leading window to slice away.
+    full = torch.cat([old_hidden_states, this_hidden_states.transpose(1, 2)], dim=-1)
+    windows = full[..., 1:].unfold(-1, state_len, 1)  # (B, H, T, state_len)
+    outputs = torch.einsum("bhtw,hw->bth", windows.to(weight.dtype), weight.squeeze(1))
+    outputs = F.silu(outputs).to(this_hidden_states.dtype)
+    new_hidden_states = windows.transpose(1, 2).to(old_hidden_states.dtype).contiguous()
+    return outputs, new_hidden_states
+
+
+@causal_conv1d_update_all_state.register("ref")
+def causal_conv1d_update_all_state_ref(
+    this_hidden_states: torch.Tensor,
+    old_hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+):
+    batch_size, num_tokens, hidden_size = this_hidden_states.shape
+    state_len = old_hidden_states.shape[-1]
+    assert old_hidden_states.shape == (batch_size, hidden_size, state_len)
+    assert weight.shape == (hidden_size, 1, state_len)
+    assert state_len > 0
+
+    outputs = torch.empty_like(this_hidden_states)
+    new_hidden_states = torch.empty(
+        (batch_size, num_tokens, hidden_size, state_len),
+        dtype=old_hidden_states.dtype,
+        device=old_hidden_states.device,
+    )
+    state = old_hidden_states
+    for i in range(num_tokens):
+        outputs[:, i], state = causal_conv1d_update(
+            this_hidden_states[:, i], state, weight
+        )
+        new_hidden_states[:, i] = state
+    return outputs, new_hidden_states
+
+
+causal_conv1d_update_all_state.register_candidate("triton")
+if has_triton_impl:
+    causal_conv1d_update_all_state.register("triton")(
+        causal_conv1d_update_all_state_triton
+    )
 
 
 @make_op_dispatcher

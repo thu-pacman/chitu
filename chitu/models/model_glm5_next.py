@@ -59,6 +59,7 @@ from chitu.ops import (
     blockfp8_weight_dequant,
     causal_conv1d_prefill,
     causal_conv1d_update,
+    causal_conv1d_update_all_state,
     chunk_kimi_delta_attention,
     read_from_dense_kv_cache,
     read_from_paged_kv_cache,
@@ -1073,19 +1074,10 @@ class Glm5NextLinearAttention(nn.Module):
             )
         elif is_mtp_decode_stage:
             qkv = qkv.view(-1, self.mtp_size, qkv.shape[-1])
-            qkv_out = torch.empty_like(qkv)
-            conv_state_out = torch.empty(
-                (qkv.shape[0], self.mtp_size, *conv_state.shape[1:]),
-                device=qkv.device,
-                dtype=conv_state.dtype,
+            qkv, conv_state = causal_conv1d_update_all_state(
+                qkv, conv_state, self.conv1d.weight, impl=self.conv_impl
             )
-            for step in range(self.mtp_size):
-                qkv_out[:, step], conv_state = causal_conv1d_update(
-                    qkv[:, step], conv_state, self.conv1d.weight, impl=self.conv_impl
-                )
-                conv_state_out[:, step] = conv_state
-            qkv = qkv_out.view(-1, qkv_out.shape[-1])
-            conv_state = conv_state_out
+            qkv = qkv.view(-1, qkv.shape[-1])
         else:
             qkv, conv_state = causal_conv1d_prefill(
                 qkv,
