@@ -398,7 +398,7 @@ The output is a self-contained AppImage executable, which can be run directly. A
 
 ## Running and Testing without Starting a Service
 
-The following command run with settings in [Chitu CLI Arguments](CLI.md). Definitions of all runtime config fields of chitu can be checked in that document. You may override them with command line arguments (See [Hydra documents](https://hydra.cc/docs/advanced/override_grammar/basic/) for details). You may also override the entire config file with environment variable `CHITU_CONFIG_PATH=<path/to/config/directory>` and `CHITU_CONFIG_NAME=<your_config_file.yaml>`. The overriding config directory should contain all the config files directly or indirectly nested, including model config files.
+The following command run with settings in [Chitu CLI Arguments](CLI.md). Definitions of all runtime config fields of chitu can be checked in that document. You may override them with command line arguments (See [Hydra documents](https://hydra.cc/docs/advanced/override_grammar/basic/) for details). You may also override the entire config file with environment variable `CHITU_CONFIG_PATH=<path/to/config/directory>` and `CHITU_CONFIG_NAME=<your_config_file.yaml>`. The overriding config directory should contain all the config files directly or indirectly nested, including model config files. To change only some items and keep the other items at their default values, write the items into a config file and select the file with `--config-dir` and `--config-name`; see [Deploy with a Config File](#deploy-with-a-config-file). The commands in this section accept these two options as well.
 
 ### Example: Running DeepSeek-R1
 
@@ -858,6 +858,85 @@ torchrun --nnodes 1 \
     infer.use_cuda_graph=True
 ```
 
+### Deploy with a Config File
+
+Instead of passing every setting on the command line, you can write the settings of a deployment into one YAML file and tell Chitu to use that file. The file only needs to contain the items you want to change. All other items keep the values from the default config files installed with Chitu (`chitu/config`, described in [Chitu CLI Arguments](CLI.md)).
+
+The following file contains the same settings as the command line example above:
+
+```yaml
+# /etc/chitu/prod.yaml
+defaults:
+  # Include the default config of Chitu. Items not written in this file take their values from it.
+  - serve_config
+  # Select the model, in the same way as `models=DeepSeek-R1` on the command line.
+  - override models: DeepSeek-R1
+  # Keep this as the last item of `defaults`, so that the items written below override the items above.
+  - _self_
+
+# Items to override, organized in the same structure as the command line arguments.
+models:
+  ckpt_dir: /data/DeepSeek-R1
+infer:
+  cache_type: paged
+  pp_size: 1
+  tp_size: 8
+  attn_type: flash_infer
+  mla_absorb: absorb-without-precomp
+  raise_lower_bit_float_to: bfloat16
+  max_batch_size: 1
+  max_seq_len: 4096
+  use_cuda_graph: True
+serve:
+  port: 21002
+```
+
+Start the service with the directory of the file and the file name:
+
+```bash
+# Start service at localhost:21002
+export WORLD_SIZE=8
+torchrun --nnodes 1 \
+    --nproc_per_node 8 \
+    --master_port=22525 \
+    -m chitu \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+`--config-dir` and `--config-name` are command line options of [Hydra](https://hydra.cc/docs/intro/), the configuration library used by Chitu. `--config-dir` adds a directory to the directories where config files are searched, and `--config-name` selects the config file to start with. The test scripts and benchmarks in [Running and Testing without Starting a Service](#running-and-testing-without-starting-a-service) accept `--config-dir` and `--config-name` as well.
+
+Command line arguments and config files serve different purposes. Use command line arguments to try out settings, for example while debugging or benchmarking. Use a config file when the same settings should be applied every time a service starts, for example for a production service. The two can be used in one command[^chitu-run-argument-order], and command line arguments override the items in the file. To print the final config without starting the service, append `--cfg job`.
+
+[^chitu-run-argument-order]: With chitu.run, `--config-dir` and `--config-name` are supported only after all `key=value` arguments.
+
+Please follow these rules when writing the file:
+
+- The `defaults` list is required. Without `- serve_config`, none of the default items exist and Chitu fails to start.
+- The names of the files in your config directory must differ from the names of the default config files. Chitu searches `chitu/config` before the directory given by `--config-dir`, so a file with the same name as a default one (e.g. `serve_config.yaml` or `models/Qwen2-7B-Instruct.yaml`) is ignored in favor of the default one. To customize a default file, copy it into your config directory under a new name (e.g. `models/my-qwen.yaml`) and select the new name with `- override models: my-qwen`.
+
+When deploying with chitu.run, the service runs inside a container, so the config directory must be mounted into the container at the same path, and `--config-dir` must be an absolute path. The mount is passed to the container runtime through `boot.extra_apptainer_args` or `boot.extra_docker_args`.
+
+For Apptainer:
+
+```bash
+./chitu.run boot.n_gpus_per_node=8 \
+    "boot.extra_apptainer_args=[-B,/etc/chitu:/etc/chitu]" \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+For Docker:
+
+```bash
+./chitu.run boot.n_gpus_per_node=8 \
+    "boot.extra_docker_args=[-v,/etc/chitu:/etc/chitu]" \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+> Note: The environment variables `CHITU_CONFIG_PATH` and `CHITU_CONFIG_NAME` work differently: they replace the default config directory entirely, so the directory must contain all the config files, including the model config files. Use `--config-dir` and `--config-name` when you only want to change some items.
+
 ### API Parameters
 
 Test the service via OpenAI-compatible API:
@@ -1094,11 +1173,13 @@ Runtime:
 | ------------------------------- | ---------------------------- | ------------------------------------------------------ |
 | `CHITU_LOG_STACK_TRACE`         | `0`, `1`                     | Log stack trace after each log message.                |
 | `CHITU_DEBUG`                   | `0`, `1`                     | Debug mode. Currently this flag enables some timers.   |
-| `CHITU_CONFIG_PATH`             | Path to a directory          | Override the config directory.                         |
-| `CHITU_CONFIG_NAME`             | Config file name w/o .yml    | Override the entry config file name.                   |
+| `CHITU_CONFIG_PATH`             | Path to a directory          | Replace the config directory bundled with Chitu.       |
+| `CHITU_CONFIG_NAME`             | Config file name w/o .yml    | Replace the entry config file bundled with Chitu.      |
 | `CHITU_PREPROCESS_AND_SAVE_DIR` | Path to a directory          | Output directory for `script/preprocess_and_save.py`   |
 | `CHITU_TORCH_PROFILER_OUTPUT_ROOT` | Path to a directory        | Root directory for Torch Profiler trace files. See [Profiling](./PROFILING.md). |
 | `CHITU_MEM_TRACK`              | `0`, `1`                     | Enable startup-time CUDA memory tracking. See [Profiling](./PROFILING.md). |
 | `CHITU_MEM_TRACK_MAX_ENTRIES`  | Integer                      | Ring-buffer size for CUDA memory tracking. See [Profiling](./PROFILING.md). |
 | `CHITU_MEM_TRACK_SNAPSHOT_DIR` | Path to a directory          | Output directory for CUDA memory snapshots. See [Profiling](./PROFILING.md). |
 | `CHITU_CLIENT_ABORT_POLL_INTERVAL_S` | Seconds (default `0.2`) | Fallback poll interval for a client disconnect, used only when requests are served without the built-in ASGI middleware. Lower values stop abandoned requests sooner at the cost of more frequent polling. |
+
+`CHITU_CONFIG_PATH` and `CHITU_CONFIG_NAME` replace the default config directory as a whole. To change only some items, use `--config-dir` and `--config-name` instead; see [Deploy with a Config File](#deploy-with-a-config-file).
