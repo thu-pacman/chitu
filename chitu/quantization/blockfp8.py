@@ -1201,7 +1201,7 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
         self.group_n = group_n
         self.group_k = group_k
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None
@@ -1217,6 +1217,7 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
             group_n=self.group_n,
             group_k=self.group_k,
             soft_fp8=(get_global_args().infer.raise_lower_bit_float_to == "bfloat16"),
+            contiguous_output=contiguous_output,
         )
 
         if bs is not None:
