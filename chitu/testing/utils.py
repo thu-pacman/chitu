@@ -19,7 +19,6 @@ import torch
 from chitu.device_type import has_accelerator
 from chitu.ops.utils import add_op_callback, remove_op_callback
 
-
 TConfig = TypeVar("TConfig")
 logger = logging.getLogger(__name__)
 

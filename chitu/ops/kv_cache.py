@@ -582,6 +582,9 @@ def convert_req_index_to_global_ragged_index_triton_impl(
         token_indices,
         causal=causal,
         NUM_TOPK_TOKENS=num_topk_tokens,
+        BLOCK_N=(
+            triton.next_power_of_2(num_topk_tokens) if req_id.numel() >= 256 else 128
+        ),
     )
 
 

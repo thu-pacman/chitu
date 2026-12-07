@@ -38,7 +38,6 @@ from chitu.distributed.comm_group import CommGroup
 
 from chitu.optdep import triton
 
-
 logger = getLogger(__name__)
 
 

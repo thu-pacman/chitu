@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import time
+from functools import partial
 from logging import getLogger
 from typing import (
     Annotated,
@@ -17,7 +18,7 @@ from typing import (
     Optional,
 )
 
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chitu.finish_reason import FinishReason
@@ -41,13 +42,9 @@ if not DOC_GENERATION:
     from chitu.serve.common import (
         build_chat_template_kwargs,
         require_reportable,
-        submit_request,
+        PreparedRequest,
     )
     from chitu.sampling.utils import validate_response_format_grammar
-    from chitu.serve.abort import (
-        run_with_client_abort,
-        stream_with_client_abort,
-    )
 
 logger = getLogger(__name__)
 
@@ -1413,12 +1410,13 @@ async def responses_stream_from_async_stream(
     yield emit(event_name, {"type": event_name, "response": response})
 
 
-async def handle_responses_request(
-    *,
-    request: ResponsesCreateRequest,
-    priority: int,
-    http_request: Optional[Any] = None,
-):
+async def prepare_responses(
+    request: ResponsesCreateRequest, priority: int, request_id: str
+) -> JSONResponse | PreparedRequest:
+    """Prepare an OpenAI Responses request with its scheduling priority and engine ID.
+
+    Return a protocol validation error or the request and its response callbacks.
+    """
     created_at = int(time.time())
     try:
         response_model = resolve_requested_model_or_error(request.model)
@@ -1499,7 +1497,6 @@ async def handle_responses_request(
         enable_thinking, reasoning_effort_from_request(request)
     )
 
-    request_id = gen_req_id()
     ignored_types = [
         tool.get("type")
         for tool in request.tools
@@ -1547,33 +1544,13 @@ async def handle_responses_request(
         )
         if error is not None:
             return responses_error(422, "invalid_request_error", error)
-    await submit_request(user_req)
 
-    if request.stream:
-        return StreamingResponse(
-            stream_with_client_abort(
-                http_request,
-                user_req.request_id,
-                responses_stream_from_async_stream(
-                    created_at=created_at,
-                    user_req=user_req,
-                    request=request,
-                    response_model=response_model,
-                    public_tools=public_tools,
-                    public_tool_choice=public_tool_choice,
-                    tool_names=tool_names,
-                ),
-            ),
-            media_type="text/event-stream",
+    async def collect_response_body() -> dict[str, Any]:
+        """Collect this request's output items and return its Responses API body."""
+        output_text, output_items = await collect_response_output(
+            req=user_req, tool_names=tool_names
         )
-
-    output_text, output_items = await run_with_client_abort(
-        http_request,
-        user_req.request_id,
-        collect_response_output(req=user_req, tool_names=tool_names),
-    )
-    return JSONResponse(
-        build_responses_response(
+        return build_responses_response(
             created_at=created_at,
             request=request,
             response_model=response_model,
@@ -1583,4 +1560,18 @@ async def handle_responses_request(
             public_tools=public_tools,
             public_tool_choice=public_tool_choice,
         )
+
+    return PreparedRequest(
+        user_request=user_req,
+        stream_events=partial(
+            responses_stream_from_async_stream,
+            created_at=created_at,
+            user_req=user_req,
+            request=request,
+            response_model=response_model,
+            public_tools=public_tools,
+            public_tool_choice=public_tool_choice,
+            tool_names=tool_names,
+        ),
+        collect_response_body=collect_response_body,
     )

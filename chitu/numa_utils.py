@@ -15,7 +15,6 @@ from chitu.device_type import is_hygon, is_nvidia
 
 from chitu.optdep import numa
 
-
 logger = getLogger(__name__)
 
 

@@ -537,7 +537,7 @@ class TestBuildUserRequestReasoningEffort:
         req = openai_api.ChatRequest(
             messages=[{"role": "user", "content": "hi"}], **chat_request_fields
         )
-        asyncio.run(openai_api.build_user_request(req))
+        asyncio.run(openai_api.build_user_request(req, request_id="test-request"))
         return captured["params"].chat_template_kwargs
 
     def test_no_reasoning_effort_absent_from_kwargs(self, monkeypatch):
@@ -610,7 +610,7 @@ class TestBuildUserRequestMaxNewTokens:
         req = openai_api.ChatRequest(
             messages=[{"role": "user", "content": "hi"}], **chat_request_fields
         )
-        asyncio.run(openai_api.build_user_request(req))
+        asyncio.run(openai_api.build_user_request(req, request_id="test-request"))
         return captured["params"].max_new_tokens
 
     def test_omitted_uses_serve_default(self, monkeypatch):

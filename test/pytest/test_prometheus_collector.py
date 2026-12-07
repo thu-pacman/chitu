@@ -6,6 +6,7 @@ from chitu.backend import Backend
 from chitu.metrics import PrometheusMetricsCollector, metrics_runtime_context
 from chitu.metrics.definitions import MetricContext
 import re
+from unittest.mock import Mock
 from omegaconf import OmegaConf
 from chitu.global_vars import set_global_args
 
@@ -155,6 +156,82 @@ def test_PrometheusMetricsCollector(rank_dp, monkeypatch):
                 assert target_sample.value == 100
 
     assert PrometheusMetricsCollector._instance is None
+
+
+@pytest.fixture
+def collector_endpoint_setup(monkeypatch):
+    from chitu.metrics import prometheus_collector as pc
+
+    args = OmegaConf.create(
+        {"infer": {"mtp_size": 1}, "boot": {"restart_instance_id": 4}}
+    )
+    monkeypatch.setattr(pc, "get_global_args", lambda: args)
+    monkeypatch.setattr(Backend, "cache_dict", None)
+    monkeypatch.setattr(pc, "get_local_ip", lambda: "10.0.0.4")
+    find_endpoint = Mock(return_value=None)
+    start_http_server = Mock(
+        side_effect=lambda port: (Mock(server_port=port or 19001), Mock())
+    )
+    monkeypatch.setattr(pc, "find_endpoint", find_endpoint)
+    monkeypatch.setattr(pc, "start_http_server", start_http_server)
+    return args, find_endpoint, start_http_server
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "restart_id,inst_id,endpoint,expected_port,expected_bind_port",
+    [
+        (None, 4, None, 19001, 0),
+        (None, 4, ("10.0.0.4", 19002), 19001, 0),
+        (4, 4, None, 19001, 0),
+        (4, 4, ("10.0.0.4", 19002), 19002, 19002),
+        (0, 0, None, 19001, 0),
+        (0, 0, ("10.0.0.4", 19002), 19002, 19002),
+    ],
+)
+def test_collector_endpoint_startup(
+    collector_endpoint_setup,
+    role,
+    restart_id,
+    inst_id,
+    endpoint,
+    expected_port,
+    expected_bind_port,
+):
+    args, find_endpoint, start_http_server = collector_endpoint_setup
+    args.boot.restart_instance_id = restart_id
+    find_endpoint.return_value = endpoint
+    with metrics_runtime_context(
+        MetricContext(rank=6, rank_in_dp=1, inst_id=inst_id, inst_role=role)
+    ):
+        collector = PrometheusMetricsCollector.get_instance(is_create=True)
+        assert collector.addr == f"10.0.0.4:{expected_port}"
+        assert collector.port == expected_port
+        start_http_server.assert_called_once_with(expected_bind_port)
+        if restart_id is None:
+            find_endpoint.assert_not_called()
+        else:
+            find_endpoint.assert_called_once_with(
+                f"instance_{inst_id}_rank_6", "prometheus_collector_port"
+            )
+
+
+@pytest.mark.parametrize("previous_ip", ["10.0.0.5", "10.0.0.4"])
+def test_collector_endpoint_reuse_failure(collector_endpoint_setup, previous_ip):
+    _, find_endpoint, start_http_server = collector_endpoint_setup
+    find_endpoint.return_value = (previous_ip, 19002)
+    start_http_server.side_effect = OSError("Address already in use")
+    with metrics_runtime_context(
+        MetricContext(rank=6, rank_in_dp=1, inst_id=4, inst_role="decode")
+    ):
+        if previous_ip != "10.0.0.4":
+            with pytest.raises(RuntimeError, match="previous IP .* differs"):
+                PrometheusMetricsCollector.get_instance(is_create=True)
+            start_http_server.assert_not_called()
+        else:
+            with pytest.raises(OSError, match="Address already in use"):
+                PrometheusMetricsCollector.get_instance(is_create=True)
+            start_http_server.assert_called_once_with(19002)
 
 
 def test_gauge_refresh_is_throttled(monkeypatch):

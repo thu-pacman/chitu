@@ -31,6 +31,7 @@ def blockfp8_einsum_shc_hdc_shd(
     group_n: int = 128,
     group_k: int = 128,
     soft_fp8: bool = False,
+    contiguous_output: bool = False,
     impl: str = "auto",
 ):
     raise NotImplementedError
@@ -53,6 +54,7 @@ def _einsum_shc_hdc_shd_torch(
     group_n=128,
     group_k=128,
     soft_fp8=False,
+    contiguous_output=False,
 ):
     assert group_A.dim() == 3
     assert group_B.dim() == 3
@@ -64,7 +66,17 @@ def _einsum_shc_hdc_shd_torch(
         scale_block_shape=scale_block_shape,
         impl=blockfp8_weight_dequant_impl_for(soft_fp8),
     )
-    return torch.einsum("shc,hdc->shd", group_A, group_B)
+    if contiguous_output:
+        seq, n_head, _ = group_A.shape
+        y = group_A.new_empty((seq, n_head, group_B.shape[1]))
+        torch.bmm(
+            group_A.transpose(0, 1),
+            group_B.transpose(1, 2),
+            out=y.transpose(0, 1),
+        )
+        return y
+    else:
+        return torch.einsum("shc,hdc->shd", group_A, group_B)
 
 
 @blockfp8_einsum_shc_hdc_shd.register("triton", available=bool(triton))
@@ -77,6 +89,7 @@ def _einsum_shc_hdc_shd_triton(
     group_n=128,
     group_k=128,
     soft_fp8=False,
+    contiguous_output=False,
 ):
     assert group_A.dim() == 3
     assert group_B.dim() == 3

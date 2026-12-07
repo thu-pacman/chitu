@@ -91,6 +91,7 @@ from chitu.ops.hadamard import hadamard_transform
 from chitu.ops.causal_conv import (
     causal_conv1d_update,
     causal_conv1d_update_qwen3_next,
+    causal_conv1d_update_all_state,
     causal_conv1d_prefill,
 )
 from chitu.ops.norm_gate import rms_norm_gate

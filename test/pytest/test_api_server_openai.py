@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
@@ -126,21 +127,7 @@ def create_client(
         "get_tool_parser_cls",
         lambda: tool_call_utils.DummyToolParser,
     )
-    monkeypatch.setattr(
-        openai_api,
-        "submit_request",
-        unexpected_submit_request,
-    )
-    monkeypatch.setattr(
-        anthropic_api,
-        "submit_request",
-        unexpected_submit_request,
-    )
-    monkeypatch.setattr(
-        responses_api,
-        "submit_request",
-        unexpected_submit_request,
-    )
+    monkeypatch.setattr(serve_common, "submit_request", unexpected_submit_request)
     return TestClient(api_server.app, raise_server_exceptions=False)
 
 
@@ -201,7 +188,7 @@ def record_submit_until_batch(monkeypatch):
         submitted.append(user_req)
         raise _SubmitReached
 
-    monkeypatch.setattr(openai_api, "submit_request", record_submit)
+    monkeypatch.setattr(serve_common, "submit_request", record_submit)
     return submitted
 
 
@@ -215,6 +202,25 @@ def test_min_batch_size_above_admission_capacity_is_rejected(monkeypatch, comple
     assert response.json()["error"]["param"] == "min_batch_size"
     # A rejected threshold must not reach the scheduler's global, or every later
     # request would wait for a batch that admission can never let form.
+    assert serve_common.min_batch_size == 1
+
+
+def test_chat_tool_parser_failure_preserves_min_batch_size(monkeypatch):
+    create_client(monkeypatch, max_seq_len=64)
+
+    def failing_tool_parser(tools):
+        raise ValueError("invalid tool definition")
+
+    monkeypatch.setattr(openai_api, "get_tool_parser_cls", lambda: failing_tool_parser)
+    request = openai_api.ChatRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup"}}],
+        min_batch_size=2,
+    )
+    with pytest.raises(ValueError, match="invalid tool definition"):
+        asyncio.run(openai_api.prepare_chat_completion(request, 0, "req-test"))
+
     assert serve_common.min_batch_size == 1
 
 
@@ -275,7 +281,10 @@ def test_request_builder_offloads_tokenization(monkeypatch, completion):
 
     monkeypatch.setattr(task.UserRequest, "__post_init__", construct_on_event_loop)
     arrival_ts = 1.0
-    actual = asyncio.run(builder(request, arrival_ts=arrival_ts))
+    actual = asyncio.run(
+        builder(request, arrival_ts=arrival_ts, request_id="test-request")
+    )
+    assert actual.request_id == "test-request"
     assert actual.prompt_tokens == [1, 2, 3, 4, 5]
     assert actual.prompt_len == 5
     assert actual.max_new_tokens == 16
@@ -305,7 +314,43 @@ def test_internal_value_error_remains_server_error(monkeypatch, completion):
     assert response.json() == {"detail": "internal failure"}
 
 
+def test_completion_uses_server_id_for_submission_abort_and_response(monkeypatch):
+    client = create_client(monkeypatch, max_seq_len=64)
+    submitted = []
+    registered = []
+
+    async def submit(user_req):
+        submitted.append(user_req.request_id)
+        user_req.async_stream = StaticAsyncStream([("ok", False, (None, None))])
+        user_req.finish_reason = FinishReason.STOP
+
+    monkeypatch.setattr(serve_common, "submit_request", submit)
+    monkeypatch.setattr(
+        serve_common, "register_client_abort", lambda _, rid: registered.append(rid)
+    )
+    for stream in (False, True):
+        response = client.post(
+            "/v1/completions",
+            json={"prompt": "hi", "conversation_id": "client-id", "stream": stream},
+        )
+        assert response.status_code == 200
+        if stream:
+            ids = [
+                json.loads(line[6:])["id"]
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        else:
+            ids = [response.json()["id"]]
+        assert set(ids) == {submitted[-1]}
+
+    assert len(submitted) == len(set(submitted)) == 2
+    assert "client-id" not in submitted
+    assert registered == submitted
+
+
 def test_common_submit_request_rejection_returns_503(monkeypatch):
+    real_submit = serve_common.submit_request
     client = create_client(monkeypatch, max_seq_len=4096, n_insts=2)
 
     class RejectingRequestRouter:
@@ -316,7 +361,7 @@ def test_common_submit_request_rejection_returns_503(monkeypatch):
         serve_common, "get_request_router", lambda: RejectingRequestRouter()
     )
     monkeypatch.setattr(serve_common, "get_token_router", lambda: None)
-    monkeypatch.setattr(openai_api, "submit_request", serve_common.submit_request)
+    monkeypatch.setattr(serve_common, "submit_request", real_submit)
 
     response = post_chat_completion(client)
 
@@ -346,22 +391,11 @@ def test_broken_tool_call_history_is_replayed_in_completions_api(monkeypatch):
         lambda: tool_call_utils._registere_parsers["GLM47ToolParser"],
     )
 
-    real_build_user_request = openai_api.build_user_request
-
-    async def build_with_static_stream(request, priority, arrival_ts=None):
-        # Run the real build so the repaired history reaches the formatter, then
-        # give the handler a finished stream instead of a scheduled request.
-        user_req = await real_build_user_request(request, priority, arrival_ts)
+    async def submit(user_req):
         user_req.async_stream = StaticAsyncStream([("ok", False, (None, None))])
         user_req.finish_reason = FinishReason.STOP
-        return user_req
 
-    monkeypatch.setattr(openai_api, "build_user_request", build_with_static_stream)
-
-    async def submit(_request):
-        return None
-
-    monkeypatch.setattr(openai_api, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
 
     response = client.post(
         "/v1/chat/completions",
@@ -435,7 +469,7 @@ def test_broken_tool_call_history_is_replayed_in_responses_api(monkeypatch):
     async def submit(_request):
         return None
 
-    monkeypatch.setattr(responses_api, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
 
     response = client.post(
         "/v1/responses",

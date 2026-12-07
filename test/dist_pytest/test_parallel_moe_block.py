@@ -56,7 +56,6 @@ from chitu.optdep import (
     torch_npu,
 )
 
-
 has_marlin = bool(chitu_backend) and hasattr(chitu_backend, "gptq_marlin_gemm")
 has_marlin_moe = has_marlin and hasattr(chitu_backend, "moe_wna16_marlin_gemm")
 

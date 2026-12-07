@@ -3,6 +3,7 @@ import torch
 
 from chitu.ops import (
     causal_conv1d_update,
+    causal_conv1d_update_all_state,
     causal_conv1d_update_qwen3_next,
     causal_conv1d_prefill,
 )
@@ -102,6 +103,57 @@ def test_causal_conv1d_update_fp32_weight(impl):
     )
     assert_close(output, output_bf16, atol=5e-2, rtol=5e-2)
     assert_close(new_hidden_state, new_hidden_state_bf16, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("batch_size", [0, 1, 4])
+@pytest.mark.parametrize("num_tokens", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("impl", ["ref", "torch", "triton"])
+def test_causal_conv1d_update_all_state(batch_size, num_tokens, weight_dtype, impl):
+    if impl == "triton" and not triton:
+        pytest.skip("triton is missing")
+
+    hidden_size, state_len = 2048, 4
+    old_hidden_state = torch.randn(
+        batch_size, hidden_size, state_len, dtype=torch.bfloat16, device="cuda"
+    )
+    this_hidden_state = torch.randn(
+        batch_size, num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    weight = torch.randn(hidden_size, 1, state_len, dtype=weight_dtype, device="cuda")
+
+    output, new_hidden_state = causal_conv1d_update_all_state(
+        this_hidden_state, old_hidden_state, weight, impl=impl
+    )
+
+    output_ref = torch.empty_like(this_hidden_state)
+    new_hidden_state_ref = torch.empty(
+        batch_size,
+        num_tokens,
+        hidden_size,
+        state_len,
+        dtype=old_hidden_state.dtype,
+        device=old_hidden_state.device,
+    )
+    state = old_hidden_state
+    for i in range(num_tokens):
+        output_ref[:, i], state = causal_conv1d_update(
+            this_hidden_state[:, i], state, weight, impl="ref"
+        )
+        new_hidden_state_ref[:, i] = state
+
+    assert output.shape == (batch_size, num_tokens, hidden_size)
+    assert new_hidden_state.shape == (
+        batch_size,
+        num_tokens,
+        hidden_size,
+        state_len,
+    )
+    assert output.dtype == this_hidden_state.dtype
+    assert new_hidden_state.dtype == old_hidden_state.dtype
+    assert new_hidden_state.is_contiguous()
+    assert_close(output, output_ref, atol=1e-2, rtol=1e-2)
+    assert_close(new_hidden_state, new_hidden_state_ref, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(not is_enflame(), reason="Enflame GCU is required")

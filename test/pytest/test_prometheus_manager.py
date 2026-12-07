@@ -93,7 +93,8 @@ def test_PrometheusServerManager():
                     "prometheus_data_dir": "prometheus_data",
                     "prometheus_scrape_interval": 1,
                     "log_interval": 10,
-                }
+                },
+                "boot": {"restart_instance_id": None},
             }
         ),
         need_ensure=False,

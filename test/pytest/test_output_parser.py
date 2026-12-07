@@ -38,6 +38,7 @@ import chitu.async_stream as stream_module
 import chitu.dp_token_router as router_module
 import chitu.logging_utils as logging_utils
 import chitu.serve.anthropic_api as anthropic
+import chitu.serve.common as serve_common
 import chitu.serve.openai_api as chat
 import chitu.serve.responses_api as responses
 from chitu.async_stream import AsyncDataStream
@@ -1484,7 +1485,7 @@ def _post_chat(monkeypatch, req, streaming):
     async def submit(_req):
         pass
 
-    monkeypatch.setattr(chat, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     return client.post(
         "/v1/chat/completions",
         json={
@@ -1664,7 +1665,7 @@ def test_messages_json_empty_signature_can_be_passed_back(monkeypatch):
     async def submit(_req):
         pass
 
-    monkeypatch.setattr(anthropic, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     response = client.post(
         "/v1/messages",
         json={
@@ -2073,7 +2074,7 @@ def _post_messages(monkeypatch, req, streaming):
     async def submit(_req):
         pass
 
-    monkeypatch.setattr(anthropic, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     return client.post(
         "/v1/messages",
         json={
@@ -2174,7 +2175,7 @@ def _post_responses(monkeypatch, req, streaming, tools=None):
     async def submit(_req):
         pass
 
-    monkeypatch.setattr(responses, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     payload = {"model": "test-model", "input": "hello", "stream": streaming}
     if tools is not None:
         payload["tools"] = tools
@@ -2388,7 +2389,7 @@ def test_reasoning_usage_http_json_and_sse(
                 infer=SimpleNamespace(max_concurrent_requests=None),
             ),
         )
-        monkeypatch.setattr(chat, "submit_request", submit)
+        monkeypatch.setattr(serve_common, "submit_request", submit)
         payload = {
             "messages": [{"role": "user", "content": "hi"}],
             "stream": streaming,
@@ -2398,7 +2399,7 @@ def test_reasoning_usage_http_json_and_sse(
         detail_key, total_key = "completion_tokens_details", "completion_tokens"
     else:
         monkeypatch.setattr(responses.UserRequest, "from_request_params", lambda _: req)
-        monkeypatch.setattr(responses, "submit_request", submit)
+        monkeypatch.setattr(serve_common, "submit_request", submit)
         payload = {"input": "hi", "model": "test-model", "stream": streaming}
         path = "/v1/responses"
         detail_key, total_key = "output_tokens_details", "output_tokens"

@@ -90,7 +90,6 @@ from chitu.distributed.parallel_state import get_tp_size
 
 from chitu.optdep import flash_attn as _flash_attn
 
-
 # ---------------------------------------------------------------------------
 # Multimodal part
 # ---------------------------------------------------------------------------

@@ -59,7 +59,12 @@ def append_to_paged_kv_cache_triton(
         == tot_len_of_other_dims
     )
 
-    block_size = 512  # GPU block size, not page size
+    # Don't split the hidden dimension when there is enough tokens for parallelism
+    block_size = (
+        1024
+        if tot_len_of_other_dims > 512 and num_tokens > 256 and dcp_size == 1
+        else 512
+    )
     if use_i64_offsets:
         INDEX_DTYPE = tl.int64
     else:
@@ -350,7 +355,9 @@ def read_from_paged_kv_cache_triton(
         (num_tokens, dim_size), dtype=kv_cache.dtype, device=kv_cache.device
     )
 
-    block_m = 8
+    large_indexer_read = num_tokens >= 16384 and dim_size <= 128
+    block_m = 64 if large_indexer_read else 8
+    num_warps = 8 if large_indexer_read else 4
     block_d = triton.next_power_of_2(dim_size)
 
     index_dtype = tl.int64 if use_i64_offsets else tl.int32
@@ -371,7 +378,7 @@ def read_from_paged_kv_cache_triton(
         BLOCK_M=block_m,
         BLOCK_D=block_d,
         INDEX_DTYPE=index_dtype,
-        num_warps=4,
+        num_warps=num_warps,
     )
     return out.view(out_shape)
 

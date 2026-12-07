@@ -12,6 +12,7 @@ import chitu.task as task_module
 import chitu.async_stream as stream_module
 import chitu.dp_token_router as router_module
 import chitu.serve.anthropic_api as anthropic
+import chitu.serve.common as serve_common
 import chitu.serve.openai_api as chat
 import chitu.serve.responses_api as responses
 from chitu.async_stream import AsyncDataStream
@@ -208,7 +209,7 @@ def test_chat_http_creation_time_and_model(monkeypatch):
     async def submit(req):
         clock.time = lambda: 200
 
-    monkeypatch.setattr(chat, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     body = client.post(
         "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}
     ).json()
@@ -348,7 +349,7 @@ def test_messages_usage_json_and_sse(monkeypatch, cached):
     async def submit(req):
         pass
 
-    monkeypatch.setattr(anthropic, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     body = client.post(
         "/v1/messages",
         json={

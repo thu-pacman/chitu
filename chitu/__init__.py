@@ -5,7 +5,6 @@
 import os
 import sys
 
-
 # Enflame GCU early setup (no-op without torch_gcu / triton_gcu). MUST run before
 # any other chitu submodule import.
 from chitu.optdep import torch_gcu  # noqa: F401

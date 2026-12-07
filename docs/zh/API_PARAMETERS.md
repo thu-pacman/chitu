@@ -150,7 +150,7 @@ POST /v1/completions
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `conversation_id` | `string` | — | 补全请求的唯一标识符。省略时会自动生成。 |
+| `conversation_id` | `string` | — | 兼容字段。补全请求的 ID 由服务端分配。 |
 | `prompt` | `string` \| `list[integer]` | **必填** | 要补全的原始文本 prompt 或 token ID 序列，不会应用对话模板。 |
 | `max_tokens` | `integer` \| `null` | `null` | 最大生成 token 数。省略时使用服务端默认值。 |
 | `stream` | `boolean` | `false` | 是否使用 SSE 流式返回响应。 |

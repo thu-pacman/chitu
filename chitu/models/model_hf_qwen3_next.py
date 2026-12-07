@@ -37,8 +37,8 @@ from chitu.ops import (
     recurrent_gated_delta_rule,
     recurrent_gated_delta_rule_all_state,
     silu_and_mul,
-    causal_conv1d_update,
     causal_conv1d_update_qwen3_next,
+    causal_conv1d_update_all_state,
     causal_conv1d_prefill,
     rms_norm_gate,
     fused_g,
@@ -260,23 +260,16 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 qkv, conv_state, self.conv1d.weight
             )
             # qkv: (bsz, hidden_size), conv_state: (bsz, hidden_size, state_len)
-        # mtp decode, could be optimized with a fused kernel
+        # mtp decode
         elif is_mtp_decode_stage:
-            qkv = qkv.view(-1, self.mtp_size, *qkv.shape[1:])
-            qkv_out = torch.empty_like(qkv)
-            # conv_state_out[:, i, ...] 是第 i 个 draft token 之后的 state，写第 i 列
+            # conv_state[:, i] 是第 i 个 draft token 之后的 state，写第 i 列
             # （和 write_page_ids 的第 i 列对应）
-            conv_state_out = torch.empty(
-                (qkv.shape[0], self.mtp_size, *conv_state.shape[1:]), device=qkv.device
+            qkv, conv_state = causal_conv1d_update_all_state(
+                qkv.view(-1, self.mtp_size, *qkv.shape[1:]),
+                conv_state,
+                self.conv1d.weight,
             )
-            for i in range(0, self.mtp_size):
-                qkv_slice = qkv[:, i, ...]
-                qkv_out[:, i, ...], conv_state = causal_conv1d_update(
-                    qkv_slice, conv_state, self.conv1d.weight
-                )
-                conv_state_out[:, i, ...] = conv_state
-            qkv = qkv_out.view(-1, *qkv_out.shape[2:])
-            conv_state = conv_state_out
+            qkv = qkv.view(-1, *qkv.shape[2:])
         # prefill
         else:
             qkv, conv_state = causal_conv1d_prefill(

@@ -9,12 +9,15 @@ Common service functions for Chitu serve module.
 import asyncio
 import os
 import queue
+from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, List, Optional
 from logging import getLogger
 
 import torch
 import torch.distributed
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from chitu.global_vars import get_global_args
 from chitu.finish_reason import FinishReason
@@ -31,6 +34,8 @@ from chitu.utils import get_chitu_env
 from chitu.dp_router import get_request_router, get_token_router
 from chitu.serve.crash import report_and_exit
 from chitu.serve.errors import ServiceShuttingDown
+from chitu.serve.abort import register_client_abort
+from chitu.serve.request_id import gen_req_id
 
 logger = getLogger(__name__)
 
@@ -544,3 +549,57 @@ async def submit_request(req: UserRequest):
             priority=req.priority,
         )
         TaskPool.enqueue(task)
+
+
+@dataclass(frozen=True)
+class PreparedRequest:
+    """An engine request and the protocol callbacks that consume its output.
+
+    user_request is submitted to the engine. After submission, the HTTP
+    handler calls exactly one callback. Both take no arguments: stream_events
+    returns an async iterator of encoded SSE frames, and collect_response_body
+    asynchronously returns the complete response body as a dictionary.
+    """
+
+    user_request: UserRequest
+    stream_events: Callable[[], AsyncIterator[str]]
+    collect_response_body: Callable[[], Awaitable[dict[str, Any]]]
+
+
+async def serve_inference_request(
+    http_request: Request,
+    request: Any,
+    priority: int,
+    prepare_request: Callable[
+        [Any, int, str], Awaitable[JSONResponse | PreparedRequest]
+    ],
+) -> JSONResponse | StreamingResponse:
+    """Serve an inference request as JSON or SSE.
+
+    Each route passes the `prepare_request` callback implemented by its API
+    protocol module for that endpoint. It takes the parsed request, priority,
+    and server-generated engine request ID, and returns a protocol-specific
+    validation error or a PreparedRequest to submit. `http_request` supplies the
+    connection for disconnect detection. `request.stream` selects SSE.
+    """
+    request_id = gen_req_id()
+    # Log both IDs so an AIPing request can be matched to its Chitu request.
+    client_request_id = http_request.headers.get("x-request-id", "").strip()
+    if client_request_id:
+        logger.info(
+            "Received inference request: request_id=%s X-Request-ID=%r",
+            request_id,
+            client_request_id,
+        )
+    result = await prepare_request(request, priority, request_id)
+
+    if isinstance(result, JSONResponse):
+        return result
+
+    await submit_request(result.user_request)
+
+    register_client_abort(http_request, result.user_request.request_id)
+
+    if request.stream:
+        return StreamingResponse(result.stream_events(), media_type="text/event-stream")
+    return JSONResponse(await result.collect_response_body())

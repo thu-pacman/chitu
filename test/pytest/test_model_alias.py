@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from chitu.serve import api_app, anthropic_api, openai_api
+import chitu.serve.common as serve_common
 from chitu.serve.model_names import resolve_model_name, available_model_names
 from test_api_response_format import request as fake_request
+from test_api_server_openai import create_client
 
 
 def args(alias="alias"):
@@ -55,12 +57,12 @@ def test_openai_rejects_unknown_before_submission(monkeypatch, name, completion)
             messages=[{"role": "user", "content": "hi"}], model=name
         )
     )
-    handler = (
-        openai_api.handle_completion
+    prepare = (
+        openai_api.prepare_completion
         if completion
-        else openai_api.handle_chat_completion
+        else openai_api.prepare_chat_completion
     )
-    response = asyncio.run(handler(request, 1))
+    response = asyncio.run(prepare(request, priority=1, request_id="test-request"))
     assert response.status_code == 404
     assert json.loads(response.body)["error"]["code"] == "model_not_found"
 
@@ -73,43 +75,33 @@ def test_openai_rejects_unknown_before_submission(monkeypatch, name, completion)
 def test_openai_response_uses_resolved_name(
     monkeypatch, completion, stream, name, expected
 ):
+    client = create_client(monkeypatch)
     monkeypatch.setattr(openai_api, "get_global_args", args)
     monkeypatch.setattr(openai_api, "set_min_batch_size", lambda _: None)
 
     async def submit(_):
         pass
 
-    monkeypatch.setattr(openai_api, "submit_request", submit)
+    monkeypatch.setattr(serve_common, "submit_request", submit)
     builder = "build_completion_user_request" if completion else "build_user_request"
     monkeypatch.setattr(openai_api, builder, AsyncMock(return_value=fake_request()))
-    request = (
-        openai_api.CompletionsRequest(prompt="hi", model=name, stream=stream)
+    path = "/v1/completions" if completion else "/v1/chat/completions"
+    payload = (
+        {"prompt": "hi"}
         if completion
-        else openai_api.ChatRequest(
-            messages=[{"role": "user", "content": "hi"}], model=name, stream=stream
-        )
+        else {"messages": [{"role": "user", "content": "hi"}]}
     )
-    handler = (
-        openai_api.handle_completion
-        if completion
-        else openai_api.handle_chat_completion
-    )
-
-    async def run():
-        response = await handler(request, 1)
-        if stream:
-            chunks = [chunk async for chunk in response.body_iterator]
-            events = [
-                json.loads(line[6:])
-                for chunk in chunks
-                for line in chunk.splitlines()
-                if line.startswith("data: ") and line != "data: [DONE]"
-            ]
-            assert events and all(event["model"] == expected for event in events)
-        else:
-            assert json.loads(response.body)["model"] == expected
-
-    asyncio.run(run())
+    response = client.post(path, json={**payload, "model": name, "stream": stream})
+    assert response.status_code == 200
+    if stream:
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert events and all(event["model"] == expected for event in events)
+    else:
+        assert response.json()["model"] == expected
 
 
 @pytest.mark.parametrize("api", ["messages", "complete", "responses"])
@@ -120,7 +112,9 @@ def test_other_apis_reject_unavailable_name(monkeypatch, api):
     if api == "responses":
         request = responses_api.ResponsesCreateRequest(model="missing", input="hi")
         response = asyncio.run(
-            responses_api.handle_responses_request(request=request, priority=1)
+            responses_api.prepare_responses(
+                request, priority=1, request_id="test-request"
+            )
         )
         assert response.status_code == 400
     elif api == "messages":
@@ -128,7 +122,9 @@ def test_other_apis_reject_unavailable_name(monkeypatch, api):
             model="missing", max_tokens=8, messages=[{"role": "user", "content": "hi"}]
         )
         response = asyncio.run(
-            anthropic_api.handle_messages_request(request=request, priority=1)
+            anthropic_api.prepare_messages(
+                request, priority=1, request_id="test-request"
+            )
         )
         assert response.status_code == 404
     else:
@@ -136,6 +132,8 @@ def test_other_apis_reject_unavailable_name(monkeypatch, api):
             model="missing", max_tokens_to_sample=8, prompt="hi"
         )
         response = asyncio.run(
-            anthropic_api.handle_completion_request(request=request, priority=1)
+            anthropic_api.prepare_completion(
+                request, priority=1, request_id="test-request"
+            )
         )
         assert response.status_code == 404

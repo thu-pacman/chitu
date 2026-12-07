@@ -96,7 +96,6 @@ if TYPE_CHECKING:
 
 from chitu.optdep import cpuinfer
 
-
 logger = getLogger(__name__)
 
 

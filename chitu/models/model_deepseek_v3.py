@@ -1226,7 +1226,7 @@ class AttentionDeepSeekV3(Attention):
             )
 
             if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
-                x = self.kv_b_proj_absorb_2(x)
+                x = self.kv_b_proj_absorb_2(x, contiguous_output=True)
 
         else:  # standard path (non-CP w/o torch_npu, or CP mode)
             (
@@ -1291,7 +1291,7 @@ class AttentionDeepSeekV3(Attention):
             ]:
                 if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
                     if self._use_hygon_split_q_absorb_output:
-                        q_nope = self.kv_b_proj_absorb_1.forward_token_major(q_nope)
+                        q_nope = self.kv_b_proj_absorb_1(q_nope, contiguous_output=True)
                     else:
                         q_nope = self.kv_b_proj_absorb_1(q_nope)
 
@@ -1417,7 +1417,7 @@ class AttentionDeepSeekV3(Attention):
                 )
 
                 if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
-                    x = self.kv_b_proj_absorb_2(x)
+                    x = self.kv_b_proj_absorb_2(x, contiguous_output=True)
 
             else:
                 raise NotImplementedError(

@@ -20,7 +20,6 @@ from chitu.optdep import (
     lmslim_quantize_quant_ops as lmslim_quant_ops,
 )
 
-
 # Some versions of lmslim do not contain the following functions, so the
 # sub-package is optional on its own.
 

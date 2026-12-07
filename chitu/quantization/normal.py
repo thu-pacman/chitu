@@ -644,30 +644,29 @@ class NormalAbsorbGemm(QuantizedAbsorbGemmBase):
             requires_grad=False,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None
         else:
             bs, seq, n_head, n_hidden = x.shape
-            x = x.view(bs * seq, n_head, n_hidden)
+            if contiguous_output:
+                x = x.reshape(bs * seq, n_head, n_hidden)
+            else:
+                x = x.view(bs * seq, n_head, n_hidden)
 
-        y = torch.einsum("shc,hdc->shd", x, self.weight)
+        if contiguous_output:
+            y = x.new_empty((x.shape[0], n_head, self.out_features_per_head))
+            torch.bmm(
+                x.transpose(0, 1),
+                self.weight.transpose(1, 2),
+                out=y.transpose(0, 1),
+            )
+        else:
+            y = torch.einsum("shc,hdc->shd", x, self.weight)
 
         if bs is not None:
             y = y.view(bs, seq, y.shape[-2], y.shape[-1])
-        return y
-
-    def forward_token_major(self, x: torch.Tensor) -> torch.Tensor:
-        # FlashMLA split-Q consumes q_nope directly, so write it as a contiguous
-        # token-major [seq, head, dim] tensor without materializing torch.cat.
-        seq, n_head, _ = x.shape
-        y = x.new_empty((seq, n_head, self.out_features_per_head))
-        torch.bmm(
-            x.transpose(0, 1),
-            self.weight.transpose(1, 2),
-            out=y.transpose(0, 1),
-        )
         return y
 
 
@@ -677,7 +676,7 @@ class NormalAbsorbGemmPermuted021(NativeLayoutMixin, NormalAbsorbGemm):
         self.apply_native_layout(self.weight, PermutedTensor, perm=(0, 2, 1))
 
     @override
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None
@@ -689,7 +688,7 @@ class NormalAbsorbGemmPermuted021(NativeLayoutMixin, NormalAbsorbGemm):
 
         if bs is not None:
             y = y.view(bs, seq, y.shape[-2], y.shape[-1])
-        return y
+        return y.contiguous() if contiguous_output else y
 
 
 @QuantizationRegistry.register_linear(None, backend_type="cpuinfer")

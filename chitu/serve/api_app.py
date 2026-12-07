@@ -43,6 +43,7 @@ if not DOC_GENERATION:
         queue_profile_start,
         queue_profile_stop,
         resolve_profile_output_dir,
+        serve_inference_request,
     )
     from chitu.serve.crash import is_dying, set_shutting_down
     from chitu.serve.middleware import RejectOverloadMiddleware
@@ -279,10 +280,11 @@ async def create_chat_completion(
 ):
     """openai chat.completions endpoint"""
 
-    return await openai_api.handle_chat_completion(
-        request=request,
-        priority=priority,
-        http_request=http_request,
+    return await serve_inference_request(
+        http_request,
+        request,
+        priority,
+        prepare_request=openai_api.prepare_chat_completion,
     )
 
 
@@ -312,10 +314,11 @@ async def create_completion(
 ):
     """openai text completions endpoint (raw prompt, no chat template)"""
 
-    return await openai_api.handle_completion(
-        request=request,
-        priority=priority,
-        http_request=http_request,
+    return await serve_inference_request(
+        http_request,
+        request,
+        priority,
+        prepare_request=openai_api.prepare_completion,
     )
 
 
@@ -337,8 +340,11 @@ async def v1_messages(
     priority=Depends(api_guard),
 ):
     """anthropic messages endpoint"""
-    return await anthropic_api.handle_messages_request(
-        request=request, priority=priority, http_request=http_request
+    return await serve_inference_request(
+        http_request,
+        request,
+        priority,
+        prepare_request=anthropic_api.prepare_messages,
     )
 
 
@@ -360,10 +366,11 @@ async def v1_complete(
     priority=Depends(api_guard),
 ):
     """anthropic complete endpoint"""
-    return await anthropic_api.handle_completion_request(
-        request=request,
-        priority=priority,
-        http_request=http_request,
+    return await serve_inference_request(
+        http_request,
+        request,
+        priority,
+        prepare_request=anthropic_api.prepare_completion,
     )
 
 
@@ -391,10 +398,11 @@ async def v1_responses(
     priority=Depends(api_guard),
 ):
     """openai responses endpoint"""
-    return await responses_api.handle_responses_request(
-        request=request,
-        priority=priority,
-        http_request=http_request,
+    return await serve_inference_request(
+        http_request,
+        request,
+        priority,
+        prepare_request=responses_api.prepare_responses,
     )
 
 

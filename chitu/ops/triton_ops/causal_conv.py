@@ -212,6 +212,146 @@ def causal_conv1d_update_triton(
 
 
 @triton.jit
+def causal_conv1d_update_all_state_kernel(
+    this_ptr,
+    old_ptr,
+    weight_ptr,
+    out_ptr,
+    new_ptr,
+    hidden_size,
+    stride_this_b,
+    stride_this_t,
+    stride_this_h,
+    stride_old_b,
+    stride_old_h,
+    stride_old_w,
+    stride_weight_h,
+    stride_weight_w,
+    stride_out_b,
+    stride_out_t,
+    stride_out_h,
+    stride_new_b,
+    stride_new_t,
+    stride_new_h,
+    stride_new_w,
+    BLOCK_H: tl.constexpr,
+    T: tl.constexpr,
+    W: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    h_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offsets < hidden_size
+
+    old_base = old_ptr + pid_b * stride_old_b + h_offsets * stride_old_h
+    this_base = this_ptr + pid_b * stride_this_b + h_offsets * stride_this_h
+    out_base = out_ptr + pid_b * stride_out_b + h_offsets * stride_out_h
+    new_base = new_ptr + pid_b * stride_new_b + h_offsets * stride_new_h
+    weight_base = weight_ptr + h_offsets * stride_weight_h
+
+    out_dtype = this_ptr.dtype.element_ty
+    state_dtype = old_ptr.dtype.element_ty
+
+    for t in range(T):
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for k in range(W):
+            pos = 1 + t + k
+            if pos < W:
+                value = tl.load(old_base + pos * stride_old_w, mask=h_mask, other=0.0)
+            else:
+                value = tl.load(
+                    this_base + (pos - W) * stride_this_t,
+                    mask=h_mask,
+                    other=0.0,
+                )
+            weight_value = tl.load(
+                weight_base + k * stride_weight_w, mask=h_mask, other=0.0
+            )
+            acc += value.to(tl.float32) * weight_value.to(tl.float32)
+            tl.store(
+                new_base + t * stride_new_t + k * stride_new_w,
+                value.to(state_dtype),
+                mask=h_mask,
+            )
+        output = acc * tl.sigmoid(acc)
+        tl.store(
+            out_base + t * stride_out_t,
+            output.to(out_dtype),
+            mask=h_mask,
+        )
+
+
+def causal_conv1d_update_all_state_triton(
+    this_hidden_states: torch.Tensor,
+    old_hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+):
+    """Triton implementation of causal_conv1d_update_all_state."""
+    assert this_hidden_states.ndim == 3
+    assert old_hidden_states.ndim == 3
+    assert this_hidden_states.stride()[-1] == 1
+    assert old_hidden_states.stride()[-1] == 1
+    assert weight.is_contiguous()
+
+    batch_size, num_tokens, hidden_size = this_hidden_states.shape
+    state_len = old_hidden_states.shape[-1]
+    assert old_hidden_states.shape == (batch_size, hidden_size, state_len)
+    assert weight.shape == (hidden_size, 1, state_len)
+    assert state_len > 0
+
+    out = torch.empty(
+        (batch_size, num_tokens, hidden_size),
+        dtype=this_hidden_states.dtype,
+        device=this_hidden_states.device,
+    )
+    new_hidden_states = torch.empty(
+        (batch_size, num_tokens, hidden_size, state_len),
+        dtype=old_hidden_states.dtype,
+        device=old_hidden_states.device,
+    )
+    if batch_size == 0 or num_tokens == 0 or hidden_size == 0:
+        return out, new_hidden_states
+
+    stride_this_b, stride_this_t, stride_this_h = this_hidden_states.stride()
+    stride_old_b, stride_old_h, stride_old_w = old_hidden_states.stride()
+    weight_2d = weight.squeeze(1)
+    stride_weight_h, stride_weight_w = weight_2d.stride()
+    stride_out_b, stride_out_t, stride_out_h = out.stride()
+    stride_new_b, stride_new_t, stride_new_h, stride_new_w = new_hidden_states.stride()
+
+    BLOCK_H = 256
+    grid = (batch_size, triton.cdiv(hidden_size, BLOCK_H))
+    causal_conv1d_update_all_state_kernel[grid](
+        this_hidden_states,
+        old_hidden_states,
+        weight_2d,
+        out,
+        new_hidden_states,
+        hidden_size,
+        stride_this_b,
+        stride_this_t,
+        stride_this_h,
+        stride_old_b,
+        stride_old_h,
+        stride_old_w,
+        stride_weight_h,
+        stride_weight_w,
+        stride_out_b,
+        stride_out_t,
+        stride_out_h,
+        stride_new_b,
+        stride_new_t,
+        stride_new_h,
+        stride_new_w,
+        BLOCK_H,
+        T=num_tokens,
+        W=state_len,
+    )
+    return out, new_hidden_states
+
+
+@triton.jit
 def causal_conv1d_update_gcu_b1_inplace_kernel(
     this_ptr,
     state_ptr,

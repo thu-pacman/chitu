@@ -8,11 +8,12 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime
+from functools import partial
 from logging import getLogger
 from typing import Annotated, Any, Optional, Literal, Mapping
-from fastapi import HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chitu.finish_reason import FinishReason
@@ -27,18 +28,14 @@ if not DOC_GENERATION:
     from chitu.global_vars import get_global_args
     from chitu.task import PromptTooLongError, UserRequest, RequestParams
     from chitu.serve.common import (
+        PreparedRequest,
         require_reportable,
         set_min_batch_size,
         min_batch_size_error,
-        submit_request,
         build_chat_template_kwargs,
     )
     from chitu.metrics.prometheus_collector import observe_router_stage
     from chitu.sampling.utils import validate_response_format_grammar
-    from chitu.serve.abort import (
-        run_with_client_abort,
-        stream_with_client_abort,
-    )
     from chitu.output_parser import OutputState, REASONING_OUTPUT_STATES
     from chitu.tool_call import (
         parse_stream_by_parser,
@@ -392,12 +389,20 @@ _COMPLETION_FINISH_REASONS: dict[FinishReason, str] = {
 
 
 class AsyncResponse:
-    def __init__(self, req: UserRequest, *, response_model: str, created: int):
+
+    def __init__(
+        self,
+        req: UserRequest,
+        *,
+        response_model: str,
+        created: int,
+        include_usage: bool = False,
+    ):
         self.req = req
         self.id = req.request_id
         self.model = response_model
         self.created = created
-        self.async_stream = req.async_stream
+        self.include_usage = include_usage
         if req.tool_call_params:
             self.tool_parser = get_tool_parser_cls()(req.tool_call_params.tools)
         else:
@@ -411,14 +416,14 @@ class AsyncResponse:
         return "tool_calls" if has_tool_calls and wire != "length" else wire
 
     def _usage(self):
-        cached = self.async_stream.input_cached_tokens
+        cached = self.req.async_stream.input_cached_tokens
         usage = {
             "prompt_tokens": self.req.prompt_len,
-            "completion_tokens": self.async_stream.tokens_len,
+            "completion_tokens": self.req.async_stream.tokens_len,
             "completion_tokens_details": {
-                "reasoning_tokens": self.async_stream.reasoning_tokens
+                "reasoning_tokens": self.req.async_stream.reasoning_tokens
             },
-            "total_tokens": self.req.prompt_len + self.async_stream.tokens_len,
+            "total_tokens": self.req.prompt_len + self.req.async_stream.tokens_len,
         }
         if cached is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": cached}
@@ -435,13 +440,28 @@ class AsyncResponse:
         # Keep usage:null on ordinary chunks only when statistics were requested.
         return chunk.model_dump_json(exclude=set() if include_usage else {"usage"})
 
+    def stream_events(self) -> AsyncIterator[str]:
+        """Return SSE frames from the bound request as an async iterator.
+
+        Uses the request's include_usage setting and takes no arguments.
+        """
+        return self.stream_generator(include_usage=self.include_usage)
+
+    async def collect_response_body(self) -> dict[str, Any]:
+        """Read the bound request to completion and return its response body as a dict.
+
+        Takes no arguments.
+        """
+        response = await self.full_generator()
+        return response.model_dump()
+
     def stream_generator(self, *, include_usage: bool):
         if self.tool_parser:
             stream = parse_stream_by_parser(
-                self.async_stream, self.tool_parser, request_id=self.id
+                self.req.async_stream, self.tool_parser, request_id=self.id
             )
         else:
-            stream = self.async_stream
+            stream = self.req.async_stream
 
         async def stream_response():
             try:
@@ -527,7 +547,7 @@ class AsyncResponse:
                     yield f"data: {data}\n\n"
 
                 logger.debug(
-                    f"Completed_{self.id}: {self.req.output}, token_len: {self.async_stream.tokens_len}\n"
+                    f"Completed_{self.id}: {self.req.output}, token_len: {self.req.async_stream.tokens_len}\n"
                 )
             except Exception as e:
                 # Request-level failure (tool-call parse, or a request
@@ -549,7 +569,7 @@ class AsyncResponse:
         chunks = []
         rchunks = []
         tchunks = []
-        async for data, state, (top_logprobs, top_tokens) in self.async_stream:
+        async for data, state, (top_logprobs, top_tokens) in self.req.async_stream:
             if state in REASONING_OUTPUT_STATES:
                 rchunks.append(data)
             elif state == OutputState.TOOL:
@@ -567,7 +587,7 @@ class AsyncResponse:
         # span should not surface as a reasoning field at all.
         reasoning_content = "".join(rchunks)
         if (
-            self.async_stream.output_parser.params.enable_reasoning
+            self.req.async_stream.output_parser.params.enable_reasoning
             and reasoning_content
         ):
             message["reasoning_content"] = reasoning_content
@@ -575,7 +595,7 @@ class AsyncResponse:
         content = "".join(chunks)
         tool_text = "".join(tchunks)
         if self.tool_parser:
-            if self.async_stream.output_parser.params.separated_tool_calling:
+            if self.req.async_stream.output_parser.params.separated_tool_calling:
                 tool_content, tools = self.tool_parser.parse_string(tool_text)
                 if tool_content:
                     warn_plain_tool_channel_text(tool_content, request_id=self.id)
@@ -626,7 +646,7 @@ class AsyncResponse:
             usage=self._usage(),
         )
         logger.debug(
-            f"Completed_{self.id}: {self.req.output}, token_len: {self.async_stream.tokens_len}\n"
+            f"Completed_{self.id}: {self.req.output}, token_len: {self.req.async_stream.tokens_len}\n"
         )
         return full_response
 
@@ -669,9 +689,13 @@ def _response_format_error(message: str, status_code: int = 400) -> JSONResponse
 
 
 async def build_user_request(
-    req: ChatRequest, priority: int = 1, arrival_ts: float | None = None
+    req: ChatRequest,
+    priority: int = 1,
+    arrival_ts: float | None = None,
+    *,
+    request_id: str,
 ) -> UserRequest:
-    """Build a request with prompt encoding off the event loop."""
+    """Build the engine request with the supplied ID, encoding its prompt off the event loop."""
     if arrival_ts is None:
         arrival_ts = time.monotonic()
     # enable_thinking / max_new_tokens / chat_template_kwargs
@@ -700,7 +724,7 @@ async def build_user_request(
     ttft_timeout_s = req.extra_body.get("ttft_timeout_s", req.ttft_timeout_s)
     req_params = RequestParams(
         messages=[msg.model_dump() for msg in req.messages],
-        request_id=gen_req_id(),
+        request_id=request_id,
         logprobs=req.logprobs,
         top_logprobs=req.top_logprobs,
         max_new_tokens=max_new_tokens,
@@ -726,6 +750,11 @@ async def build_user_request(
     observe_router_stage("req_received", params_done_ts - arrival_ts)
     observe_router_stage("tokenize", tokenize_done_ts - params_done_ts)
     return user_req
+
+
+def _request_build_error(error: Exception) -> JSONResponse:
+    """Return HTTP 400 with the request construction error's message in `detail`."""
+    return JSONResponse(status_code=400, content={"detail": str(error)})
 
 
 def _model_not_found_error(error: ValueError) -> JSONResponse:
@@ -756,15 +785,21 @@ def _invalid_min_batch_size_error(message: str) -> JSONResponse:
     )
 
 
-async def handle_chat_completion(
-    request: ChatRequest,
-    priority: int,
-    http_request: Optional[Any] = None,
-):
+async def prepare_chat_completion(
+    request: ChatRequest, priority: int, request_id: str
+) -> JSONResponse | PreparedRequest:
+    """Prepare a chat completion for submission at the given scheduling priority.
 
+    `request` is the parsed Chat Completions body and `request_id` is the
+    engine request ID allocated by the serving layer. Returns a JSONResponse
+    for a known validation error, or a PreparedRequest containing the engine
+    request and the callbacks that encode its output after submission.
+    """
+    # arrival_ts measures elapsed request time. Clients see created as Unix time.
     arrival_ts = time.monotonic()
     args = get_global_args()
     created = int(time.time())
+
     try:
         response_model = resolve_model_name(request.model, args)
     except ValueError as e:
@@ -779,45 +814,45 @@ async def handle_chat_completion(
             "response_format cannot be combined with tools: only one output "
             "constraint can be enforced per request"
         )
+
     try:
-        user_req = await build_user_request(request, priority, arrival_ts)
+        user_req = await build_user_request(
+            request, priority, arrival_ts, request_id=request_id
+        )
     except (PromptTooLongError, InvalidToolCallArgumentsError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        return _request_build_error(e)
+
     if user_req.response_format_params is not None:
-        # Early rejection of invalid response format schemas. The actual
-        # grammar enforcement is deferred to sample time.
+        # Validate before submission so invalid schemas get HTTP 422.
+        # Sampling applies the grammar during generation.
         error = await asyncio.to_thread(
             validate_response_format_grammar, user_req.response_format_params
         )
         if error is not None:
             return _response_format_error(error, status_code=422)
+
     error = min_batch_size_error(
         request.min_batch_size,
         getattr(args.infer, "max_concurrent_requests", None),
     )
     if error is not None:
         return _invalid_min_batch_size_error(error)
-    set_min_batch_size(request.min_batch_size)
-    await submit_request(user_req)
-    rsp = AsyncResponse(user_req, response_model=response_model, created=created)
 
-    if request.stream:
-        return StreamingResponse(
-            stream_with_client_abort(
-                http_request,
-                user_req.request_id,
-                rsp.stream_generator(
-                    include_usage=request.stream_options.include_usage
-                ),
-            ),
-            media_type="text/event-stream",
-        )
-    else:
-        full_response = await run_with_client_abort(
-            http_request, user_req.request_id, rsp.full_generator()
-        )
-        response_dict = full_response.model_dump()
-        return JSONResponse(response_dict)
+    response = AsyncResponse(
+        user_req,
+        response_model=response_model,
+        created=created,
+        include_usage=request.stream_options.include_usage,
+    )
+    prepared = PreparedRequest(
+        user_request=user_req,
+        stream_events=response.stream_events,
+        collect_response_body=response.collect_response_body,
+    )
+    # Tool parser initialization can fail. Only update the queue threshold once
+    # this request is ready for submission.
+    set_min_batch_size(request.min_batch_size)
+    return prepared
 
 
 class CompletionsRequest(BaseModel):
@@ -830,8 +865,8 @@ class CompletionsRequest(BaseModel):
 
     conversation_id: str = DocField(
         default_factory=gen_req_id,
-        en="Unique identifier for the completion request. Generated automatically when omitted.",
-        zh="补全请求的唯一标识符。省略时会自动生成。",
+        en="Accepted for compatibility. The server assigns the completion ID.",
+        zh="兼容字段。补全请求的 ID 由服务端分配。",
     )
     prompt: str | list[int] = DocField(
         en="Raw text prompt or token ID sequence to complete without applying a chat template.",
@@ -950,21 +985,20 @@ class CompletionAsyncResponse:
         self.model = response_model
         self.req = req
         self.id = req.request_id
-        self.async_stream = req.async_stream
 
     def _usage(self):
         usage = {
             "prompt_tokens": self.req.prompt_len,
-            "completion_tokens": self.async_stream.tokens_len,
-            "total_tokens": self.req.prompt_len + self.async_stream.tokens_len,
+            "completion_tokens": self.req.async_stream.tokens_len,
+            "total_tokens": self.req.prompt_len + self.req.async_stream.tokens_len,
         }
-        cached = self.async_stream.input_cached_tokens
+        cached = self.req.async_stream.input_cached_tokens
         if cached is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": cached}
         return usage
 
     def stream_generator(self, *, include_usage: bool):
-        stream = self.async_stream
+        stream = self.req.async_stream
 
         async def stream_response():
             try:
@@ -1005,7 +1039,7 @@ class CompletionAsyncResponse:
                 yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
 
                 logger.debug(
-                    f"Completed_{self.id}: token_len: {self.async_stream.tokens_len}\n"
+                    f"Completed_{self.id}: token_len: {self.req.async_stream.tokens_len}\n"
                 )
             except Exception as e:
                 # Request-level failure. Return an SSE error chunk and do NOT
@@ -1025,7 +1059,7 @@ class CompletionAsyncResponse:
             data,
             _state,
             (_top_logprobs, _top_tokens),
-        ) in self.async_stream:
+        ) in self.req.async_stream:
             if isinstance(data, str):
                 chunks.append(data)
         text = "".join(chunks)
@@ -1045,13 +1079,22 @@ class CompletionAsyncResponse:
             usage=self._usage(),
         )
         logger.debug(
-            f"Completed_{self.id}: token_len: {self.async_stream.tokens_len}\n"
+            f"Completed_{self.id}: token_len: {self.req.async_stream.tokens_len}\n"
         )
         return full_response
 
+    async def collect_response_body(self) -> dict[str, Any]:
+        """Collect the bound text completion and return its response body as a dict."""
+        response = await self.full_generator()
+        return response.model_dump()
+
 
 async def build_completion_user_request(
-    req: CompletionsRequest, priority: int = 1, arrival_ts: float | None = None
+    req: CompletionsRequest,
+    priority: int = 1,
+    arrival_ts: float | None = None,
+    *,
+    request_id: str,
 ) -> UserRequest:
     """Build a completion request with prompt encoding off the event loop."""
     if arrival_ts is None:
@@ -1068,7 +1111,7 @@ async def build_completion_user_request(
     tokenize_done_ts = time.monotonic()
     user_req = UserRequest.from_prompt_text(
         req.prompt,
-        req.conversation_id,
+        request_id,
         max_new_tokens=max_new_tokens,
         top_p=req.top_p,
         top_k=req.top_k,
@@ -1087,12 +1130,13 @@ async def build_completion_user_request(
     return user_req
 
 
-async def handle_completion(
-    request: CompletionsRequest,
-    priority: int,
-    http_request: Optional[Any] = None,
-):
-    """openai text-completions endpoint (raw prompt, no chat template)."""
+async def prepare_completion(
+    request: CompletionsRequest, priority: int, request_id: str
+) -> JSONResponse | PreparedRequest:
+    """Prepare an OpenAI text completion request with its scheduling priority and engine ID.
+
+    Return a protocol validation error or the request and its response callbacks.
+    """
 
     arrival_ts = time.monotonic()
     args = get_global_args()
@@ -1101,9 +1145,11 @@ async def handle_completion(
     except ValueError as e:
         return _model_not_found_error(e)
     try:
-        user_req = await build_completion_user_request(request, priority, arrival_ts)
+        user_req = await build_completion_user_request(
+            request, priority, arrival_ts, request_id=request_id
+        )
     except PromptTooLongError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        return _request_build_error(e)
     error = min_batch_size_error(
         request.min_batch_size,
         getattr(args.infer, "max_concurrent_requests", None),
@@ -1111,22 +1157,12 @@ async def handle_completion(
     if error is not None:
         return _invalid_min_batch_size_error(error)
     set_min_batch_size(request.min_batch_size)
-    await submit_request(user_req)
-    rsp = CompletionAsyncResponse(user_req, response_model=response_model)
-
-    if request.stream:
-        return StreamingResponse(
-            stream_with_client_abort(
-                http_request,
-                user_req.request_id,
-                rsp.stream_generator(
-                    include_usage=request.stream_options.include_usage
-                ),
-            ),
-            media_type="text/event-stream",
-        )
-    else:
-        full_response = await run_with_client_abort(
-            http_request, user_req.request_id, rsp.full_generator()
-        )
-        return JSONResponse(full_response.model_dump())
+    response = CompletionAsyncResponse(user_req, response_model=response_model)
+    return PreparedRequest(
+        user_request=user_req,
+        stream_events=partial(
+            response.stream_generator,
+            include_usage=request.stream_options.include_usage,
+        ),
+        collect_response_body=response.collect_response_body,
+    )
