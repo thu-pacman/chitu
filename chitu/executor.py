@@ -1568,14 +1568,11 @@ class Executor:
             # Delete item from KV cache
             for cache in Backend.cache_dict.values():
                 cache.finalize_cache_all_decode(tasks)
-            PrometheusMetricsCollector.update_GPU_usage()
             if self.rank > 0:
                 for task_id in tasks.task_ids:
                     if task_id in TaskPool.pool:
                         TaskPool.remove(task_id)
-            # Non-main ranks remove the ended tasks right here, so count only after
-            # that removal. Counting first would keep their gauge one batch high.
-            PrometheusMetricsCollector.update_task_counts()
+                PrometheusMetricsCollector.refresh_worker_metrics(request_event=True)
             return payload_type
 
         TaskCollector.step(tasks)
@@ -1609,6 +1606,10 @@ class Executor:
                     int(getattr(tasks, "num_tasks", 0) or 0),
                 )
         maybe_report_step_phases(logger, f" rank={self.rank}")
+        if self.rank > 0:
+            PrometheusMetricsCollector.refresh_worker_metrics(
+                request_event=payload_type == SerializedPackedTasksPayloadType.Prefill
+            )
         return payload_type
 
     def _select_process_queue(self) -> list[ProcessStep]:
@@ -1887,8 +1888,6 @@ class Executor:
         for cache in Backend.cache_dict.values():
             cache.prepare_cache_prefill(self.ctx.tasks)
             cache.seq_len_delta.is_decode_stage = False
-        PrometheusMetricsCollector.update_GPU_usage()
-        PrometheusMetricsCollector.update_task_counts()
 
     def _prefill_forward(self) -> None:
         """Run ``Backend.model.prefill`` for this step.
@@ -2117,7 +2116,6 @@ class Executor:
             for cache in Backend.cache_dict.values():
                 if hasattr(cache, "prepare_cache_prefill_dllm"):
                     cache.prepare_cache_prefill_dllm(tasks, prefilling_lengths)
-            PrometheusMetricsCollector.update_kvcache_usage()
         else:
             for dispatcher in self.task_dispatchers:
                 dispatcher.recv_payload(self.dummy_logits)
@@ -2243,7 +2241,6 @@ class Executor:
         for cache in Backend.cache_dict.values():
             if hasattr(cache, "prepare_cache_decode_dllm"):
                 cache.prepare_cache_decode_dllm(tasks, decoding_start, block_length)
-        PrometheusMetricsCollector.update_kvcache_usage()
 
         self.ctx.decoding_start = decoding_start
         self.ctx.payload = payload
@@ -2631,7 +2628,11 @@ class Executor:
                 ]
             mtp_accepted = sum(accept_indices_list)
             PrometheusMetricsCollector.inc_generated_tokens(bs + mtp_accepted)
-            PrometheusMetricsCollector.inc_mtp_tokens(mtp_proposed, mtp_accepted)
+            if Backend.warmup_done and tasks.task_type == TaskType.Decode:
+                PrometheusMetricsCollector.inc_mtp_tokens(mtp_proposed, mtp_accepted)
+                PrometheusMetricsCollector.observe_mtp_accepted_draft_tokens(
+                    accept_indices_list, self.mtp_size - 1
+                )
         else:
             PrometheusMetricsCollector.inc_generated_tokens(bs)
 

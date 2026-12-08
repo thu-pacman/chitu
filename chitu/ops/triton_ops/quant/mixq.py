@@ -29,7 +29,7 @@ def _round_half_to_even(x):
     return y
 
 
-int8_per_token_quant_configs = [
+int8_per_token_weight_quants = [
     triton.Config(
         {"BLOCK_M": block_m, "BLOCK_K": block_k},
         num_warps=num_warps,
@@ -46,7 +46,7 @@ int8_per_token_quant_configs = [
 
 
 @autotune_compat(
-    configs=int8_per_token_quant_configs, key=["M", "K"], cache_results=True
+    configs=int8_per_token_weight_quants, key=["M", "K"], cache_results=True
 )
 @triton.jit
 def int8_per_token_quant_with_outliers_kernel(
@@ -242,7 +242,7 @@ def quant_int8_and_process_outliers(a: torch.Tensor, fp_idx: torch.Tensor):
     )
 
 
-int4_per_token_quant_configs = [
+int4_per_token_weight_quants = [
     triton.Config(
         {"BLOCK_M": block_m, "BLOCK_K": block_k},
         num_warps=num_warps,
@@ -258,7 +258,7 @@ int4_per_token_quant_configs = [
 
 
 @autotune_compat(
-    configs=int4_per_token_quant_configs, key=["M", "K"], cache_results=True
+    configs=int4_per_token_weight_quants, key=["M", "K"], cache_results=True
 )
 @triton.jit
 def int4_per_token_quant_pack_with_outliers_kernel(

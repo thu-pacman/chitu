@@ -307,7 +307,7 @@ def test_parallel_moe_block(
         OmegaConf.create(
             {
                 "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
-                "models": {"quant_config": {"rules": []}},
+                "models": {"weight_act_quant": {"rules": []}},
             }
         ),
         need_ensure=False,
@@ -829,7 +829,7 @@ def test_parallel_moe_block_blockfp8(
                     "raise_lower_bit_float_to": "float8_e4m3fn",
                 },
                 "models": {
-                    "quant_config": {
+                    "weight_act_quant": {
                         "rules": [{"regex": r"ffn\.experts", "type": "blockfp8"}]
                     }
                 },
@@ -1389,7 +1389,7 @@ def test_parallel_moe_block_w8a8_per_token_per_channel_dyn(
             {
                 "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
                 "models": {
-                    "quant_config": {
+                    "weight_act_quant": {
                         "rules": [
                             {
                                 "regex": r"ffn\.experts",
@@ -1902,7 +1902,7 @@ def test_parallel_moe_block_blockint4(
                 "skip_preprocess": False,
                 "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
                 "models": {
-                    "quant_config": {"rules": [{"regex": "", "type": "blockint4"}]}
+                    "weight_act_quant": {"rules": [{"regex": "", "type": "blockint4"}]}
                 },
             }
         ),

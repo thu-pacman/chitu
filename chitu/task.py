@@ -230,6 +230,11 @@ class UserRequest:
         self.router_arrival_ts: float = self.start_time
         self.prefill_end_time: float = 0
         self.completion_time: float = 0
+        # Only the HTTP-facing request records latency. Serialized worker copies
+        # and warmup requests leave this disabled.
+        self.collect_latency_metrics = False
+        self.first_output_time: float | None = None
+        self.last_output_time: float | None = None
         self.ttft_timeout_s: Optional[float] = None
 
     @staticmethod
@@ -526,6 +531,23 @@ class UserRequest:
         self.set_finish_reason(reason)
         self.output = repr("".join(self.async_stream.seqs))
         self.completion_time = time.monotonic()
+        if (
+            self.collect_latency_metrics
+            and self.finish_reason.is_reportable()
+            and error is None
+        ):
+            from chitu.metrics.prometheus_collector import (
+                observe_e2e_duration,
+                observe_tpot,
+            )
+
+            observe_e2e_duration(self.completion_time - self.router_arrival_ts)
+            if self.first_output_time is not None and self.async_stream.tokens_len > 1:
+                assert self.last_output_time is not None
+                observe_tpot(
+                    (self.last_output_time - self.first_output_time)
+                    / (self.async_stream.tokens_len - 1)
+                )
         if self.save_trace_dir:
             self.save_trace_data()
         if self.num_hit_tokens is not None:
@@ -553,6 +575,9 @@ class UserRequest:
             return
         if not isinstance(tokens, list):
             tokens = [tokens]
+        # All tokens in this batch arrive together, before stream parsing.
+        arrival = time.monotonic() if self.collect_latency_metrics else None
+        previous_tokens = self.async_stream.tokens_len if arrival is not None else 0
         if tokens and self.num_hit_tokens is not None:
             self.async_stream.set_input_cached_tokens(self.num_hit_tokens)
         for token in tokens:
@@ -568,6 +593,24 @@ class UserRequest:
             self.async_stream.add_data(
                 token, top_logprobs, top_token_idx, notify_server=notify_server
             )
+        if arrival is not None and self.async_stream.tokens_len > previous_tokens:
+            from chitu.metrics.prometheus_collector import (
+                observe_inter_token_intervals,
+                observe_ttft,
+            )
+
+            observe_inter_token_intervals(
+                (
+                    arrival - self.last_output_time
+                    if self.last_output_time is not None
+                    else None
+                ),
+                self.async_stream.tokens_len - previous_tokens,
+            )
+            self.last_output_time = arrival
+            if self.first_output_time is None:
+                self.first_output_time = arrival
+                observe_ttft(arrival - self.router_arrival_ts)
 
     def notify_server_data_added_from_server_thread(self):
         self.async_stream.notify_server_from_server_thread()

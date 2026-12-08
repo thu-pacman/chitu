@@ -376,9 +376,7 @@ def _dsa_args(
             index_n_heads=32,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            quant_config=SimpleNamespace(
-                kv_cache=SimpleNamespace(rules=kv_cache_rules)
-            ),
+            kv_quant=SimpleNamespace(rules=kv_cache_rules),
         ),
         infer=SimpleNamespace(
             indexer_type=indexer_type,

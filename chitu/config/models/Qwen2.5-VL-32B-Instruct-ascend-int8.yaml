@@ -5,7 +5,7 @@
 # Qwen2.5-VL-32B-Instruct-ascend-int8 is a quantization of Qwen2.5-VL-32B-Instruct
 defaults:
   - Qwen2.5-VL-32B-Instruct
-  - quant_config: ascend-int8
+  - weight_act_quant: ascend-int8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

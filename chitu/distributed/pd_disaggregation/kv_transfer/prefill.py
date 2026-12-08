@@ -24,6 +24,7 @@ from chitu.metrics.task_stats import (
     kv_send_inflight_request_ids,
     mark_kv_send_finished,
     mark_kv_send_started,
+    mark_kv_transfer_started,
 )
 from chitu.testing.exception import test_inject_exception_kv_transfer_slow
 from chitu.trace import Trace
@@ -1023,7 +1024,6 @@ class KVManagerPrefill(KVManagerBase):
                 return
             plan = create_transfer_plan(static_plan, send_buffers, recv_buffers)
 
-            transfer_start = time.monotonic()
             with self._prefill_transfer_state_lock:
                 if (
                     self._info(req_id) is not info
@@ -1031,6 +1031,8 @@ class KVManagerPrefill(KVManagerBase):
                     or (task is not None and task.need_remove())
                 ):
                     return
+            mark_kv_transfer_started(req_id)
+            transfer_start = time.monotonic()
             plan.execute_send(self.transfer_engine.engine)
             transfer_duration = time.monotonic() - transfer_start
             rank_bytes = plan.total_bytes_per_session()

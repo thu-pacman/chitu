@@ -1238,10 +1238,10 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
             if ".indexer.q_proj." not in name:
                 continue
             quant = get_quant_from_checkpoint_prefix(
-                name, self.params.quant_config.rules
+                name, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                name, self.params.quant_config.rules
+                name, self.params.weight_act_quant.rules
             )
             suffix = name.split(".")[-1]
             if suffix in self._get_1d_out_tensor_names(quant, quant_kwargs):
@@ -1345,9 +1345,11 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
             if key_split[0] != "layers":

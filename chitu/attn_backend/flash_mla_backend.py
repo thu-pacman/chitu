@@ -234,8 +234,8 @@ class FlashMLABackend(TritonAttnBackend):
         # -> model_deepseek_v3 -> model -> attn_backend.
         from chitu.kv_cache.registry import kv_cache_quant_type_for_key
 
-        quant_config = getattr(self.args.models, "quant_config", None)
-        kv_lora_quant_type = kv_cache_quant_type_for_key(quant_config, "kv_lora")
+        kv_quant = getattr(self.args.models, "kv_quant", None)
+        kv_lora_quant_type = kv_cache_quant_type_for_key(kv_quant, "kv_lora")
         self.use_fp8_cache = (
             kv_lora_quant_type == "fp8_pertoken_dsa"
             if kv_lora_quant_type is not None

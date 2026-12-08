@@ -4,7 +4,7 @@
 
 defaults:
   - DeepSeek-R1
-  - override quant_config: ds-fp4
+  - override weight_act_quant: ds-fp4
   - _self_ # Config in this file overrides configs in defaults
 name: DeepSeek-R1-mix-fp4
 source: "https://www.modelscope.cn/models/qingcheng-ai/DeepSeek-R1-fp4" # Just for displaying. No automatic download.

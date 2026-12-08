@@ -5,7 +5,7 @@
 # Qwen3-32B-w4a8-g128 is a quantization of Qwen3-32B
 defaults:
   - Qwen3-32B
-  - quant_config: w4a8_per_token_per_group_asymm
+  - weight_act_quant: w4a8_per_token_per_group_asymm
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

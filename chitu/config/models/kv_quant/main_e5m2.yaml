@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Main MLA KV cache (`kv_lora`, `k_pe`, or the fused `kv_lora_k_pe`) in FP8 E5M2 without scales.
+
+- model: '.'
+  rules:
+    - regex: '^(kv_lora_k_pe|kv_lora|k_pe)$'
+      type: fp8_e5m2

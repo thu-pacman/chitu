@@ -5,7 +5,8 @@
 # Qwen3-30B-A3B-fp8-kv is a quantization of Qwen3-30B-A3B
 defaults:
   - Qwen3-30B-A3B
-  - quant_config: blockfp8_moe_kv
+  - weight_act_quant: blockfp8_moe
+  - kv_quant: main_fp8_pertensor
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

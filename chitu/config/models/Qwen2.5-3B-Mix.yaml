@@ -5,7 +5,7 @@
 # Qwen2.5-3B-Mix is a quantization of Qwen2.5-3B
 defaults:
   - Qwen2.5-3B
-  - quant_config: mix-awq-blockfp8
+  - weight_act_quant: mix-awq-blockfp8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

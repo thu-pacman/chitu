@@ -5,7 +5,7 @@
 # GLM-5-FP8 with FP8 MLA KV cache.
 defaults:
   - GLM-5-FP8
-  - override quant_config: blockfp8_dsa_kv
+  - kv_quant: main_fp8_indexer_fp8
   - _self_ # Config in this file overrides configs in defaults
 
 name: GLM-5-FP8-kv

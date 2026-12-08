@@ -5,7 +5,7 @@
 # GLM-5.2-W8A8 is a quantization of GLM-5.2
 defaults:
   - GLM-5.2
-  - quant_config: metax-w8a8
+  - weight_act_quant: metax-w8a8
   - _self_ # Config in this file overrides configs in defaults
 
 name: GLM-5.2-W8A8

@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.3 mixed precision, TP1 or TP8 with ETP8 and absorbed MLA.
+# Chitu returns the first matching quantization rule.
+- model: '.'
+  type: w8a8_per_token_per_channel_dyn
+  rules:
+    # Storage remains MetaX int8 + BF16 per-channel scale. A null runtime
+    # quant type makes GLM's loader fold it back to BF16 before MLA absorb.
+    - regex: 'kv_b_proj'
+      type: null
+
+    # Routed logical OCP tensors are ETP-sharded and gate/up merged before
+    # the selected implementation applies its native weight/scale layout.
+    # Include container prefixes used for token-dispatch quantization hints.
+    # MXFP4 activations must stay BF16 on CP/ETP transports.
+    - regex: '[.]mlp[.](experts|moe)(?:[.]|$)'
+      layers: ['3-77']
+      type: mxfp4
+      kwargs:
+        block_size: 32
+
+    # Shared experts are partitioned by TP, independently of routed ETP shards.
+    # The shared-expert MLP registry can use the specialized MXFP4 implementation.
+    - regex: '[.]mlp[.]shared_experts[.](gate_proj|gate_up_proj|up_proj|down_proj)'
+      layers: ['3-77']
+      type: mxfp4
+      kwargs:
+        block_size: 32
+
+    # Attention (except absorbed kv_b_proj) and dense MLP linears retain the
+    # MetaX W8A8 checkpoint contract. This also catches layer-78 shared.
+    - regex: '([.]self_attn|[.]mlp[.](shared_experts[.])?(gate_proj|gate_up_proj|up_proj|down_proj))'
+      type: w8a8_per_token_per_channel_dyn
+      kwargs:
+        weight_scale_has_singleton_last_dim: true
+
+    # Layer-78 routed/MoE fallback. It must remain after both MXFP4 rules.
+    - regex: '[.]mlp[.](moe|experts)'
+      type: w8a8_per_token_per_channel_dyn
+      kwargs:
+        weight_scale_has_singleton_last_dim: true

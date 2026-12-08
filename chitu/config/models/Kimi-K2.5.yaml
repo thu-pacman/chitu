@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 defaults:
-  - quant_config: blockint4
+  - weight_act_quant: blockint4
   - _self_ # Config in this file overrides configs in defaults
 
 name: Kimi-K2.5

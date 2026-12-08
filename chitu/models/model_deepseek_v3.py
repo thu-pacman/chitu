@@ -529,7 +529,7 @@ class AttentionDeepSeekV3(Attention):
         from chitu.kv_cache.registry import kv_cache_quant_type_for_key
 
         self.use_e5m2_kv_cache = (
-            kv_cache_quant_type_for_key(args.quant_config, "kv_lora") == "fp8_e5m2"
+            kv_cache_quant_type_for_key(args.kv_quant, "kv_lora") == "fp8_e5m2"
         )
         # When False, this layer reuses topk from another layer's indexer via a
         # shared buffer (GLM-5.2 "shared" indexer role). It must NOT allocate
@@ -541,41 +541,41 @@ class AttentionDeepSeekV3(Attention):
         self._freqs_cis_imag: torch.Tensor | None = None
         checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
         quant = get_quant_from_checkpoint_prefix(
-            checkpoint_prefix, args.quant_config.rules
+            checkpoint_prefix, args.weight_act_quant.rules
         )
         self.mla_prologue_int8_partial = (
             get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "kv_b_proj", args.quant_config.rules
+                checkpoint_prefix / "kv_b_proj", args.weight_act_quant.rules
             )
             is None
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "q_a_proj", args.quant_config.rules
+                checkpoint_prefix / "q_a_proj", args.weight_act_quant.rules
             )
             is None
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "kv_a_proj_with_mqa", args.quant_config.rules
+                checkpoint_prefix / "kv_a_proj_with_mqa", args.weight_act_quant.rules
             )
             is None
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "q_b_proj", args.quant_config.rules
+                checkpoint_prefix / "q_b_proj", args.weight_act_quant.rules
             )
             == "w8a8_per_token_per_channel_dyn"
         )
         self.mla_prologue_int8_full = (
             get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "kv_b_proj", args.quant_config.rules
+                checkpoint_prefix / "kv_b_proj", args.weight_act_quant.rules
             )
             is None
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "q_a_proj", args.quant_config.rules
+                checkpoint_prefix / "q_a_proj", args.weight_act_quant.rules
             )
             == "w8a8_per_token_per_channel_dyn"
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "kv_a_proj_with_mqa", args.quant_config.rules
+                checkpoint_prefix / "kv_a_proj_with_mqa", args.weight_act_quant.rules
             )
             == "w8a8_per_token_per_channel_dyn"
             and get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "q_b_proj", args.quant_config.rules
+                checkpoint_prefix / "q_b_proj", args.weight_act_quant.rules
             )
             == "w8a8_per_token_per_channel_dyn"
         )
@@ -1866,7 +1866,7 @@ class TransformerBlockDeepSeekV3(TransformerBlock):
         base_moe_experts_class = None
         if op_impl == "muxi_custom_kernel":
             quant = get_quant_from_checkpoint_prefix(
-                checkpoint_prefix / "mlp", args.quant_config.rules
+                checkpoint_prefix / "mlp", args.weight_act_quant.rules
             )
             if quant is None:
                 base_moe_experts_class = NormalMoeExpertsMuxiLayout
@@ -2119,9 +2119,11 @@ class TransformerDeepSeekV3(Transformer):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
             if key_split[0] != "layers":
@@ -2169,7 +2171,7 @@ class TransformerDeepSeekV3(Transformer):
             if not k.endswith(".kv_b_proj.weight"):
                 continue
             if (
-                get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+                get_quant_from_checkpoint_prefix(k, self.params.weight_act_quant.rules)
                 is not None
             ):
                 continue
@@ -2191,9 +2193,11 @@ class TransformerDeepSeekV3(Transformer):
         n_local_heads = self.params.n_heads // tp_size
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
@@ -2375,16 +2379,18 @@ class TransformerDeepSeekV3(Transformer):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             block_size = 16 if quant in ["blockfp4"] else 128
 
             if k.endswith(".kv_b_proj.weight"):
                 prefix = k[: -len("kv_b_proj.weight")]
                 q_b_proj_quant = get_quant_from_checkpoint_prefix(
-                    prefix + "q_b_proj.weight", self.params.quant_config.rules
+                    prefix + "q_b_proj.weight", self.params.weight_act_quant.rules
                 )
                 o_proj_quant = get_quant_from_checkpoint_prefix(
-                    prefix + "o_proj.weight", self.params.quant_config.rules
+                    prefix + "o_proj.weight", self.params.weight_act_quant.rules
                 )
                 if "w8a8_per_token_per_channel_dyn" in (q_b_proj_quant, o_proj_quant):
                     raise NotImplementedError(
@@ -2673,7 +2679,7 @@ class TransformerDeepSeekV3(Transformer):
             checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
             representative_path = next(iter(checkpoint_prefix.paths))
             layer_id = get_layer_id_from_checkpoint_prefix(
-                representative_path, self.params.quant_config.rules
+                representative_path, self.params.weight_act_quant.rules
             )
             return QuantizationRegistry.allowed_merge_qkv(
                 checkpoint_prefix,

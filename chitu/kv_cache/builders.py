@@ -199,7 +199,7 @@ def _build_main_cache_bundle(
     kvargs = apply_kv_cache_quantization_rules(
         spec.kvargs,
         kv_keys=spec.kv_keys,
-        quant_config=getattr(args.models, "quant_config", None),
+        kv_quant=getattr(args.models, "kv_quant", None),
     )
 
     if args.infer.cache_type == "paged":

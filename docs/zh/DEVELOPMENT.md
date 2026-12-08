@@ -401,7 +401,7 @@ chitu.run 是赤兔的一种独立可执行文件形式的分发产物。
 
 **如果您与他人共享测试环境，请合理使用作业管理工具进行资源分配，避免资源冲突。**
 
-赤兔所使用的所有运行时配置项的定义可参考 [赤兔 CLI 参数](../en/CLI.md)。您可以使用命令行参数覆盖相关的参数设置（参考 [Hydra 文档](https://hydra.cc/docs/advanced/override_grammar/basic/)），也可以使用环境变量 `CHITU_CONFIG_PATH=<path/to/config/directory>` 及 `CHITU_CONFIG_NAME=<your_config_file.yaml>` 另行指定配置文件。需要提醒的是，`chitu/config/models/` 目录中的 yaml 文件并非完整的配置文件，切勿直接将 `CHITU_CONFIG_NAME` 指向它们。新指定的配置文件目录应该包含所有直接或间接被使用的配置文件，包括模型配置文件。
+赤兔所使用的所有运行时配置项的定义可参考 [赤兔 CLI 参数](../en/CLI.md)。您可以使用命令行参数覆盖相关的参数设置（参考 [Hydra 文档](https://hydra.cc/docs/advanced/override_grammar/basic/)），也可以使用环境变量 `CHITU_CONFIG_PATH=<path/to/config/directory>` 及 `CHITU_CONFIG_NAME=<your_config_file.yaml>` 另行指定配置文件。需要提醒的是，`chitu/config/models/` 目录中的 yaml 文件并非完整的配置文件，切勿直接将 `CHITU_CONFIG_NAME` 指向它们。新指定的配置文件目录应该包含所有直接或间接被使用的配置文件，包括模型配置文件。若只需修改部分配置项并保留其余配置项的默认值，可以将这些配置项写入配置文件，并通过 `--config-dir` 和 `--config-name` 指定该文件，参见 [使用配置文件部署](#使用配置文件部署)。本节中的命令同样支持这两个选项。
 
 ### 示例：运行 DeepSeek-R1
 
@@ -430,6 +430,23 @@ python3 script/generate_supported_models_docs.py --print
 ```
 
 更多模型请参见 [支持的模型](SUPPORTED_MODELS.md)。
+
+### 量化
+
+赤兔认为量化定义是模型定义的一部分：模型定义决定模型精度，而推理时不应主动影响模型精度。
+
+按照这一原则，赤兔将量化配置嵌套在模型配置中。上述的所有模型均已固定其量化。如果需要自定义某个模型的量化，请新增模型配置，在新配置中继承原模型，并重载其中的量化配置。例如：
+
+```yaml
+defaults:
+  - GLM-5.3
+  - kv_quant: main_fp8_indexer_fp8
+  - _self_
+```
+
+目前赤兔中有两类量化配置可供继承，可以继承其一或全部：
+- `chitu/config/models/weight_act_quant/`: 权重和激活值的量化，用于全连接层及 MoE 层。
+- `chitu/config/models/kv_quant/`: KV cache 的量化。
 
 ### 单 GPU 推理
 
@@ -820,6 +837,84 @@ torchrun --nnodes 1 \
     infer.use_cuda_graph=True
 ```
 
+### 使用配置文件部署
+
+可以将一次部署的全部配置写入一个 YAML 文件，而不必在命令行中逐个传递参数。文件中只需包含需要修改的配置项，其余配置项保持赤兔自带的默认配置文件（`chitu/config`，参见 [赤兔 CLI 参数](../en/CLI.md)）中的值。
+
+下面的配置文件与上一节的命令行示例包含相同的设置：
+
+```yaml
+# /etc/chitu/prod.yaml
+defaults:
+  # 引入赤兔的默认配置。本文件中未指定的配置项均取默认配置。
+  - serve_config
+  # 选择模型，与命令行中的 `models=DeepSeek-R1` 作用相同。
+  - override models: DeepSeek-R1
+  # 必须放在 `defaults` 的最后一项，使下方指定的配置项覆盖上方引入的配置项。
+  - _self_
+
+# 需要修改的配置项，结构与命令行参数相同。
+models:
+  ckpt_dir: /data/DeepSeek-R1
+infer:
+  cache_type: paged
+  pp_size: 1
+  tp_size: 8
+  mla_absorb: absorb-without-precomp
+  raise_lower_bit_float_to: bfloat16
+  max_batch_size: 1
+  max_seq_len: 4096
+  use_cuda_graph: True
+serve:
+  port: 21002
+```
+
+启动服务时，指定配置文件所在的目录和文件名：
+
+```bash
+# 在 localhost:21002 启动服务
+export WORLD_SIZE=8
+torchrun --nnodes 1 \
+    --nproc_per_node 8 \
+    --master_port=22525 \
+    -m chitu \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+`--config-dir` 和 `--config-name` 是赤兔所使用的配置库 [Hydra](https://hydra.cc/docs/intro/) 的命令行选项。`--config-dir` 用于添加一个搜索配置文件的目录，`--config-name` 用于指定启动时使用的配置文件。[运行和测试（非部署服务）](#运行和测试非部署服务)中的测试脚本和 benchmark 同样支持 `--config-dir` 和 `--config-name`。
+
+命令行参数与配置文件适用于不同的场景。命令行参数适合在尝试不同设置时使用，例如调试或性能测试。配置文件适合在服务每次启动时都采用相同设置的场景中使用，例如生产环境中的服务。两者可以在同一条命令中同时使用[^chitu-run-argument-order]，且命令行参数会覆盖配置文件中的配置项。若只想查看最终的配置而不启动服务，可追加 `--cfg job`。
+
+[^chitu-run-argument-order]: 使用 chitu.run 时，仅支持将 `--config-dir` 和 `--config-name` 写在所有 `key=value` 参数之后的顺序。
+
+编写配置文件时请遵循以下规则：
+
+- `defaults` 列表是必需的。若缺少 `- serve_config`，默认配置项将全部不存在，赤兔将无法启动。
+- 配置目录中的文件名不能与默认配置文件的文件名相同。赤兔会先在 `chitu/config` 中查找配置文件，再查找 `--config-dir` 指定的目录，因此与默认配置文件同名的文件（如 `serve_config.yaml` 或 `models/Qwen2-7B-Instruct.yaml`）会被忽略。若需要修改默认配置文件，请将其复制到新的配置目录并使用新的文件名（如 `models/my-qwen.yaml`），然后通过 `- override models: my-qwen` 选择它。
+
+使用 chitu.run 部署时，服务运行在容器内，因此需要将配置目录挂载到容器中的相同路径，且 `--config-dir` 必须为绝对路径。挂载参数通过 `boot.extra_apptainer_args` 或 `boot.extra_docker_args` 传递给容器运行时。
+
+使用 Apptainer 时：
+
+```bash
+./chitu.run boot.n_gpus_per_node=8 \
+    "boot.extra_apptainer_args=[-B,/etc/chitu:/etc/chitu]" \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+使用 Docker 时：
+
+```bash
+./chitu.run boot.n_gpus_per_node=8 \
+    "boot.extra_docker_args=[-v,/etc/chitu:/etc/chitu]" \
+    --config-dir=/etc/chitu \
+    --config-name=prod
+```
+
+> 注：环境变量 `CHITU_CONFIG_PATH` 和 `CHITU_CONFIG_NAME` 的行为有所不同：它们会整体替换默认配置目录，因此指定的目录必须包含所有配置文件，包括模型配置文件。若只需修改部分配置项，请使用 `--config-dir` 和 `--config-name`。
+
 ### API 参数
 
 测试 OpenAI 兼容接口：
@@ -1048,11 +1143,13 @@ torchrun --nproc_per_node 8 --no-python ./test/dist_pytest/run_pytest_with_prett
 | ------------------------------- | ---------------------------- | ------------------------------------------------------ |
 | `CHITU_LOG_STACK_TRACE`         | `0`, `1`                     | 在每个日志消息后打印调用栈。                           |
 | `CHITU_DEBUG`                   | `0`, `1`                     | 调试模式。当前仅用于启用一些计时器。                   |
-| `CHITU_CONFIG_PATH`             | 指向配置文件目录的路径       | 覆盖默认的配置文件目录。                               |
-| `CHITU_CONFIG_NAME`             | 不含 .yml 后缀的配置文件名   | 覆盖默认的配置文件名。                                 |
+| `CHITU_CONFIG_PATH`             | 指向配置文件目录的路径       | 替换赤兔自带的配置文件目录。                           |
+| `CHITU_CONFIG_NAME`             | 不含 .yml 后缀的配置文件名   | 替换赤兔自带的入口配置文件。                           |
 | `CHITU_PREPROCESS_AND_SAVE_DIR` | 指向目录的路径               | `script/preprocess_and_save.py` 的输出目录。           |
 | `CHITU_TORCH_PROFILER_OUTPUT_ROOT` | 指向目录的路径            | Torch Profiler trace 输出根目录。参见 [性能分析](./PROFILING.md)。 |
 | `CHITU_MEM_TRACK`              | `0`, `1`                     | 启用启动时 CUDA 显存跟踪。参见 [性能分析](./PROFILING.md)。 |
 | `CHITU_MEM_TRACK_MAX_ENTRIES`  | 整数                         | CUDA 显存跟踪的环形缓冲区大小。参见 [性能分析](./PROFILING.md)。 |
 | `CHITU_MEM_TRACK_SNAPSHOT_DIR` | 指向目录的路径               | CUDA 显存 snapshot 输出目录。参见 [性能分析](./PROFILING.md)。 |
 | `CHITU_CLIENT_ABORT_POLL_INTERVAL_S` | 秒（默认 `0.2`）        | 客户端断连的兜底轮询间隔，仅在请求未经过内置 ASGI 中间件时使用。取值越小，被放弃的请求停止得越快，但轮询更频繁。 |
+
+`CHITU_CONFIG_PATH` 和 `CHITU_CONFIG_NAME` 会整体替换默认配置目录。若只需修改部分配置项，请改用 `--config-dir` 和 `--config-name`，参见 [使用配置文件部署](#使用配置文件部署)。

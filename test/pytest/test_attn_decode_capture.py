@@ -387,9 +387,7 @@ _CASES = [
         overlay={
             "infer": {"mtp_size": 1},
             "models": {
-                "quant_config": {
-                    "kv_cache": {"rules": [{"regex": "kv_lora", "type": "fp8_e5m2"}]}
-                }
+                "kv_quant": {"rules": [{"regex": "kv_lora", "type": "fp8_e5m2"}]}
             },
         },
         skip=(

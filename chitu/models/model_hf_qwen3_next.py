@@ -843,7 +843,7 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
                 checkpoint[prefix + "attn_gate.weight"] = gate.reshape(
                     self.params.n_heads * self.params.head_dim, -1
                 )
-            if self.params.quant_config["type"] == "blockfp8" and k.endswith(
+            if self.params.weight_act_quant["type"] == "blockfp8" and k.endswith(
                 ".q_proj.weight_scale_inv"
             ):
                 prefix = k[: -len("q_proj.weight_scale_inv")]
@@ -935,9 +935,11 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
             ),
         }
         for k in list(checkpoint.keys()):
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
                 quant, quant_kwargs

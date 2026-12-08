@@ -370,12 +370,12 @@ class MetricsMonitor:
                 torch_allocated_gib = torch_allocated / 1024**3
                 torch_reserved_gib = torch_reserved / 1024**3
                 torch_unused_gib = torch_reserved_gib - torch_allocated_gib
-                non_torch_gib = max(cuda_used - torch_reserved, 0.0) / 1024**3
+                other_gib = max(cuda_used - torch_reserved, 0.0) / 1024**3
                 parts.append(
                     "GPU mem: "
                     f"{used_gib:.2f}/{total_gib:.2f} GiB "
                     f"(torch-allocated: {torch_allocated_gib:.2f} GiB, torch-unused: {torch_unused_gib:.2f} "
-                    f"GiB, non-torch: {non_torch_gib:.2f} GiB)"
+                    f"GiB, outside this worker's torch allocator: {other_gib:.2f} GiB)"
                 )
             else:
                 parts.append(f"GPU mem: {used_gib:.2f}/{total_gib:.2f} GiB")

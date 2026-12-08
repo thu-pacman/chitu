@@ -83,7 +83,7 @@ def Qwen3MoeExperts(
         ("gate_proj", "up_proj"),
     )
     quant = get_quant_from_checkpoint_prefix(
-        gate_up_quant_prefix, args.quant_config.rules
+        gate_up_quant_prefix, args.weight_act_quant.rules
     )
     merge_gate_up = quant in QuantizationRegistry._allowed_quant_for_merge_gate_up
     if base_moe_experts_class is None:
@@ -174,7 +174,7 @@ class TransformerBlockHFQwen3Moe(TransformerBlockHFLlama):
         checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
         base_moe_experts_class = None
         quant = get_quant_from_checkpoint_prefix(
-            checkpoint_prefix / "mlp", args.quant_config.rules
+            checkpoint_prefix / "mlp", args.weight_act_quant.rules
         )
         if op_impl == "muxi_custom_kernel":
             if quant is None:
@@ -245,9 +245,11 @@ class TransformerHFQwen3Moe(TransformerHFLlama):
         ]
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
             if key_split[0] != "layers":

@@ -366,6 +366,7 @@ def test_messages_usage_json_and_sse(monkeypatch, cached):
 def live_req(monkeypatch):
     stream = make_data_stream()
     req = UserRequest.__new__(UserRequest)
+    req.collect_latency_metrics = False
     req.request_id = "req-live"
     req.prompt_len = 10
     # add_data truncates at max_new_tokens; the fake request needs a budget
@@ -395,6 +396,36 @@ def test_prompt_cache_chunks_accumulate_and_freeze(monkeypatch):
     req.add_data(1)
     req.record_prompt_cache_hit(0, 10)
     assert req.async_stream.input_cached_tokens == req.num_hit_tokens == 8
+
+
+def test_latency_uses_batch_arrival_before_stream_parsing(monkeypatch):
+    from prometheus_client import REGISTRY
+    from chitu.metrics.definitions import MetricContext
+    from chitu.metrics.registry import metrics_runtime_context
+
+    req = live_req(monkeypatch)
+    req.collect_latency_metrics = True
+    req.router_arrival_ts = 9.0
+    req.first_output_time = req.last_output_time = None
+    now = 10.0
+    monkeypatch.setattr(task_module, "time", SimpleNamespace(monotonic=lambda: now))
+    parse = req.async_stream.output_parser.update
+
+    def slow_parse(token):
+        nonlocal now
+        now += 0.25
+        return parse(token)
+
+    monkeypatch.setattr(req.async_stream.output_parser, "update", slow_parse)
+    with metrics_runtime_context(MetricContext(is_frontend=True)):
+        req.add_data([1, 2])
+        now = 12.0
+        req.add_data([3, 0])
+        req.stop_stream(FinishReason.STOP)
+        assert REGISTRY.get_sample_value("chitu_time_to_first_token_seconds_sum") == 1
+        assert REGISTRY.get_sample_value("chitu_inter_token_latency_seconds_count") == 2
+        assert REGISTRY.get_sample_value("chitu_inter_token_latency_seconds_sum") == 2
+        assert REGISTRY.get_sample_value("chitu_time_per_output_token_seconds_sum") == 1
 
 
 @pytest.mark.parametrize("finish", ["token", "eos", "empty", "error"])
@@ -466,6 +497,8 @@ def test_pd_to_dp_input_stats_transport_and_latching(monkeypatch):
     monkeypatch.setattr(router_module, "remove_request_everywhere", lambda *args: None)
 
     async def run():
+        await router._process_token_data({**frames[0], "tokens": []})
+        assert router.total_tokens_received == 0
         await router._process_token_data(frames[0])
         assert (
             router_req.async_stream.input_cached_tokens
@@ -473,7 +506,10 @@ def test_pd_to_dp_input_stats_transport_and_latching(monkeypatch):
             == 6
         )
         # Re-prefill/eviction must not change already published input usage.
-        await router._process_token_data({**frames[0], "input_cached_tokens": 9})
+        await router._process_token_data(
+            {**frames[0], "tokens": [1, 2], "input_cached_tokens": 9}
+        )
+        assert router.total_tokens_received == 3
         assert (
             router_req.async_stream.input_cached_tokens
             == router_req.num_hit_tokens
@@ -482,6 +518,7 @@ def test_pd_to_dp_input_stats_transport_and_latching(monkeypatch):
         for frame in frames[1:]:
             await router._process_token_data(frame)
         assert router_req.finished
+        assert router.total_tokens_received == 3
         assert (
             router_req.async_stream.input_cached_tokens
             == router_req.num_hit_tokens

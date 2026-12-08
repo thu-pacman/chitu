@@ -86,6 +86,7 @@ def test_PrometheusServerManager():
     set_global_args(
         OmegaConf.create(
             {
+                "infer": {"mtp_size": 1},
                 "metrics": {
                     "prometheus_listening_host": "localhost",
                     "prometheus_listening_port": 9090,

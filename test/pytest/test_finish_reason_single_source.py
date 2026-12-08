@@ -364,6 +364,7 @@ def bare_request():
     req.finish_reason = FinishReason.UNKNOWN
     req.output = ""
     req.completion_time = 0.0
+    req.collect_latency_metrics = False
     req.save_trace_dir = None
     req.num_hit_tokens = 0
     req.async_stream = stream

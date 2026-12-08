@@ -55,7 +55,7 @@ def make_mlp_for_layer(
     base_moe_experts_class = None
     if op_impl == "muxi_custom_kernel":
         quant = get_quant_from_checkpoint_prefix(
-            f"{checkpoint_prefix}.mlp", args.quant_config.rules
+            f"{checkpoint_prefix}.mlp", args.weight_act_quant.rules
         )
         if quant is None:
             base_moe_experts_class = NormalMoeExpertsMuxiLayout
@@ -724,10 +724,12 @@ class TransformerGLM52(TransformerDeepSeekV3):
             )
         finally:
             mtp_layer.set_indexer_buffer(None, None)
+        shared_head = mtp_layer.shared_head
+        # The next draft consumes the same post-norm hidden as the logits head.
+        h = shared_head.norm(h, compute_dtype=h.dtype)
         self.update_mtp_hidden_states(h, is_draft=True)
-        h = self._post_layers_mtp(h)
-        h = h.float()
-        return h
+        head = self.lm_head if shared_head.mtp_tie_lm_head else shared_head.head
+        return head(h).float()
 
     @override
     @torch.inference_mode()
@@ -853,7 +855,7 @@ class TransformerGLM52(TransformerDeepSeekV3):
             checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
             representative_path = next(iter(checkpoint_prefix.paths))
             layer_id = get_layer_id_from_checkpoint_prefix(
-                representative_path, self.params.quant_config.rules
+                representative_path, self.params.weight_act_quant.rules
             )
             return QuantizationRegistry.allowed_merge_qkv(
                 checkpoint_prefix,

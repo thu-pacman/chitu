@@ -5,7 +5,7 @@
 # Qwen3-14B-fp4 is a quantization of Qwen3-14B
 defaults:
   - Qwen3-14B
-  - quant_config: mixq-mix
+  - weight_act_quant: mixq-mix
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

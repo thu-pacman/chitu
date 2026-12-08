@@ -36,10 +36,3 @@ index_norm_dtype: bfloat16
 # would enable cross-layer top-k sharing on other models. With freq=1 every DSA
 # layer computes its own top-k, so both fields are inert here and intentionally
 # not configured (chitu has no index-sharing machinery).
-#
-# Indexer KV precision follows the same quant_config kv_cache rules as the
-# DeepSeek models: with no rule matching "indexer_k" (the inherited Kimi-K3
-# quant_config) the indexer K cache is bf16; an fp8 override is a config-only
-# change (a quant_config with `kv_cache: {rules: [{regex: '^indexer_k$', type:
-# fp8_pertoken_indexer}]}` plus this model's expert rules, and
-# infer.indexer_type then auto-resolves to the deepgemm/triton fp8 backend).

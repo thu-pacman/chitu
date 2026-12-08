@@ -1,0 +1,211 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import glob
+import os
+
+import yaml
+
+import chitu
+import chitu.schemas  # noqa: F401 -- register the Hydra config schema
+import pytest
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_quant_variables
+
+
+def _set_quant_variables(weight_act_quant=..., kv_quant=..., name="Test-Model"):
+    models = {"name": name}
+    if weight_act_quant is not ...:
+        models["weight_act_quant"] = weight_act_quant
+    if kv_quant is not ...:
+        models["kv_quant"] = kv_quant
+    cfg = OmegaConf.create({"models": models})
+    set_quant_variables(cfg)
+    return cfg.models
+
+
+def test_set_quant_variables_selects_entries_by_model_name():
+    # Both options select the first entry whose `model` pattern matches the model name.
+    weight_act_quant = [
+        {"model": "deepseek", "type": "blockfp4", "rules": [{"regex": r"\.mlp\."}]},
+        {"model": ".", "type": "blockfp4", "rules": [{"regex": r"layers\."}]},
+    ]
+    kv_quant = [
+        {"model": "deepseek", "rules": [{"regex": "^indexer_k$", "type": "a"}]},
+        {"model": ".", "rules": [{"regex": "^indexer_k$", "type": "b"}]},
+    ]
+
+    models = _set_quant_variables(weight_act_quant, kv_quant, name="DeepSeek-R1")
+    assert [rule.regex for rule in models.weight_act_quant.rules] == [r"\.mlp\."]
+    # A rule without `type` takes the entry's `type`.
+    assert models.weight_act_quant.type == "blockfp4"
+    assert [rule.type for rule in models.weight_act_quant.rules] == ["blockfp4"]
+    assert [rule.type for rule in models.kv_quant.rules] == ["a"]
+
+    models = _set_quant_variables(weight_act_quant, kv_quant, name="Qwen3-32B")
+    assert [rule.regex for rule in models.weight_act_quant.rules] == [r"layers\."]
+    assert [rule.type for rule in models.kv_quant.rules] == ["b"]
+
+
+def test_set_quant_variables_rejects_unmatched_model_name():
+    # A quant config whose entries all skip the model is a misconfiguration, not "no
+    # quantization".
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": "deepseek",
+                    "rules": [{"regex": r"layers\.", "type": "mxfp4"}],
+                }
+            ],
+            name="Qwen3-32B",
+        )
+    assert (
+        "No entry in `models.weight_act_quant` matches model name 'qwen3-32b'"
+        in str(error.value)
+    )
+
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            kv_quant=[{"model": "deepseek", "rules": []}],
+            name="Qwen3-32B",
+        )
+    assert "No entry in `models.kv_quant` matches" in str(error.value)
+
+
+def test_set_quant_variables_requires_kv_rule_type():
+    # Weight rules may omit `type` (see the default-type rules above), KV-cache rules may not.
+    _set_quant_variables(
+        weight_act_quant=[{"model": ".", "rules": [{"regex": r"layers\."}]}]
+    )
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            kv_quant=[{"model": ".", "rules": [{"regex": "^indexer_k$"}]}]
+        )
+    assert "must explicitly set `type`" in str(error.value)
+
+
+def test_set_quant_variables_defaults():
+    # Absent or null options mean "no quantization".
+    for weight_act_quant in (..., None):
+        for kv_quant in (..., None):
+            models = _set_quant_variables(weight_act_quant, kv_quant)
+            assert models.weight_act_quant.type is None
+            assert list(models.weight_act_quant.rules) == []
+            assert list(models.kv_quant.rules) == []
+
+
+def test_set_quant_variables_expands_layers():
+    models = _set_quant_variables(
+        weight_act_quant=[
+            {
+                "model": ".",
+                "rules": [
+                    {"regex": r"layers\.", "type": "blockfp8", "layers": ["3-5", 9]}
+                ],
+            }
+        ]
+    )
+    assert list(models.weight_act_quant.rules[0].layers) == [3, 4, 5, 9]
+
+
+def _compose_all_models():
+    config_dir = os.path.join(os.path.dirname(chitu.__file__), "config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        for model_file in sorted(
+            glob.glob(os.path.join(config_dir, "models", "*.yaml"))
+        ):
+            name = os.path.basename(model_file)[:-5]
+            if name == "none":
+                continue
+            cfg = compose(config_name="serve_config", overrides=[f"models={name}"])
+            set_quant_variables(cfg)
+            yield name, cfg.models
+
+
+def test_all_model_configs_resolve_quant_options():
+    # Every model config must compose and resolve both quantization options, with the
+    # invariants the rest of the code relies on.
+    n_models = 0
+    for name, models in _compose_all_models():
+        n_models += 1
+        for rule in models.weight_act_quant.rules:
+            assert "type" in rule, (name, rule)
+            if "layers" in rule:
+                assert all(isinstance(layer, int) for layer in rule.layers), (
+                    name,
+                    rule,
+                )
+        for rule in models.kv_quant.rules:
+            assert rule.type is not None, (name, rule)
+            assert rule.type in {
+                "fp8_pertensor",
+                "fp8_pertoken_dsa",
+                "fp8_pertoken_indexer",
+                "fp8_e5m2",
+            }, (name, rule)
+    assert n_models > 0
+
+
+def _kv_quant_types(models):
+    return [rule.type for rule in models.kv_quant.rules]
+
+
+def test_kv_quant_variants_inherit_weights_and_only_change_kv_quant():
+    resolved = {name: models for name, models in _compose_all_models()}
+
+    # The KV-cache quantization of a `-kv` variant must come from the `kv_quant` group alone.
+    # E.g., GLM-5.3-FP8-kv is GLM-5.3's weight quantization plus FP8 main and indexer KV
+    # caches.
+    def weight_rules(name):
+        return OmegaConf.to_container(resolved[name].weight_act_quant, resolve=True)
+
+    for variant, base in [
+        ("GLM-5-FP8-kv", "GLM-5-FP8"),
+        ("GLM-5.1-FP8-kv", "GLM-5.1-FP8"),
+        ("GLM-5.2-FP8-kv", "GLM-5.2-FP8"),
+        ("GLM-5.3-FP8-kv", "GLM-5.3"),
+        ("DeepSeek-V3.2-kv-fp8", "DeepSeek-V3.2"),
+        ("GLM-5.2-W8A8-FP8-kv", "GLM-5.2-W8A8"),
+        ("Kimi-K2.7-Code-kv-e5m2", "Kimi-K2.7-Code"),
+    ]:
+        assert weight_rules(variant) == weight_rules(base), variant
+
+    assert _kv_quant_types(resolved["GLM-5.3-FP8-kv"]) == [
+        "fp8_pertoken_dsa",
+        "fp8_pertoken_indexer",
+    ]
+    assert _kv_quant_types(resolved["Qwen3-30B-A3B-fp8-kv"]) == [
+        "fp8_pertensor",
+        "fp8_pertensor",
+    ]
+    assert _kv_quant_types(resolved["Kimi-K2.7-Code-kv-e5m2"]) == ["fp8_e5m2"]
+
+    # DeepSeek-V3.1/V3.2 default to an FP8 indexer K cache and an unquantized main KV cache.
+    for name in ["DeepSeek-V3.1", "DeepSeek-V3.1-Terminus", "DeepSeek-V3.2-Exp"]:
+        assert _kv_quant_types(resolved[name]) == ["fp8_pertoken_indexer"], name
+    # ... except the int8 Ascend variant, which keeps an unquantized KV cache.
+    assert _kv_quant_types(resolved["DeepSeek-V3.1-Terminus-int8-ascend"]) == []
+
+    # Models without a KV-cache quantization config run with an unquantized KV cache.
+    for name in ["Qwen3-0.6B", "GLM-5.3-Flash", "GLM-5.3-Flash-BF16"]:
+        assert _kv_quant_types(resolved[name]) == [], name
+
+
+def test_quant_config_files_are_entry_lists():
+    # A file of either group is the entry list itself (no envelope), so Hydra composes it to
+    # `models.<group>` directly.
+    config_dir = os.path.join(os.path.dirname(chitu.__file__), "config", "models")
+    for group in ["weight_act_quant", "kv_quant"]:
+        for path in glob.glob(os.path.join(config_dir, group, "*.yaml")):
+            cfg = yaml.safe_load(open(path))
+            assert isinstance(cfg, list), path
+            for entry in cfg:
+                assert "model" in entry and "rules" in entry, (path, entry)
+                allowed_keys = {"model", "rules"}
+                if group == "weight_act_quant":
+                    allowed_keys.add("type")
+                assert set(entry) <= allowed_keys, (path, entry)

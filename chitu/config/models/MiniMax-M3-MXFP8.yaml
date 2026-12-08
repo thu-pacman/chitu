@@ -5,7 +5,7 @@
 # MiniMax-M3-MXFP8 is a quantization of MiniMax-M3
 defaults:
   - MiniMax-M3
-  - quant_config: blockfp8_m3
+  - weight_act_quant: blockfp8_m3
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

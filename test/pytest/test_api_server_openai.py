@@ -292,6 +292,38 @@ def test_request_builder_offloads_tokenization(monkeypatch, completion):
     assert actual.router_arrival_ts == arrival_ts
 
 
+@pytest.mark.parametrize(
+    "path,api,payload",
+    [
+        ("/v1/responses", responses_api, {"input": "hi", "max_output_tokens": 1}),
+        ("/v1/complete", anthropic_api, {"prompt": "hi", "max_tokens_to_sample": 1}),
+        (
+            "/v1/messages",
+            anthropic_api,
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1},
+        ),
+    ],
+)
+def test_submit_preserves_arrival_before_request_preparation(
+    monkeypatch, path, api, payload
+):
+    client = create_client(monkeypatch, max_seq_len=64)
+    submitted = record_submit_until_batch(monkeypatch)
+    now = 10.0
+    monkeypatch.setattr(
+        api, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 100.0)
+    )
+
+    def resolve_model(model):
+        nonlocal now
+        now = 20.0
+        return model
+
+    monkeypatch.setattr(api, "resolve_requested_model_or_error", resolve_model)
+    client.post(path, json={"model": "test-model", **payload})
+    assert [req.router_arrival_ts for req in submitted] == [10.0]
+
+
 @pytest.mark.parametrize("completion", [False, True])
 def test_internal_value_error_remains_server_error(monkeypatch, completion):
     client = create_client(monkeypatch)

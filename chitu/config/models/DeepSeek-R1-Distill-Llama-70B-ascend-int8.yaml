@@ -5,7 +5,7 @@
 # DeepSeek-R1-Distill-Llama-70B is a finetune of Llama-3.3-70B-Instruct
 defaults:
   - Llama-3.3-70B-Instruct
-  - quant_config: ascend-int8
+  - weight_act_quant: ascend-int8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

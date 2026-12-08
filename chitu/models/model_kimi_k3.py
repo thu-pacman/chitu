@@ -1445,7 +1445,7 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             from chitu.kv_cache.registry import kv_cache_quant_type_for_key
 
             kv_cache_quant_type = kv_cache_quant_type_for_key(
-                getattr(params, "quant_config", None), "kv_lora"
+                getattr(params, "kv_quant", None), "kv_lora"
             )
             if kv_cache_quant_type not in (None, "fp8_e5m2"):
                 raise NotImplementedError(

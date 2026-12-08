@@ -930,7 +930,9 @@ class Backend:
         # However, we need to treat float8 items as uint8 first, to avoid the missing ops on these platforms.
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
         for k in checkpoint.keys():
-            quant = get_quant_from_checkpoint_prefix(k, args.models.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, args.models.weight_act_quant.rules
+            )
             if quant == "blockfp8" and checkpoint[k].element_size() == 1:
                 if e8m0_dtype is not None and checkpoint[k].dtype == e8m0_dtype:
                     # E8M0 tensors are real block scales, not raw FP8-E4M3
@@ -938,7 +940,7 @@ class Backend:
                     # viewing them as uint8 would later turn 2**(e-127)
                     # into the numeric byte value e.
                     quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                        k, args.models.quant_config.rules
+                        k, args.models.weight_act_quant.rules
                     )
                     scale_dtype = blockfp8_scale_dtype(
                         round_scale_to_pow2=quant_kwargs.get(
@@ -973,16 +975,16 @@ class Backend:
         """
         if any(
             "from" in rule or "from_kwargs" in rule
-            for rule in args.models.quant_config.rules
+            for rule in args.models.weight_act_quant.rules
         ):
             # Fail on unsupported or contradictory conversion rules before reading any
             # checkpoint tensor, so a misconfiguration surfaces within seconds of
             # startup.
-            validate_quant_on_load_rules(args.models.quant_config.rules)
+            validate_quant_on_load_rules(args.models.weight_act_quant.rules)
 
         if (
             args.models.type == ModelType.DEEPSEEK_V3
-            and args.models.quant_config.type
+            and args.models.weight_act_quant.type
             in [
                 "gguf",
                 "q4km",
@@ -992,9 +994,9 @@ class Backend:
             ds_gguf_loader = GGUFLoader(args.models.ckpt_dir)
             load_gguf_deepseek_v3_gguf(model, ds_gguf_loader, args)
         else:
-            quant_config = getattr(args.models, "quant_config", None)
-            quant_name = getattr(quant_config, "name", None)
-            quant_type = getattr(quant_config, "type", None)
+            weight_act_quant = getattr(args.models, "weight_act_quant", None)
+            quant_name = getattr(weight_act_quant, "name", None)
+            quant_type = getattr(weight_act_quant, "type", None)
             if args.models.type == ModelType.LLAMA:
                 checkpoints = sorted(Path(args.models.ckpt_dir).glob("*.pth"))
                 assert (
@@ -1104,8 +1106,8 @@ class Backend:
                     return False
             if args.infer.language_model_only and k.startswith("model.visual"):
                 return False
-            quant_config = getattr(args.models, "quant_config", None)
-            if getattr(quant_config, "type", None) == "blockfp4" and (
+            weight_act_quant = getattr(args.models, "weight_act_quant", None)
+            if getattr(weight_act_quant, "type", None) == "blockfp4" and (
                 k.endswith(".k_scale") or k.endswith(".v_scale")
             ):
                 return False
@@ -1637,7 +1639,7 @@ def load_gguf_deepseek_v3_gguf(model, ds_gguf_loader: GGUFLoader, args=None):
     gc.collect()
     torch.cuda.empty_cache()
     cpu_layers = utils.collect_layers_by_type(
-        ["q4km", "gguf"], args.models.quant_config.rules
+        ["q4km", "gguf"], args.models.weight_act_quant.rules
     )
     for layer_id in range(3, 61):
         checkpoint = load_state_dict_deepseek_v3_gguf_moe_layer(

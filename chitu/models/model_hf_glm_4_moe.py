@@ -308,7 +308,7 @@ class TransformerBlockHFGlm4Moe(TransformerBlockHFLlama):
         base_moe_experts_class: Optional[Type[QuantizedMoeExpertsBase]] = None
         if op_impl == "muxi_custom_kernel":
             quant = get_quant_from_checkpoint_prefix(
-                f"{checkpoint_prefix}.mlp", args.quant_config.rules
+                f"{checkpoint_prefix}.mlp", args.weight_act_quant.rules
             )
             if quant is None:
                 base_moe_experts_class = NormalMoeExpertsMuxiLayout
@@ -462,9 +462,11 @@ class TransformerHFGlm4Moe(TransformerQwen2VL):
         )[self.ep_group.rank_in_group]
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
             if key_split[0] != "layers":

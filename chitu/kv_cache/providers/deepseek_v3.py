@@ -22,14 +22,14 @@ from chitu.models.registry import ModelType
 
 def _uses_fp8_pertoken_dsa(models) -> bool:
     return (
-        kv_cache_quant_type_for_key(getattr(models, "quant_config", None), "kv_lora")
+        kv_cache_quant_type_for_key(getattr(models, "kv_quant", None), "kv_lora")
         == "fp8_pertoken_dsa"
     )
 
 
 def _uses_fp8_pertoken_indexer(models) -> bool:
     return (
-        kv_cache_quant_type_for_key(getattr(models, "quant_config", None), "indexer_k")
+        kv_cache_quant_type_for_key(getattr(models, "kv_quant", None), "indexer_k")
         == "fp8_pertoken_indexer"
     )
 

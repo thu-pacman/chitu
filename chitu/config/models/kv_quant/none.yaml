@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# KV cache in the model's unquantized dtype, following `float_16bit_variant` config.
+
+- model: '.'
+  rules: []

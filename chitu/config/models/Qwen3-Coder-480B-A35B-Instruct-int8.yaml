@@ -5,7 +5,7 @@
 # Qwen3-Coder-480B-A35B-Instruct-int8 is a quantization of Qwen3-Coder-480B-A35B-Instruct
 defaults:
   - Qwen3-Coder-480B-A35B-Instruct
-  - quant_config: qwen-ascend-int8
+  - weight_act_quant: qwen-ascend-int8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

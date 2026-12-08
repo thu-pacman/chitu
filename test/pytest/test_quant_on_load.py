@@ -38,7 +38,7 @@ def _set_test_global_args(rules=None, soft_fp8=False):
                     # NPU soft-FP8 GEMM's dense-model special case), so the minimal
                     # test config carries one.
                     "name": "Test-Model",
-                    "quant_config": {"rules": rules or []},
+                    "weight_act_quant": {"rules": rules or []},
                     "backend_config": {"rules": []},
                 },
                 "skip_preprocess": False,
@@ -135,39 +135,37 @@ def test_set_quant_variables_preserves_from_field():
         {
             "models": {
                 "name": "Test-Model",
-                "quant_config": {
-                    "quant": [
-                        {
-                            "model": ".",
-                            "rules": [
-                                {
-                                    "regex": "layers\\.",
-                                    "from": None,
-                                    "type": "blockfp8",
-                                },
-                                {"regex": "lm_head", "type": "blockfp8"},
-                                {
-                                    "regex": "experts\\.",
-                                    "from": "blockfp8",
-                                    "from_kwargs": {"round_scale_to_pow2": False},
-                                    "type": "blockfp8",
-                                },
-                            ],
-                        }
-                    ]
-                },
+                "weight_act_quant": [
+                    {
+                        "model": ".",
+                        "rules": [
+                            {
+                                "regex": "layers\\.",
+                                "from": None,
+                                "type": "blockfp8",
+                            },
+                            {"regex": "lm_head", "type": "blockfp8"},
+                            {
+                                "regex": "experts\\.",
+                                "from": "blockfp8",
+                                "from_kwargs": {"round_scale_to_pow2": False},
+                                "type": "blockfp8",
+                            },
+                        ],
+                    }
+                ],
             }
         }
     )
     set_quant_variables(cfg)
 
-    rules = cfg.models.quant_config.rules
+    rules = cfg.models.weight_act_quant.rules
     # An explicit `from: null` survives normalization and means an unquantized source.
     assert "from" in rules[0]
     assert rules[0]["from"] is None
     # An absent `from` stays absent; readers resolve it to the target `type`.
     assert "from" not in rules[1]
-    assert cfg.models.quant_config.type == "blockfp8"
+    assert cfg.models.weight_act_quant.type == "blockfp8"
     # `from_kwargs` passes normalization through untouched, like `kwargs`.
     assert rules[2]["from_kwargs"] == {"round_scale_to_pow2": False}
 
@@ -176,30 +174,38 @@ def test_set_quant_variables_preserves_from_field():
     ), "The target quantization resolution must not change"
 
 
-def test_set_quant_variables_rejects_non_dict_quant_config():
-    # `models.quant_config` must be the quant config dict itself. The known footgun is
-    # `+models.quant_config=<group-name>`, which assigns the plain group name as a
-    # string instead of merging the group; any other non-dict value is rejected by the
-    # same check.
+def test_set_quant_variables_rejects_non_list_quant_options():
+    # `models.weight_act_quant` must be the entry list of a quant config. The known footgun is
+    # `+models.weight_act_quant=<group-name>`, which assigns the plain group name as a string
+    # instead of merging the group; any other non-list value is rejected by the same check.
     with pytest.raises(ValueError) as error:
         set_quant_variables(
             OmegaConf.create(
-                {"models": {"name": "Test-Model", "quant_config": "blockfp8"}}
+                {"models": {"name": "Test-Model", "weight_act_quant": "blockfp8"}}
             )
         )
-    assert "must be a dict" in str(error.value)
+    assert "`models.weight_act_quant` must be a list" in str(error.value)
     assert "defaults" in str(error.value)
 
     with pytest.raises(ValueError) as error:
         set_quant_variables(
-            OmegaConf.create({"models": {"name": "Test-Model", "quant_config": 3}})
+            OmegaConf.create({"models": {"name": "Test-Model", "weight_act_quant": 3}})
         )
-    assert "must be a dict" in str(error.value)
+    assert "must be a list" in str(error.value)
 
-    # An absent quant_config is valid: it becomes the default unquantized config.
+    # An absent weight_act_quant is valid: it becomes the default unquantized config.
     cfg = OmegaConf.create({"models": {"name": "Test-Model"}})
     set_quant_variables(cfg)
-    assert cfg.models.quant_config.rules == []
+    assert cfg.models.weight_act_quant.rules == []
+
+    # The same check applies to the KV-cache quantization option.
+    with pytest.raises(ValueError) as error:
+        set_quant_variables(
+            OmegaConf.create(
+                {"models": {"name": "Test-Model", "kv_quant": "indexer_fp8"}}
+            )
+        )
+    assert "`models.kv_quant` must be a list" in str(error.value)
 
 
 @pytest.mark.parametrize(

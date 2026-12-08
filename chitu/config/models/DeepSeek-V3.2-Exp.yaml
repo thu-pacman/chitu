@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 defaults:
-  - quant_config: blockfp8_ue8m0_scale_with_o_proj_fp32_scale
+  - weight_act_quant: blockfp8_ue8m0_scale_with_o_proj_fp32_scale
+  - kv_quant: indexer_fp8
   - _self_ # Config in this file overrides configs in defaults
 
 name: DeepSeek-V3.2-Exp

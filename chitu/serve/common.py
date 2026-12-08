@@ -531,6 +531,9 @@ def build_chat_template_kwargs(
 
 
 async def submit_request(req: UserRequest):
+    from chitu.metrics.registry import get_active_metrics_runtime
+
+    req.collect_latency_metrics = get_active_metrics_runtime() is not None
     if get_global_args().multi_inst.n_insts > 1:
         logger.debug(f"[HTTP] Using DP mode for request: {req.request_id}")
         token_router = get_token_router()

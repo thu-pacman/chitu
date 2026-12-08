@@ -12,4 +12,4 @@ name: GLM-5.3-Flash-BF16
 source: "https://huggingface.co/zai-org/GLM-5.3-Flash-BF16" # Just for displaying. No automatic download.
 
 # Disable the block-FP8 quantization inherited from GLM-5.3-Flash.
-quant_config: null
+weight_act_quant: null

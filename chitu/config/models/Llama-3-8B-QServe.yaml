@@ -5,7 +5,7 @@
 # Llama-3-8B-QServe is a quantization of Meta-Llama-3-8B-Instruct
 defaults:
   - Meta-Llama-3-8B-Instruct
-  - quant_config: w4a8_per_token_per_channel_asymm
+  - weight_act_quant: w4a8_per_token_per_channel_asymm
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

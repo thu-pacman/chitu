@@ -20,7 +20,7 @@ import os
 from chitu.distributed.coordinator import get_endpoint
 from chitu.global_vars import get_global_args
 from chitu.finish_reason import FinishReason
-from chitu.metrics.prometheus_collector import inc_completed_requests, observe_ttft
+from chitu.metrics.prometheus_collector import inc_completed_requests
 from chitu.serve.crash import report_and_exit
 from chitu.task import Task, UserRequest
 from chitu.trace import Trace
@@ -153,12 +153,6 @@ class DPTokenSender:
 
         # If first token and task provided, include prompt_len info
         if is_first_token and task is not None and task.req is not None:
-            # Record TTFT metric
-            _created_ts = getattr(task, "_pd_created_ts", None)
-            if _created_ts is not None:
-                observe_ttft(time.time() - _created_ts)
-            else:
-                observe_ttft(time.monotonic() - task.req.start_time)
             logger.debug(
                 f"DP Token Sender: [request {request_id}] first token, prompt_len={task.req.prompt_len}, tokens={tokens}"
             )

@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: 2025 Qingcheng.AI
 #
 # SPDX-License-Identifier: Apache-2.0
+from queue import Queue
+
 import pytest
+import torch
 from chitu.backend import Backend
 from chitu.metrics import PrometheusMetricsCollector, metrics_runtime_context
 from chitu.metrics.definitions import MetricContext
@@ -11,13 +14,15 @@ from omegaconf import OmegaConf
 from chitu.global_vars import set_global_args
 
 
-def set_default_global_args():
-    # global_args here is useless, but it must exists
+def set_default_global_args(gpu_memory_refresh_interval_s=1.0):
     set_global_args(
         OmegaConf.create(
             {
                 "infer": {"mtp_size": 1},
-                "metrics": {"gpu_memory_refresh_interval_s": 1.0},
+                "metrics": {
+                    "gpu_memory_refresh_interval_s": gpu_memory_refresh_interval_s,
+                    "prometheus_scrape_interval": 1.0,
+                },
             }
         ),
         need_ensure=False,
@@ -59,6 +64,7 @@ class Monkcachemanager:
 def test_PrometheusMetricsCollector(rank_dp, monkeypatch):
     rank, dp_id = rank_dp
     set_default_global_args()
+    monkeypatch.setattr(Backend, "cache_dict", {})
     monkeypatch.setattr(
         "chitu.metrics.prometheus_collector.get_dp_group",
         lambda: MockGroup(rank, dp_id),
@@ -137,23 +143,14 @@ def test_PrometheusMetricsCollector(rank_dp, monkeypatch):
         assert target_sample.value == 1
 
         # test update_kvcache_usage
+        PrometheusMetricsCollector.update_GPU_usage()
         mock_cache_manager = Monkcachemanager(num_blocks=100, num_free_blocks=50)
         Backend.cache_dict = {"main": mock_cache_manager}
-        PrometheusMetricsCollector.update_kvcache_usage()
+        PrometheusMetricsCollector.update_GPU_usage()
         samples = collector.kv_cache_usage.collect()[0].samples
-        target_sample = None
-        for sample in samples:
-            if sample.name == "chitu_kv_cache_usage_ratio":
-                target_sample = sample
-                assert target_sample.value == 0.5  # 50/100 = 0.5
-
-            if sample.name == "chitu_used_blocks":
-                target_sample = sample
-                assert target_sample.value == 50
-
-            if sample.name == "chitu_total_blocks":
-                target_sample = sample
-                assert target_sample.value == 100
+        assert [sample.value for sample in samples] == [0.5]
+        assert collector.used_blocks.collect()[0].samples[0].value == 50
+        assert collector.total_blocks.collect()[0].samples[0].value == 100
 
     assert PrometheusMetricsCollector._instance is None
 
@@ -234,49 +231,70 @@ def test_collector_endpoint_reuse_failure(collector_endpoint_setup, previous_ip)
             start_http_server.assert_called_once_with(19002)
 
 
-def test_gauge_refresh_is_throttled(monkeypatch):
-    """A gauge rebuild is allowed once per interval, not once per call.
-
-    The decode loop asks for one on every step that retires a request, and the rebuild
-    itself is what the GPU waits for; the answer only has to be as fresh as a scrape.
-    """
+@pytest.mark.parametrize("interval", [0.0, 0.05])
+def test_background_gpu_memory_sampling(monkeypatch, interval):
     from chitu.metrics import prometheus_collector as pc
 
-    # Pin the interval, so the case does not depend on whatever global config a
-    # previous test left behind -- with an interval of 0 the first assertion would flip.
-    set_global_args(
-        OmegaConf.create(
-            {
-                "infer": {"mtp_size": 1},
-                "metrics": {"gpu_memory_refresh_interval_s": 1.0},
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    set_default_global_args(gpu_memory_refresh_interval_s=interval)
+    monkeypatch.setattr(pc, "get_dp_group", lambda: MockGroup(0, 0))
+    cache = Monkcachemanager(num_blocks=100, num_free_blocks=50)
+    cache.device = torch.device("cuda:0")
+    monkeypatch.setattr(Backend, "cache_dict", {"main": cache})
+    monkeypatch.setattr(pc, "get_accelerator_memory_bytes", lambda device: (42, 100))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_stats",
+        lambda device: {
+            "allocated_bytes.all.current": 10,
+            "reserved_bytes.all.current": 20,
+        },
     )
-    monkeypatch.setattr(pc, "_gauge_refreshed_at", {})
-    assert pc._gauge_refresh_due("gpu_memory") is True
-    assert pc._gauge_refresh_due("gpu_memory") is False
-    assert pc._gauge_refresh_due("another_gauge") is True  # per gauge, not global
-    assert pc._gauge_refresh_due("another_gauge") is False
+    with metrics_runtime_context(
+        MetricContext(rank=0, rank_in_dp=0, dp_rank=0, inst_id=0),
+        start_http_server=False,
+    ):
+        collector = PrometheusMetricsCollector.get_instance(is_create=True)
+        waits = Queue()
+        wait = collector._memory_wake.wait
 
-    pc._gauge_refreshed_at["gpu_memory"] -= pc._gauge_refresh_interval_s()
-    assert pc._gauge_refresh_due("gpu_memory") is True
-    # Zero disables throttling, allowing every call to rebuild the gauge.
-    set_global_args(
-        OmegaConf.create(
-            {
-                "infer": {"mtp_size": 1},
-                "metrics": {"gpu_memory_refresh_interval_s": 0.0},
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
-    )
-    assert pc._gauge_refresh_interval_s() == 0.0
-    assert pc._gauge_refresh_due("gpu_memory") is True
-    assert pc._gauge_refresh_due("gpu_memory") is True
-    set_default_global_args()
+        def record_wait(timeout):
+            waits.put(timeout)
+            return wait(timeout)
+
+        monkeypatch.setattr(collector._memory_wake, "wait", record_wait)
+        collector.update_GPU_usage()
+        assert waits.get(timeout=3) == (interval or None)
+        assert _gauge_value(collector.cuda_used_bytes, 0, 0, 0) == 42
+        if interval == 0:
+            collector.update_GPU_usage()
+        assert waits.get(timeout=3) == (interval or None)
+        thread = collector._memory_thread
+    assert not thread.is_alive()
+
+
+def test_worker_metrics_refresh_on_request_and_during_decode(monkeypatch):
+    from chitu.metrics import prometheus_collector as pc
+
+    set_default_global_args(gpu_memory_refresh_interval_s=3600)
+    monkeypatch.setattr(pc, "get_dp_group", lambda: MockGroup(0, 0))
+    cache = Monkcachemanager(num_blocks=100, num_free_blocks=50)
+    monkeypatch.setattr(Backend, "cache_dict", {"main": cache})
+    with metrics_runtime_context(
+        MetricContext(rank=0, rank_in_dp=0, dp_rank=0, inst_id=0),
+        start_http_server=False,
+    ):
+        collector = PrometheusMetricsCollector.get_instance(is_create=True)
+        monkeypatch.setattr(pc.time, "monotonic", lambda: 100.0)
+        collector.refresh_worker_metrics(request_event=True)
+        cache.num_free_blocks = 80
+        collector.refresh_worker_metrics(request_event=False)
+        assert _gauge_value(collector.used_blocks, 0, 0, 0) == 50
+        monkeypatch.setattr(pc.time, "monotonic", lambda: 101.0)
+        collector.refresh_worker_metrics(request_event=False)
+        assert _gauge_value(collector.used_blocks, 0, 0, 0) == 20
+        cache.num_free_blocks = 100
+        collector.refresh_worker_metrics(request_event=True)
+        assert _gauge_value(collector.used_blocks, 0, 0, 0) == 0
 
 
 def _gauge_value(gauge, rank: int, dp_id: int, instance_id: int) -> float:
@@ -294,24 +312,16 @@ def _gauge_value(gauge, rank: int, dp_id: int, instance_id: int) -> float:
 
 
 def test_update_task_counts_is_not_throttled(monkeypatch):
-    """Every request event must reach the task count gauges.
-
-    `update_task_counts` is not periodic: callers run it when a request starts or
-    ends, and nothing refreshes the gauges in between. If a call is skipped because
-    a timer says "too soon", the count stays stale until the next request event --
-    and an idle server never produces one, so `Running: N reqs` stays wrong.
-    """
+    """Back-to-back request events must both reach the task count gauges."""
     from chitu.metrics import prometheus_collector as pc
 
-    set_default_global_args()
+    set_default_global_args(gpu_memory_refresh_interval_s=3600)
     monkeypatch.setattr(
         "chitu.metrics.prometheus_collector.get_dp_group",
         lambda: MockGroup(0, 0),
     )
     # A very long interval makes the point sharp: even then, the second event must
     # land. The fix is that task counts do not consult the interval at all.
-    monkeypatch.setattr(pc, "_gauge_refresh_interval_s", lambda: 3600.0)
-    monkeypatch.setattr(pc, "_gauge_refreshed_at", {})
     counts = iter([(3, 2), (0, 0)])
     monkeypatch.setattr(pc, "count_tasks_for_dp_rank", lambda dp_id: next(counts))
 
@@ -331,22 +341,12 @@ def test_update_task_counts_is_not_throttled(monkeypatch):
 
 
 def test_update_GPU_usage_keeps_kvcache_unthrottled(monkeypatch):
-    """The GPU refresh interval must not also freeze the KV cache gauges.
-
-    `update_GPU_usage` used to return as soon as the NVML throttle said "not yet",
-    which skipped the KV cache gauges too. Only the NVML memory query is expensive
-    enough to throttle; the KV counters are plain reads and must follow every
-    request event, or the last update before an idle period is lost.
-    """
-    from chitu.metrics import prometheus_collector as pc
-
-    set_default_global_args()
+    """Back-to-back request events must both reach the KV cache gauges."""
+    set_default_global_args(gpu_memory_refresh_interval_s=3600)
     monkeypatch.setattr(
         "chitu.metrics.prometheus_collector.get_dp_group",
         lambda: MockGroup(0, 0),
     )
-    monkeypatch.setattr(pc, "_gauge_refresh_interval_s", lambda: 3600.0)
-    monkeypatch.setattr(pc, "_gauge_refreshed_at", {})
     cache = Monkcachemanager(num_blocks=100, num_free_blocks=50)
     monkeypatch.setattr(Backend, "cache_dict", {"main": cache})
 
@@ -359,7 +359,7 @@ def test_update_GPU_usage_keeps_kvcache_unthrottled(monkeypatch):
         assert _gauge_value(collector.kv_cache_usage, 0, 0, 0) == 0.5
         assert _gauge_value(collector.used_blocks, 0, 0, 0) == 50
 
-        # The NVML gate is closed now (3600 s), but the KV counters changed.
+        # Release the last request within the GPU memory sampling interval.
         cache.num_free_blocks = 100
         PrometheusMetricsCollector.update_GPU_usage()
         assert _gauge_value(collector.kv_cache_usage, 0, 0, 0) == 0.0

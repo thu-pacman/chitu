@@ -4,7 +4,7 @@
 
 defaults:
   - DeepSeek-V3.2
-  - override quant_config: blockfp8_dsa_kv
+  - override kv_quant: main_fp8_indexer_fp8
   - _self_ # Config in this file overrides configs in defaults
 
 name: DeepSeek-V3.2-kv-fp8
