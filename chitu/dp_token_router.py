@@ -177,9 +177,12 @@ class TokenRouter:
                 if await sock.poll(timeout=1):
                     drained = 0
                     while drained < rcv_batch:
-                        if not await sock.poll(timeout=0):
+                        # `DONTWAIT` avoids a per-frame poll and PyZMQ's receive
+                        # event queue; `Again` means this batch is drained.
+                        try:
+                            data = await sock.recv(flags=zmq.DONTWAIT)
+                        except zmq.Again:
                             break
-                        data = await sock.recv()
                         # Malformed frame must not kill the Router: isolate unpack, skip bad frames.
                         try:
                             token_data = msgpack.unpackb(data, raw=False)
