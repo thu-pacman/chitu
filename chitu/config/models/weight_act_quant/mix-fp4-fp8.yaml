@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2025 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+- model: '.'
+  rules:
+    - regex : '\.gate_proj\.'
+      type : blockfp4
+    - regex : '\.gate\.'
+      type : blockfp8
+      kwargs:
+        scale_block_shape: [128, 128]
+    - regex : '\.layers\.'
+      type : blockfp4

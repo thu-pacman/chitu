@@ -50,8 +50,8 @@ def use_fp8_dsa_indexer_kv(args) -> bool:
     # kv_cache.registry -> chitu.models -> model_deepseek_v3 -> dsa_indexer_backend.
     from chitu.kv_cache.registry import kv_cache_quant_type_for_key
 
-    quant_cfg = getattr(args.models, "quant_config", None)
-    indexer_kv_quant_type = kv_cache_quant_type_for_key(quant_cfg, "indexer_k")
+    kv_quant = getattr(args.models, "kv_quant", None)
+    indexer_kv_quant_type = kv_cache_quant_type_for_key(kv_quant, "indexer_k")
     if indexer_kv_quant_type not in (None, "fp8_pertoken_indexer"):
         raise ValueError(
             f"DSA indexer KV cache only supports no quantization or fp8_pertoken_indexer, got {indexer_kv_quant_type}"

@@ -5,7 +5,7 @@
 # Qwen3-32B-fp4 is a quantization of Qwen3-32B
 defaults:
   - Qwen3-32B
-  - quant_config: blockfp4-merged
+  - weight_act_quant: blockfp4-merged
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

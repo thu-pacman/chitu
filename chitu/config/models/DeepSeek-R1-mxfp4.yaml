@@ -5,7 +5,7 @@
 # DeepSeek-R1-MXFP4 is a quantization of DeepSeek-R1
 defaults:
   - DeepSeek-R1
-  - override quant_config: ds-mxfp4
+  - override weight_act_quant: ds-mxfp4
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

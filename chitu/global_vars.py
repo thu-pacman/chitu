@@ -11,12 +11,11 @@ import os
 import time
 import functools
 import copy
-from collections.abc import Mapping
 from logging import getLogger
 from typing import Any, Optional
 
 import torch
-from omegaconf import OmegaConf
+from omegaconf import ListConfig, OmegaConf
 import re
 
 from chitu.boot.arg_utils import apply_multi_inst_override, resolve_default_args
@@ -74,6 +73,18 @@ def expand_layers(spec):
 
 
 def set_quant_variables(global_args=None):
+    """
+    Resolve the weight/activation quantization and the KV-cache quantization selected for the
+    model.
+
+    `models.weight_act_quant` and `models.kv_quant` come from the Hydra config groups of the same
+    names (`chitu/config/models/weight_act_quant/` and `chitu/config/models/kv_quant/`). A config
+    file of either group is a list of entries `{model: <regex>, type?: ..., rules: [...]}`; the
+    first entry whose `model` matches the model name is the one selected for the model.
+
+    On return, `models.weight_act_quant` is `{type, rules}` and `models.kv_quant` is `{rules}`,
+    with every rule carrying `type` and an expanded `layers`.
+    """
     if global_args is None:
         return
 
@@ -82,129 +93,81 @@ def set_quant_variables(global_args=None):
     assert isinstance(model_name, str)
     model_name = model_name.lower()
 
-    input_quant_config = models.get("quant_config", None)
-    if input_quant_config is not None and not isinstance(input_quant_config, Mapping):
-        # The known way to get here is `+models.quant_config=<group-name>` on the
-        # CLI, which assigns the plain group name instead of merging the group's
-        # config, so the message points at the two working forms.
-        raise ValueError(
-            f"`models.quant_config` must be a dict, got "
-            f"{type(input_quant_config).__name__} {input_quant_config!r}. Set a "
-            f"quant config via a `defaults` entry in a model config (e.g. "
-            f"`quant_config: blockfp8_from_unquantized`) or a dict-value CLI "
-            f"override."
+    def _check_is_list(option_name: str):
+        node = models.get(option_name, None)
+        if node is not None and not isinstance(node, (ListConfig, list)):
+            # The known way to get here is `+models.<option_name>=<group-name>` on the CLI,
+            # which assigns the plain group name instead of merging the group's config, so the
+            # message points at the two working forms.
+            raise ValueError(
+                f"`models.{option_name}` must be a list, got "
+                f"{type(node).__name__} {node!r}. Set it via a `defaults` entry in a model "
+                f"config (e.g. `{option_name}: none`) or a list-value CLI override."
+            )
+
+    def _replace_option(option_name: str, value: dict):
+        OmegaConf.set_struct(models, False)
+        models[option_name] = value
+        OmegaConf.set_struct(models, True)
+
+    def _normalize_rule(rule, default_type):
+        """Fill an absent `type` with `default_type`, and expand `layers` if present."""
+        OmegaConf.set_struct(rule, False)
+        rule.type = rule.get("type", default_type)
+        if "layers" in rule:
+            rule.layers = expand_layers(rule.get("layers", []))
+        OmegaConf.set_struct(rule, True)
+        return rule
+
+    def _rules_for_model(option_name: str, *, require_type: bool):
+        """
+        Return `(rules, type)` that `models.<option_name>` selects for the model.
+
+        A rule without `type` takes the entry's `type`, or else the first rule's `type`. A rule
+        with `type: null` is unquantized. KV-cache rules must declare `type`.
+        """
+        entries = models.get(option_name, None)
+        if entries is None:
+            return [], None
+
+        entry = next(
+            (
+                e
+                for e in entries
+                if (pattern := e.get("model", "")) and re.match(pattern, model_name)
+            ),
+            None,
         )
+        if entry is None:
+            raise ValueError(
+                f"No entry in `models.{option_name}` matches model name {model_name!r}: "
+                f"{[e.get('model', '') for e in entries]}"
+            )
 
-    def _ensure_quant_config_struct():
-        """Ensure models.quant_config exists and has a kv_cache rules list."""
-        if models.get("quant_config", None) is None:
-            OmegaConf.set_struct(models, False)
-            models["quant_config"] = {
-                "rules": [],
-                "type": None,
-                "kv_cache": {"rules": []},
-            }
-            OmegaConf.set_struct(models, True)
-            return True
+        quant_type = entry.get("type", None)
+        rules = entry.get("rules", [])
+        if rules and not quant_type:
+            quant_type = rules[0].get("type", None)
+        if require_type and any(rule.get("type", None) is None for rule in rules):
+            raise ValueError(
+                f"Rules in `models.{option_name}` must explicitly set `type`: {rules}"
+            )
+        return [_normalize_rule(rule, quant_type) for rule in rules], quant_type
 
-        if models.quant_config.get("kv_cache", None) is None:
-            OmegaConf.set_struct(models.quant_config, False)
-            models.quant_config["kv_cache"] = {"rules": []}
-            OmegaConf.set_struct(models.quant_config, True)
+    _check_is_list("weight_act_quant")
+    _check_is_list("kv_quant")
 
-        return False
-
-    def _get_kv_cache_existing_rules():
-        """Read existing kv_cache rules (for fallback)."""
-        old_kv = models.quant_config.get("kv_cache", None)
-        if old_kv is None:
-            return []
-        return (
-            old_kv.get("rules", [])
-            if isinstance(old_kv, dict)
-            else getattr(old_kv, "rules", [])
-        )
-
-    def _normalize_rules(rules, default_type):
-        """
-        Fill rule.type, expand rule.layers if present.
-        Return (normalized_rules, resolved_default_type).
-        """
-        out = []
-        if rules and not default_type:
-            default_type = rules[0].get("type", None)
-
-        for rule in rules:
-            rule_type = rule.get("type", None) or default_type
-            OmegaConf.set_struct(rule, False)
-            rule.type = rule_type
-            if "layers" in rule:
-                rule.layers = expand_layers(rule.get("layers", []))
-            OmegaConf.set_struct(rule, True)
-            out.append(rule)
-
-        return out, default_type
-
-    def _normalize_kv_cache_rules(rules):
-        """Normalize KV cache rules. Each regex rule must explicitly declare its type."""
-        out = []
-        for rule in rules:
-            if rule.get("type", None) is None:
-                raise ValueError(
-                    f"kv_cache quant rule {rule} must explicitly set its type"
-                )
-            OmegaConf.set_struct(rule, False)
-            if "layers" in rule:
-                rule.layers = expand_layers(rule.get("layers", []))
-            OmegaConf.set_struct(rule, True)
-            out.append(rule)
-        return out
-
-    def _match_entry(quant_list, key):
-        """
-        Find first config entry matching model_name for given key.
-        key: "model" or "kv_cache"
-        """
-        for cfg in quant_list:
-            pattern = cfg.get(key, "")
-            if pattern and re.match(pattern, model_name):
-                return cfg
-        return None
-
-    # Ensure quant_config exists + has kv_cache
-    created_default = _ensure_quant_config_struct()
-    if created_default:
-        return
-
-    # Prepare output quant_config skeleton (keep old kv_cache rules as fallback)
-    old_kv_rules = _get_kv_cache_existing_rules()
-    quant_config = {
-        "rules": [],
-        "type": models.quant_config.get("type", None),
-        "kv_cache": {"rules": []},
-    }
-
-    quant_list = models.quant_config.get("quant", [])
-
-    # Resolve model rules
-    model_cfg = _match_entry(quant_list, "model")
-    if model_cfg is not None:
-        rules = model_cfg.get("rules", [])
-        quant_config["rules"], quant_config["type"] = _normalize_rules(
-            rules, quant_config["type"]
-        )
-
-    # Resolve kv_cache rules
-    kv_cfg = _match_entry(quant_list, "kv_cache")
-    if kv_cfg is not None:
-        rules = kv_cfg.get("rules", [])
-        quant_config["kv_cache"]["rules"] = _normalize_kv_cache_rules(rules)
+    if models.get("weight_act_quant", None) is None:
+        _replace_option("weight_act_quant", {"type": None, "rules": []})
     else:
-        # fallback: keep existing kv_cache rules if present
-        if old_kv_rules:
-            quant_config["kv_cache"]["rules"] = old_kv_rules
+        rules, quant_type = _rules_for_model("weight_act_quant", require_type=False)
+        _replace_option("weight_act_quant", {"type": quant_type, "rules": rules})
 
-    models.quant_config = quant_config
+    if models.get("kv_quant", None) is None:
+        _replace_option("kv_quant", {"rules": []})
+    else:
+        rules, _ = _rules_for_model("kv_quant", require_type=True)
+        _replace_option("kv_quant", {"rules": rules})
 
 
 def set_backend_variables(global_args=None):

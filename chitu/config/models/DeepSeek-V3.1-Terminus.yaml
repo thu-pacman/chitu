@@ -5,7 +5,8 @@
 # DeepSeek-V3.1 shares the same model structure with DeepSeek-V3
 defaults:
   - DeepSeek-V3
-  - override quant_config: blockfp8_ue8m0_scale_with_o_proj_fp32_scale
+  - kv_quant: indexer_fp8
+  - override weight_act_quant: blockfp8_ue8m0_scale_with_o_proj_fp32_scale
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

@@ -3201,9 +3201,11 @@ class TransformerDeepSeekV4(Transformer):
             ):
                 continue
 
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             if quant not in tensor_names_by_quant:
                 tensor_names_by_quant[quant] = (
@@ -3516,7 +3518,7 @@ class TransformerDeepSeekV4(Transformer):
         # before TP chunking (scales are computed on full-TP weights, like a
         # natively quantized checkpoint).
         state_dict = convert_state_dict_quantization_on_load(
-            state_dict, self.params.quant_config.rules
+            state_dict, self.params.weight_act_quant.rules
         )
         if self.tp_size > 1:
             state_dict = self._chunk_checkpoint_for_tensor_parallel(

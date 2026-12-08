@@ -4102,7 +4102,8 @@ def test_reconstruct_prefill_matches_full_kv_attention(chunk_lens):
                     "q_lora_rank": q_lora_rank,
                     "type": None,
                     "index_topk": None,
-                    "quant_config": {"rules": []},
+                    "weight_act_quant": {"rules": []},
+                    "kv_quant": {"rules": []},
                     "backend_config": {"rules": []},
                 },
                 "dtype": "float32",
@@ -4162,7 +4163,8 @@ def test_reconstruct_prefill_matches_full_kv_attention(chunk_lens):
             "rope_theta": 10000.0,
             "rope_factor": 1.0,
             "index_topk": None,
-            "quant_config": {"rules": []},
+            "weight_act_quant": {"rules": []},
+            "kv_quant": {"rules": []},
         }
     )
     attn = AttentionDeepSeekV3(
@@ -4331,9 +4333,7 @@ def _dsa_args(
             index_n_heads=32,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            quant_config=SimpleNamespace(
-                kv_cache=SimpleNamespace(rules=kv_cache_rules)
-            ),
+            kv_quant=SimpleNamespace(rules=kv_cache_rules),
         ),
         infer=SimpleNamespace(
             indexer_type=indexer_type,
@@ -4491,19 +4491,17 @@ def _make_qk_indexer(
                     "index_topk": 2048,
                     "index_rope_layout": rope_layout,
                     "index_norm_dtype": "float32",
-                    "quant_config": {
-                        "kv_cache": {
-                            "rules": (
-                                [
-                                    {
-                                        "regex": "^indexer_k$",
-                                        "type": "fp8_pertoken_indexer",
-                                    }
-                                ]
-                                if fp8_indexer_kv
-                                else []
-                            )
-                        }
+                    "kv_quant": {
+                        "rules": (
+                            [
+                                {
+                                    "regex": "^indexer_k$",
+                                    "type": "fp8_pertoken_indexer",
+                                }
+                            ]
+                            if fp8_indexer_kv
+                            else []
+                        )
                     },
                 },
             }

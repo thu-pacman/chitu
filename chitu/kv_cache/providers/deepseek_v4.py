@@ -237,7 +237,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
         kvargs = apply_kv_cache_quantization_rules(
             spec.kvargs,
             kv_keys=spec.kv_keys,
-            quant_config=getattr(args.models, "quant_config", None),
+            kv_quant=getattr(args.models, "kv_quant", None),
         )
     num_hot_req = ceil_div(args.infer.max_batch_size, args.infer.dp_size)
 
@@ -255,7 +255,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
             compressed_kvargs = apply_kv_cache_quantization_rules(
                 compressed_spec.kvargs,
                 kv_keys=compressed_spec.kv_keys,
-                quant_config=getattr(args.models, "quant_config", None),
+                kv_quant=getattr(args.models, "kv_quant", None),
             )
         head_dim = int(args.models.head_dim)
         window_size = int(args.models.window_size)
@@ -357,7 +357,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
             compressed_kvargs = apply_kv_cache_quantization_rules(
                 compressed_spec.kvargs,
                 kv_keys=compressed_spec.kv_keys,
-                quant_config=getattr(args.models, "quant_config", None),
+                kv_quant=getattr(args.models, "kv_quant", None),
             )
         head_dim = int(args.models.head_dim)
         window_size = int(args.models.window_size)

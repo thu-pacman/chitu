@@ -6,7 +6,7 @@
 defaults:
   - DeepSeek-R1
   - backend_config: cpu-mlp
-  - override quant_config: blockfp8_attn_Q4KM_ffn
+  - override weight_act_quant: blockfp8_attn_Q4KM_ffn
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

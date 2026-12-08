@@ -59,13 +59,13 @@ def get_rms_norm_impl():
     if args.models.name == "Mixtral-8x7B-Instruct-v0.1":
         impl = "ref"
     if (
-        hasattr(args.models, "quant_config")
-        and args.models.quant_config.type == "w8a8_per_token_per_channel_dyn"
+        hasattr(args.models, "weight_act_quant")
+        and args.models.weight_act_quant.type == "w8a8_per_token_per_channel_dyn"
     ):
         impl = "ref"
     if (
-        hasattr(args.models, "quant_config")
-        and args.models.quant_config.type == "simple_w8a8_muxi"
+        hasattr(args.models, "weight_act_quant")
+        and args.models.weight_act_quant.type == "simple_w8a8_muxi"
     ):
         impl = "ref"
 
@@ -429,7 +429,7 @@ class TransformerBlockHFLlama(TransformerBlock):
         input_layernorm_module_type = (
             RMSNormBias
             if get_quant_kwargs_from_checkpoint_prefix(
-                checkpoint_prefix / "input_layernorm", args.quant_config.rules
+                checkpoint_prefix / "input_layernorm", args.weight_act_quant.rules
             ).get("bias")
             else RMSNorm
         )
@@ -445,7 +445,8 @@ class TransformerBlockHFLlama(TransformerBlock):
         post_attention_layernorm_module_type = (
             RMSNormBias
             if get_quant_kwargs_from_checkpoint_prefix(
-                checkpoint_prefix / "post_attention_layernorm", args.quant_config.rules
+                checkpoint_prefix / "post_attention_layernorm",
+                args.weight_act_quant.rules,
             ).get("bias")
             else RMSNorm
         )
@@ -662,7 +663,7 @@ class TransformerHFLlama(Transformer):
         replace: bool = True,
     ) -> dict[str, Any]:
         if not skip_preprocess:
-            if self.params.quant_config["type"] == "blockfp8":
+            if self.params.weight_act_quant["type"] == "blockfp8":
 
                 def map_blockfp8_key(k):
                     k = k.replace(".weight_scale_inv", ".scale")
@@ -703,7 +704,7 @@ class TransformerHFLlama(Transformer):
         norm_module_type = (
             RMSNormBias
             if get_quant_kwargs_from_checkpoint_prefix(
-                "lm_head.norm", self.params.quant_config.rules
+                "lm_head.norm", self.params.weight_act_quant.rules
             ).get("bias")
             else RMSNorm
         )

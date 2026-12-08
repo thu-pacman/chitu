@@ -5,7 +5,7 @@
 # Qwen3-Coder-Next-FP8 is a quantization of Qwen3-Coder-Next
 defaults:
   - Qwen3-Coder-Next
-  - quant_config: blockfp8_next
+  - weight_act_quant: blockfp8_next
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

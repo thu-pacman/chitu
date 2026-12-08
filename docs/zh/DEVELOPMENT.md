@@ -431,6 +431,23 @@ python3 script/generate_supported_models_docs.py --print
 
 更多模型请参见 [支持的模型](SUPPORTED_MODELS.md)。
 
+### 量化
+
+赤兔认为量化定义是模型定义的一部分：模型定义决定模型精度，而推理时不应主动影响模型精度。
+
+按照这一原则，赤兔将量化配置嵌套在模型配置中。上述的所有模型均已固定其量化。如果需要自定义某个模型的量化，请新增模型配置，在新配置中继承原模型，并重载其中的量化配置。例如：
+
+```yaml
+defaults:
+  - GLM-5.3
+  - kv_quant: main_fp8_indexer_fp8
+  - _self_
+```
+
+目前赤兔中有两类量化配置可供继承，可以继承其一或全部：
+- `chitu/config/models/weight_act_quant/`: 权重和激活值的量化，用于全连接层及 MoE 层。
+- `chitu/config/models/kv_quant/`: KV cache 的量化。
+
 ### 单 GPU 推理
 
 ```bash

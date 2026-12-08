@@ -4,7 +4,7 @@
 
 defaults:
   - Kimi-K2.7-Code
-  - override quant_config: blockint4_e5m2_kv
+  - kv_quant: main_e5m2
   - _self_
 
 name: Kimi-K2.7-Code-kv-e5m2

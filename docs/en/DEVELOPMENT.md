@@ -428,6 +428,23 @@ python3 script/generate_supported_models_docs.py --print
 
 See the full list in [Supported Models](SUPPORTED_MODELS.md).
 
+### Quantization
+
+Chitu treats quantization part of model definitions: A model defines its accuracy, while the inference shall never alter the accuracy on purpose.
+
+Following this principle, the quantization configurations are nested in model configurations. All the models defined above have already fixed their quantizations. If you need to customize the quantization for a specific model, please add your new model configuration that inherits from the base model but overrides the quantization. For example:
+
+```yaml
+defaults:
+  - GLM-5.3
+  - kv_quant: main_fp8_indexer_fp8
+  - _self_
+```
+
+Currently there are two types of quantization configuration can be inherited from, and you can inherits from one or both of them:
+- `chitu/config/models/weight_act_quant/`: weight and activation quantization for fully-connected layers and MoE layers.
+- `chitu/config/models/kv_quant/`: KV-cache quantization.
+
 ### Single GPU Inference
 
 ```bash

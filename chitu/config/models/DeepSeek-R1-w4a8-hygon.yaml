@@ -5,7 +5,7 @@
 # DeepSeek-R1-w4a8-hygon is a quantization of DeepSeek-R1
 defaults:
   - DeepSeek-R1
-  - override quant_config: hygon_w4a8
+  - override weight_act_quant: hygon_w4a8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

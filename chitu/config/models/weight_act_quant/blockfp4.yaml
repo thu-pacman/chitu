@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2025 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+- model: "deepseek"
+  type: blockfp4
+  rules:
+    - regex : '\.mlp\.'
+- model: '.'
+  type: blockfp4
+  rules:
+    - regex : 'layers\.'

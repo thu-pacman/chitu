@@ -46,19 +46,15 @@ def test_kimi_k27_e5m2_config_resolves_kv_dtype():
     kvargs = apply_kv_cache_quantization_rules(
         {"shape_per_token_dict": {"kv_lora_k_pe": (576,)}},
         kv_keys=["kv_lora_k_pe"],
-        quant_config=cfg.models.quant_config,
+        kv_quant=cfg.models.kv_quant,
     )
 
     assert (
-        kv_cache_quant_type_for_key(cfg.models.quant_config, "kv_lora_k_pe")
-        == "fp8_e5m2"
+        kv_cache_quant_type_for_key(cfg.models.kv_quant, "kv_lora_k_pe") == "fp8_e5m2"
     )
     assert kvargs["quant_type"] == "fp8_e5m2"
     assert kvargs["dtype_dict"]["kv_lora_k_pe"] == torch.float8_e5m2
-    assert (
-        kv_cache_quant_type_for_key(bf16_cfg.models.quant_config, "kv_lora_k_pe")
-        is None
-    )
+    assert kv_cache_quant_type_for_key(bf16_cfg.models.kv_quant, "kv_lora_k_pe") is None
 
 
 @pytest.mark.parametrize(

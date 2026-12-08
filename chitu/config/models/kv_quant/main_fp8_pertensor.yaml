@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Per-tensor FP8 main KV cache (`k`, `v`), currently only for models without MLA (GQA/MHA attention).
+
+- model: '.'
+  rules:
+    - regex: '^k$'
+      type: fp8_pertensor
+    - regex: '^v$'
+      type: fp8_pertensor

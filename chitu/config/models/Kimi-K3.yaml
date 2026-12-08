@@ -13,12 +13,11 @@ processor_path: null
 
 # Only the routed experts are MXFP4-quantized (compressed-tensors). Everything
 # else (attention, shared experts, dense MLP, latent projections, lm_head) is bf16.
-quant_config:
-  quant:
-    - model: "."
-      rules:
-        - regex: "\\.mlp\\.experts\\."
-          type: mxfp4
+weight_act_quant:
+- model: "."
+  rules:
+    - regex: "\\.mlp\\.experts\\."
+      type: mxfp4
 
 vocab_size: "$(config.json:text_config.vocab_size)"
 dim: "$(config.json:text_config.hidden_size)"

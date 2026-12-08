@@ -381,7 +381,7 @@ def LLaDA2MoeExperts(
         ("gate_proj", "up_proj"),
     )
     quant = get_quant_from_checkpoint_prefix(
-        gate_up_quant_prefix, args.quant_config.rules
+        gate_up_quant_prefix, args.weight_act_quant.rules
     )
     merge_gate_up = quant in QuantizationRegistry._allowed_quant_for_merge_gate_up
 
@@ -673,9 +673,11 @@ class TransformerLLaDA2(TransformerHFLlama):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
             if key_split[0] != "layers":

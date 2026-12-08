@@ -13,4 +13,4 @@ source: "https://huggingface.co/opensourcerelease/DeepSeek-R1-bf16" # Just for d
 
 # Overrides
 main_weight_dtype: bfloat16
-quant_config: null
+weight_act_quant: null

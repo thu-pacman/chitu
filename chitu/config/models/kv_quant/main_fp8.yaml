@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# FP8 main MLA KV cache (`kv_lora`, `k_pe`) with per-token scales. The DSA indexer K cache
+# intentionally stays unquantized.
+
+- model: '.'
+  rules:
+    - regex: '^(kv_lora|k_pe)$'
+      type: fp8_pertoken_dsa

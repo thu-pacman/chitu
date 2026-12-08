@@ -49,7 +49,7 @@ def _make_args(*, cache_type="skew"):
                 "index_topk_blocks": 2,
                 "index_local_blocks": 1,
                 "n_attn_dense_layers": 3,
-                "quant_config": {"rules": []},
+                "weight_act_quant": {"rules": []},
                 "backend_config": {"rules": []},
             },
             "infer": {

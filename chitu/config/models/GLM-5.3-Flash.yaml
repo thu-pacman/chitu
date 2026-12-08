@@ -12,16 +12,15 @@ tokenizer_type: "hf"
 processor_path: null
 
 
-quant_config:
-  quant:
-    - model: "."
-      rules:
-        - regex: "\\.mlp\\.(gate_proj|up_proj|down_proj|gate_up_proj)\\."
-          type: blockfp8
-        - regex: "\\.mlp\\.experts\\."
-          type: blockfp8
-        - regex: "\\.mlp\\.shared_experts\\."
-          type: blockfp8
+weight_act_quant:
+- model: "."
+  rules:
+    - regex: "\\.mlp\\.(gate_proj|up_proj|down_proj|gate_up_proj)\\."
+      type: blockfp8
+    - regex: "\\.mlp\\.experts\\."
+      type: blockfp8
+    - regex: "\\.mlp\\.shared_experts\\."
+      type: blockfp8
 
 vocab_size: "$(config.json:text_config.vocab_size)"
 dim: "$(config.json:text_config.hidden_size)"

@@ -5,7 +5,7 @@
 # DeepSeek-R1-Distill-Qwen-14B-fp8 is a quantization of DeepSeek-R1-Distill-Qwen-14B
 defaults:
   - DeepSeek-R1-Distill-Qwen-14B
-  - quant_config: blockfp8
+  - weight_act_quant: blockfp8
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

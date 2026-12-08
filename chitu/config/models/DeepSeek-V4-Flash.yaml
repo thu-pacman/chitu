@@ -6,7 +6,7 @@
 # and the quantization is slightly different.
 defaults:
   - DeepSeek-V4-Flash-Base
-  - override quant_config: ds-blockfp8_ue8m0_scale_mxfp4
+  - override weight_act_quant: ds-blockfp8_ue8m0_scale_mxfp4
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

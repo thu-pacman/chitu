@@ -356,7 +356,7 @@ class TransformerBlockHFGptOss(TransformerBlockHFLlama):
     ):
         base_moe_experts_class: Optional[type] = None
         quant = get_quant_from_checkpoint_prefix(
-            as_checkpoint_prefix(checkpoint_prefix) / "mlp", args.quant_config.rules
+            as_checkpoint_prefix(checkpoint_prefix) / "mlp", args.weight_act_quant.rules
         )
         if op_impl == "muxi_custom_kernel":
             if quant is None:
@@ -491,9 +491,11 @@ class TransformerHFGptOss(TransformerHFLlama):
         )[self.ep_group.rank_in_group]
         new_checkpoint = {}
         for k in checkpoint.keys():
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".experts.{w}.{part}")
@@ -541,9 +543,11 @@ class TransformerHFGptOss(TransformerHFLlama):
                 new_checkpoint[k] = checkpoint[k]
                 continue
             layer_id = int(key_split[1])
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".experts.{local_experts[layer_id][0]}.{w}.{part}")

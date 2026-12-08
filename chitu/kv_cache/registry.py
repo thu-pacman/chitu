@@ -76,12 +76,12 @@ def register_kv_cache_spec(
     return deco
 
 
-def kv_cache_quant_type_for_key(quant_config: Any, key: str):
-    kv_cache_cfg = getattr(quant_config, "kv_cache", None) if quant_config else None
-    if kv_cache_cfg is None:
+def kv_cache_quant_type_for_key(kv_quant: Any, key: str):
+    """Return the KV-cache quant type of the first rule matching the cache slot name."""
+    if kv_quant is None:
         return None
 
-    for rule in getattr(kv_cache_cfg, "rules", None) or []:
+    for rule in getattr(kv_quant, "rules", None) or []:
         pattern = getattr(rule, "regex", None)
         if pattern and re.search(pattern, key):
             return getattr(rule, "type", None)
@@ -115,8 +115,8 @@ def should_use_hopper_mixed_backend(args) -> bool:
         or getattr(args.infer, "mtp_size", 1) > 1
     ):
         return False
-    quant_config = getattr(args.models, "quant_config", None)
-    if kv_cache_quant_type_for_key(quant_config, "kv_lora") == "fp8_pertoken_dsa":
+    kv_quant = getattr(args.models, "kv_quant", None)
+    if kv_cache_quant_type_for_key(kv_quant, "kv_lora") == "fp8_pertoken_dsa":
         return False
     return bool(flash_attn3)
 
@@ -128,9 +128,9 @@ def can_use_hunyuan_attn(args) -> bool:
     models = getattr(args, "models", args)
     infer = getattr(args, "infer", args)
     fp16_variant = getattr(args, "float_16bit_variant", None)
-    quant_config = getattr(models, "quant_config", None)
-    k_quant_type = kv_cache_quant_type_for_key(quant_config, "k")
-    v_quant_type = kv_cache_quant_type_for_key(quant_config, "v")
+    kv_quant = getattr(models, "kv_quant", None)
+    k_quant_type = kv_cache_quant_type_for_key(kv_quant, "k")
+    v_quant_type = kv_cache_quant_type_for_key(kv_quant, "v")
 
     head_dim = getattr(models, "head_dim", None)
     if head_dim is None:
@@ -187,13 +187,9 @@ def apply_kv_cache_quantization_rules(
     kvargs: KVArgs,
     *,
     kv_keys: Optional[KVKeys],
-    quant_config: Any,
+    kv_quant: Any,
 ) -> KVArgs:
-    if quant_config is None:
-        return kvargs
-
-    kv_cache_cfg = getattr(quant_config, "kv_cache", None)
-    if kv_cache_cfg is None:
+    if kv_quant is None:
         return kvargs
 
     if kv_keys is None:
@@ -202,7 +198,7 @@ def apply_kv_cache_quantization_rules(
         else:
             kv_keys = ["k", "v"]
 
-    kv_cache_rules = getattr(kv_cache_cfg, "rules", None) or []
+    kv_cache_rules = getattr(kv_quant, "rules", None) or []
 
     if not kv_cache_rules:
         return kvargs

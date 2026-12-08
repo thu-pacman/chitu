@@ -58,7 +58,7 @@ def _get_quant_kwargs_from_single_checkpoint_prefix(
     checkpoint_prefix: str, rules: Optional[list | ListConfig] = None
 ) -> dict[str, Any]:
     if not rules:
-        rules = get_global_args().models.quant_config.rules
+        rules = get_global_args().models.weight_act_quant.rules
 
     rule = _match_rule_for_checkpoint_prefix(checkpoint_prefix, rules)
     if rule is None:
@@ -76,7 +76,7 @@ def get_quant_kwargs_from_checkpoint_prefix(
     checkpoint_prefix: str | CheckpointPrefix, rules: Optional[list | ListConfig] = None
 ) -> dict[str, Any]:
     if not rules:
-        rules = get_global_args().models.quant_config.rules
+        rules = get_global_args().models.weight_act_quant.rules
 
     return _get_consistent_checkpoint_prefix_value(
         checkpoint_prefix,
@@ -91,7 +91,7 @@ def _get_quant_from_single_checkpoint_prefix(
     checkpoint_prefix: str, rules={}
 ) -> Optional[str]:
     if not rules:
-        rules = get_global_args().models.quant_config.rules
+        rules = get_global_args().models.weight_act_quant.rules
 
     rule = _match_rule_for_checkpoint_prefix(checkpoint_prefix, rules)
     if rule is None:
@@ -103,7 +103,7 @@ def get_quant_from_checkpoint_prefix(
     checkpoint_prefix: str | CheckpointPrefix, rules={}
 ) -> Optional[str]:
     if not rules:
-        rules = get_global_args().models.quant_config.rules
+        rules = get_global_args().models.weight_act_quant.rules
 
     return _get_consistent_checkpoint_prefix_value(
         checkpoint_prefix,
@@ -137,7 +137,7 @@ def get_backend_from_checkpoint_prefix(
 
 def get_layer_id_from_checkpoint_prefix(checkpoint_prefix: str, rules={}) -> int:
     if not rules:
-        rules = get_global_args().models.quant_config.rules
+        rules = get_global_args().models.weight_act_quant.rules
     checkpoint_prefix = f".{checkpoint_prefix}."  # compatible with prefix.{name}.suffix and prefix.{name} and {name}.suffix
     for rule in rules:
         pattern = rule.get("regex")

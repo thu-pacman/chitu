@@ -5,7 +5,7 @@
 # QwQ-32B-GPTQ is a quantization of QwQ-32B
 defaults:
   - QwQ-32B
-  - quant_config: gptqmodel
+  - weight_act_quant: gptqmodel
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

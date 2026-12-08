@@ -969,7 +969,7 @@ class Transformer(nn.Module):
         for key in state_dict_keys:
             value = state_dict[key]
             quant = get_quant_from_checkpoint_prefix(
-                key, self.params.quant_config.rules
+                key, self.params.weight_act_quant.rules
             )
             if quant in BLOCKFP4_VARIANTS and (
                 key.endswith(".weight_scale_2") or key.endswith(".input_scale")
@@ -1007,7 +1007,9 @@ class Transformer(nn.Module):
     def process_state_dict_for_blockfp4_after_chunk(self, state_dict: dict[str, Any]):
         state_dict_keys = list(state_dict.keys())
         for k in state_dict_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             if quant == "blockfp4":
                 param = state_dict.pop(k)
                 if get_global_args().infer.npu_fusion_fp4 and k.endswith(
@@ -1034,7 +1036,9 @@ class Transformer(nn.Module):
 
         for k in state_dict_keys:
             # Only care about mixq quantized tensors
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             if quant != "mixq":
                 continue
 
@@ -1113,9 +1117,11 @@ class Transformer(nn.Module):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
@@ -1196,9 +1202,11 @@ class Transformer(nn.Module):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(k, self.params.quant_config.rules)
+            quant = get_quant_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                k, self.params.quant_config.rules
+                k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
@@ -1298,7 +1306,7 @@ class Transformer(nn.Module):
             # only its local tensors) and before TP chunking (so scales are computed
             # on full-TP weights, like a natively quantized checkpoint).
             state_dict = convert_state_dict_quantization_on_load(
-                state_dict, self.params.quant_config.rules
+                state_dict, self.params.weight_act_quant.rules
             )
             if self.tp_size > 1:
                 # QKV and gate/up layers might already be merged in the checkpoint, but they should be split
@@ -3099,8 +3107,8 @@ def get_linear_layout_native_y(
         args = get_global_args()
         quant_method = (
             None
-            if not hasattr(args.models, "quant_config")
-            else args.models.quant_config.type
+            if not hasattr(args.models, "weight_act_quant")
+            else args.models.weight_act_quant.type
         )
         if quant_method is None:
             assert (
@@ -3133,8 +3141,8 @@ def get_linear_layout_contig_y(
         args = get_global_args()
         quant_method = (
             None
-            if not hasattr(args.models, "quant_config")
-            else args.models.quant_config.type
+            if not hasattr(args.models, "weight_act_quant")
+            else args.models.weight_act_quant.type
         )
         # FIXME: get layer-specifc quant_method via get_quant_from_checkpoint_prefix
 

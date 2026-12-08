@@ -55,7 +55,7 @@ def make_mlp_for_layer(
     base_moe_experts_class = None
     if op_impl == "muxi_custom_kernel":
         quant = get_quant_from_checkpoint_prefix(
-            f"{checkpoint_prefix}.mlp", args.quant_config.rules
+            f"{checkpoint_prefix}.mlp", args.weight_act_quant.rules
         )
         if quant is None:
             base_moe_experts_class = NormalMoeExpertsMuxiLayout
@@ -853,7 +853,7 @@ class TransformerGLM52(TransformerDeepSeekV3):
             checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
             representative_path = next(iter(checkpoint_prefix.paths))
             layer_id = get_layer_id_from_checkpoint_prefix(
-                representative_path, self.params.quant_config.rules
+                representative_path, self.params.weight_act_quant.rules
             )
             return QuantizationRegistry.allowed_merge_qkv(
                 checkpoint_prefix,

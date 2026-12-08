@@ -79,9 +79,9 @@ class HunyuanAttnBackend(AttnBackend):
         # -> model modules -> attn_backend.
         from chitu.kv_cache.registry import kv_cache_quant_type_for_key
 
-        quant_config = getattr(self.args.models, "quant_config", None)
-        k_quant_type = kv_cache_quant_type_for_key(quant_config, "k")
-        v_quant_type = kv_cache_quant_type_for_key(quant_config, "v")
+        kv_quant = getattr(self.args.models, "kv_quant", None)
+        k_quant_type = kv_cache_quant_type_for_key(kv_quant, "k")
+        v_quant_type = kv_cache_quant_type_for_key(kv_quant, "v")
         if k_quant_type not in {None, "fp8_pertensor"}:
             raise NotImplementedError(
                 "Hunyuan backend only supports kv_cache quant type None/fp8_pertensor for k, "

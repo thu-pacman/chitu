@@ -5,7 +5,7 @@
 # Qwen3-Coder-480B-A35B-Instruct-FP8 is a quantization of Qwen3-Coder-480B-A35B-Instruct
 defaults:
   - Qwen3-Coder-480B-A35B-Instruct
-  - quant_config: blockfp8_moe
+  - weight_act_quant: blockfp8_moe
   - _self_ # Config in this file overrides configs in defaults
 
 # Access info

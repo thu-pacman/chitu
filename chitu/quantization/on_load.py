@@ -6,7 +6,7 @@
 to the target (runtime) quantization format while the checkpoint is being loaded.
 
 A quant rule with an explicit ``from`` field requests the conversion (see
-``chitu/config/models/quant_config/*.yaml``). Both ends of the conversion are defined
+``chitu/config/models/weight_act_quant/*.yaml``). Both ends of the conversion are defined
 in config: ``from``/``from_kwargs`` describe the source (checkpoint) quantization and
 ``type``/``kwargs`` the target (runtime) quantization, with omitted kwargs meaning the
 same defaults as in the quant module constructors. The source tensors are validated
