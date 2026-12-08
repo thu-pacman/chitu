@@ -340,7 +340,7 @@ truncate long outputs. A large value reduces truncation but sends those requests
 long-sequence instances. Clients that need a specific length should set it
 explicitly.
 
-*Default: `1024`.*
+*Default: `10240`.*
 
 ### Argument `serve.api_keys`
 

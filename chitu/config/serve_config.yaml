@@ -262,7 +262,7 @@ serve:
   #: truncate long outputs. A large value reduces truncation but sends those requests to
   #: long-sequence instances. Clients that need a specific length should set it
   #: explicitly.
-  default_max_new_tokens: 1024
+  default_max_new_tokens: 10240
 
   #: If the request has a api_key field found in this dict, the request will be prioritized
   #: according to the `priority` field. The higher the value of the field, the higher the
