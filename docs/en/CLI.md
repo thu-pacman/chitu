@@ -1166,10 +1166,8 @@ Prometheus server scrapes PrometheusMetricsCollectors every ${prometheus_scrape_
 
 ### Argument `metrics.gpu_memory_refresh_interval_s`
 
-Minimum interval between rebuilds of the GPU memory gauges, in seconds. These gauges
-ask NVML for the device's process list, which is expensive. `prometheus_scrape_interval`
-still controls the scrape cadence; this setting only controls the expensive GPU memory
-rebuild. Defaults to the scrape interval; set 0 to rebuild on every request.
+Background sampling interval in seconds for device and PyTorch allocator memory.
+Defaults to the Prometheus scrape interval. Set to 0 to sample on request events.
 
 *Default: `${metrics.prometheus_scrape_interval}`.*
 

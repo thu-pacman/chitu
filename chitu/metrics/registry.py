@@ -18,6 +18,7 @@ from chitu.metrics.definitions import (
     MetricType,
     get_metric_definition,
     raw_metrics_for_context,
+    should_collect_metric,
 )
 
 PrometheusMetric: TypeAlias = Counter | Gauge | Histogram
@@ -41,7 +42,11 @@ class MetricRegistry:
     def get_for_context(
         self, name: str, context: MetricContext
     ) -> PrometheusMetric | None:
-        if name not in {metric.name for metric in raw_metrics_for_context(context)}:
+        try:
+            definition = get_metric_definition(name)
+        except KeyError:
+            return None
+        if not should_collect_metric(definition, context):
             return None
         return self.get(name)
 

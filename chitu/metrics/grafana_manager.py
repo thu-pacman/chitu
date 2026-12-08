@@ -103,6 +103,7 @@ class GrafanaManager:
         rendered = Template(content).safe_substitute(
             PROMETHEUS_HOST=self.prometheus_url.split("//")[-1].rsplit(":", 1)[0],
             PROMETHEUS_PORT=self.prometheus_url.rsplit(":", 1)[-1],
+            PROMETHEUS_SCRAPE_INTERVAL=f"{int(get_global_args().metrics.prometheus_scrape_interval)}s",
         )
         (prov_dst / "datasources" / "prometheus.yml").write_text(rendered)
 

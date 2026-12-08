@@ -12,12 +12,11 @@ from typing import Callable, Optional
 logger = logging.getLogger(__name__)
 
 # KV transfers this (Prefill) instance has handed to its transfer worker and that
-# have not finished yet. The RDMA itself is asynchronous and reports nothing back
-# to Python, so without this the instance could only say "a request is running";
-# with it, the heartbeat can say "the KV blocks of N requests are on the wire",
-# which is the only way to observe the transfer window from outside the process
-# (see pd_service._collect_stats and api_app._instance_load_snapshot).
+# have not finished yet. This includes queued work and completion notification,
+# not just RDMA. The registry also keeps source blocks alive during transfer
+# (see KVManagerPrefill.should_postpone_release).
 _KV_SEND_INFLIGHT: "dict[str, float]" = {}
+_KV_SEND_ACTIVE: set[str] = set()
 _KV_SEND_LOCK = threading.Lock()
 _KV_SEND_NOTIFIER: "Optional[Callable[[], None]]" = None
 
@@ -47,7 +46,9 @@ def mark_kv_send_started(request_id: str) -> None:
     """Record that ``request_id``'s KV blocks were handed to the transfer worker."""
     with _KV_SEND_LOCK:
         changed = request_id not in _KV_SEND_INFLIGHT
-        _KV_SEND_INFLIGHT[request_id] = time.monotonic()
+        if changed:
+            _KV_SEND_INFLIGHT[request_id] = time.monotonic()
+            _update_kv_send_metrics()
     if changed:
         _notify_kv_send_change()
 
@@ -56,8 +57,44 @@ def mark_kv_send_finished(request_id: str) -> None:
     """Record that ``request_id``'s KV transfer is over (success or failure)."""
     with _KV_SEND_LOCK:
         changed = _KV_SEND_INFLIGHT.pop(request_id, None) is not None
+        _KV_SEND_ACTIVE.discard(request_id)
+        if changed:
+            _update_kv_send_metrics()
     if changed:
         _notify_kv_send_change()
+
+
+def mark_kv_transfer_started(request_id: str) -> None:
+    """Move a handed-off request out of the waiting queue, once per rank."""
+    with _KV_SEND_LOCK:
+        submitted = _KV_SEND_INFLIGHT.get(request_id)
+        if submitted is None or request_id in _KV_SEND_ACTIVE:
+            return
+        _KV_SEND_ACTIVE.add(request_id)
+        _update_kv_send_metrics(time.monotonic() - submitted)
+
+
+def _update_kv_send_metrics(wait_s: float | None = None) -> None:
+    """Publish a consistent snapshot while holding ``_KV_SEND_LOCK``."""
+    from chitu.metrics.registry import get_active_metrics_runtime
+
+    runtime = get_active_metrics_runtime()
+    if runtime is None:
+        return
+    context = runtime.metric_context
+    if context.inst_role != "prefill" or context.rank is None:
+        return
+    labels = {"instance_id": str(context.inst_id), "rank": str(context.rank)}
+    runtime.registry.get("chitu_kv_transfer_pending_requests").labels(**labels).set(
+        len(_KV_SEND_INFLIGHT) - len(_KV_SEND_ACTIVE)
+    )
+    runtime.registry.get("chitu_kv_transfer_inflight_requests").labels(**labels).set(
+        len(_KV_SEND_ACTIVE)
+    )
+    if wait_s is not None:
+        runtime.registry.get("chitu_kv_transfer_wait_seconds").labels(**labels).observe(
+            wait_s
+        )
 
 
 def count_kv_send_inflight() -> int:

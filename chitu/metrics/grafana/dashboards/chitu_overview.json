@@ -55,6 +55,7 @@
     },
     {
       "title": "MTP Hit Rate (per dp rank)",
+      "description": "Accepted draft tokens / proposed draft tokens in the selected rate interval. No drafts means no value, not zero acceptance.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 9 },
@@ -68,7 +69,7 @@
       },
       "targets": [
         {
-          "expr": "rate(chitu_mtp_accepted_tokens_total{job=\"chitu_service\"}[$__rate_interval]) / clamp_min(rate(chitu_mtp_proposed_tokens_total{job=\"chitu_service\"}[$__rate_interval]), 1)",
+          "expr": "rate(chitu_mtp_accepted_tokens_total{job=\"chitu_service\"}[$__rate_interval]) / rate(chitu_mtp_proposed_tokens_total{job=\"chitu_service\"}[$__rate_interval])",
           "legendFormat": "instance{{instance_id}} dp{{dp_id}}",
           "refId": "A"
         }
@@ -116,17 +117,141 @@
       ]
     },
     {
-      "title": "KV Cache & Memory",
+      "title": "Speculative Decoding",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
       "collapsed": false,
       "panels": []
     },
     {
-      "title": "KV Cache Usage (per rank)",
-      "type": "gauge",
+      "title": "MTP Mean Length (bonus explicit)",
+      "description": "One observation per request per verification round. Accepted drafts exclude the bonus/replacement token. Adding 1 gives theoretical advancement before EOS/length clipping. draft_tokens = infer.mtp_size - 1.",
+      "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 18 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_sum{job=\"chitu_service\"}[$__rate_interval])) / sum by (draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_count{job=\"chitu_service\"}[$__rate_interval]))",
+          "legendFormat": "accepted drafts, window {{draft_tokens}}",
+          "refId": "A"
+        },
+        {
+          "expr": "(sum by (draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_sum{job=\"chitu_service\"}[$__rate_interval])) / sum by (draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_count{job=\"chitu_service\"}[$__rate_interval]))) + 1",
+          "legendFormat": "drafts + target token, window {{draft_tokens}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "title": "MTP Accepted Draft Length (P50 / P90 / P99)",
+      "description": "Excludes the target-model bonus/replacement token, Prefill and warmup. Histogram quantiles are interpolated estimates; integer counts are shown in the distribution panel.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 18 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le, draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "P50 window {{draft_tokens}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.9, sum by (le, draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "P90 window {{draft_tokens}}",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, draft_tokens) (rate(chitu_mtp_accepted_draft_tokens_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "P99 window {{draft_tokens}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "title": "MTP Accepted Draft Length Distribution",
+      "description": "Counts per accepted-draft length bucket over the rate interval. All workers/windows are pooled. Excludes the target-model bonus/replacement token; zero accepted drafts is a valid observation.",
+      "type": "heatmap",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 18 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "color": {
+          "mode": "scheme",
+          "scheme": "Oranges",
+          "steps": 64
+        },
+        "yAxis": {
+          "unit": "short",
+          "axisPlacement": "left"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (le) (increase(chitu_mtp_accepted_draft_tokens_bucket{job=\"chitu_service\"}[$__rate_interval]))",
+          "legendFormat": "{{le}}",
+          "format": "heatmap",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "KV Cache & Memory",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "title": "Active KV Blocks / Capacity (per DP pool)",
+      "description": "Blocks held by requests, including PD reservations. Excludes idle reusable prefixes. Paged KV reports one logical pool per DP; rank is its representative label, not a sum over TP ranks.",
+      "type": "gauge",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 27 },
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -150,10 +275,47 @@
       ]
     },
     {
-      "title": "KV Cache Blocks (per rank)",
+      "title": "Active + Reusable Prefix / Capacity (per DP pool)",
+      "description": "Active and idle reusable prefix blocks are disjoint. A high value can mean useful retained prefixes, not memory pressure; idle prefix blocks are evictable.",
+      "type": "gauge",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 27 },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "min": 0, "max": 1 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "(chitu_used_blocks{job=\"chitu_service\"} + chitu_prefix_cache_idle_blocks{job=\"chitu_service\"}) / chitu_total_blocks{job=\"chitu_service\"}",
+          "legendFormat": "instance{{instance_id}} dp{{dp_id}} rank{{rank}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "Device Memory Usage (per rank)",
+      "description": "Whole-device used bytes / total bytes. Includes model weights, KV pool, CUDA graphs, workspaces and other processes; not logical KV occupancy.",
+      "type": "gauge",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 27 },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "min": 0, "max": 1 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "chitu_cuda_used_bytes{job=\"chitu_service\"} / chitu_cuda_total_bytes{job=\"chitu_service\"}",
+          "legendFormat": "instance{{instance_id}} dp{{dp_id}} rank{{rank}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "KV Block Inventory (per DP pool)",
+      "description": "Active + idle reusable prefix + other available = capacity. Other available includes unused pages and discardable partial or unpublished blocks. Idle prefixes are also evictable; capacity minus active is available to new allocations.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 18 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -164,21 +326,32 @@
       "targets": [
         {
           "expr": "chitu_used_blocks{job=\"chitu_service\"}",
-          "legendFormat": "used instance{{instance_id}} dp{{dp_id}} rank{{rank}}",
+          "legendFormat": "active instance{{instance_id}} dp{{dp_id}}",
           "refId": "A"
         },
         {
           "expr": "chitu_total_blocks{job=\"chitu_service\"}",
           "legendFormat": "total instance{{instance_id}} dp{{dp_id}} rank{{rank}}",
           "refId": "B"
+        },
+        {
+          "expr": "chitu_prefix_cache_idle_blocks{job=\"chitu_service\"}",
+          "legendFormat": "idle reusable prefix instance{{instance_id}} dp{{dp_id}}",
+          "refId": "C"
+        },
+        {
+          "expr": "chitu_total_blocks{job=\"chitu_service\"} - chitu_used_blocks{job=\"chitu_service\"} - chitu_prefix_cache_idle_blocks{job=\"chitu_service\"}",
+          "legendFormat": "other available instance{{instance_id}} dp{{dp_id}}",
+          "refId": "D"
         }
       ]
     },
     {
       "title": "GPU Memory (per rank)",
+      "description": "Device used/total covers the whole GPU. Torch allocated/reserved covers this worker process. The preallocated KV pool remains allocated after requests finish.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 18 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -212,7 +385,7 @@
     {
       "title": "Requests & Latency",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
       "collapsed": false,
       "panels": []
     },
@@ -220,7 +393,7 @@
       "title": "Active Requests",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -250,7 +423,7 @@
       "title": "Completed Requests Rate",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
@@ -267,10 +440,10 @@
       ]
     },
     {
-      "title": "Time To First Token (P50 / P95)",
+      "title": "Time To First Token (P50 / P90 / P99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
+      "gridPos": { "h": 10, "w": 8, "x": 0, "y": 52 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -278,24 +451,31 @@
         },
         "overrides": []
       },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum(rate(chitu_time_to_first_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_time_to_first_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
           "legendFormat": "TTFT P50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(chitu_time_to_first_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
-          "legendFormat": "TTFT P95",
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_time_to_first_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "TTFT P90",
           "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_time_to_first_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "TTFT P99",
+          "refId": "C"
         }
       ]
     },
     {
-      "title": "E2E Request Duration (P50 / P95)",
+      "title": "Time Per Output Token (P50 / P90 / P99)",
+      "description": "Distribution of per-request mean token times for successful requests with at least two output tokens. Excludes client network latency.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
+      "gridPos": { "h": 10, "w": 8, "x": 8, "y": 52 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -303,31 +483,111 @@
         },
         "overrides": []
       },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum(rate(chitu_e2e_request_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_time_per_output_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "TPOT P50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_time_per_output_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "TPOT P90",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_time_per_output_token_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "TPOT P99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "title": "E2E Request Duration (P50 / P90 / P99)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 10, "w": 8, "x": 16, "y": 52 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_e2e_request_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
           "legendFormat": "E2E P50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(chitu_e2e_request_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
-          "legendFormat": "E2E P95",
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_e2e_request_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "E2E P90",
           "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_e2e_request_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le))",
+          "legendFormat": "E2E P99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "title": "Inter-Token Latency (P50 / P90 / P99)",
+      "description": "Server-side gaps between delivered output tokens, not request-average TPOT. The first token is excluded. A speculative output batch contributes one inter-batch gap and zero for its remaining tokens, without averaging the gap across tokens. Client network time is excluded.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 62 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(chitu_inter_token_latency_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "ITL P50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(chitu_inter_token_latency_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "ITL P90",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(chitu_inter_token_latency_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])))",
+          "legendFormat": "ITL P99",
+          "refId": "C"
         }
       ]
     },
     {
       "title": "PD Disaggregation",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 43 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 70 },
       "collapsed": false,
       "panels": []
     },
     {
-      "title": "PD Stage Duration (P50 / P95)",
+      "title": "PD Stage Duration (P50 / P90 / P99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 71 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -337,22 +597,27 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum(rate(chitu_pd_stage_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, role, stage))",
-          "legendFormat": "P50 {{role}}/{{stage}}",
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_pd_stage_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, role, stage))",
+          "legendFormat": "{{role}}/{{stage}} P50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(chitu_pd_stage_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, role, stage))",
-          "legendFormat": "P95 {{role}}/{{stage}}",
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_pd_stage_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, role, stage))",
+          "legendFormat": "{{role}}/{{stage}} P90",
           "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_pd_stage_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, role, stage))",
+          "legendFormat": "{{role}}/{{stage}} P99",
+          "refId": "C"
         }
       ]
     },
     {
-      "title": "KV Transfer",
+      "title": "KV Transfer Duration (P50 / P90 / P99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 71 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -362,18 +627,18 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum(rate(chitu_kv_transfer_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
-          "legendFormat": "instance{{instance_id}} rank{{rank}} duration P50",
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_kv_transfer_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(chitu_kv_transfer_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
-          "legendFormat": "instance{{instance_id}} rank{{rank}} duration P95",
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_kv_transfer_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P90",
           "refId": "B"
         },
         {
-          "expr": "sum(rate(chitu_kv_transfer_size_bytes_sum{job=\"chitu_service\"}[$__rate_interval])) by (instance_id, rank) / clamp_min(sum(rate(chitu_kv_transfer_duration_seconds_sum{job=\"chitu_service\"}[$__rate_interval])) by (instance_id, rank), 1e-9)",
-          "legendFormat": "instance{{instance_id}} rank{{rank}} speed bytes/s",
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_kv_transfer_duration_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P99",
           "refId": "C"
         }
       ]
@@ -382,7 +647,7 @@
       "title": "PD Queue Size",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 52 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 79 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -407,7 +672,7 @@
       "title": "Errors & Timeouts",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 52 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 79 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -424,6 +689,86 @@
         {
           "expr": "rate(chitu_request_timeouts_total{job=\"chitu_service\"}[$__rate_interval])",
           "legendFormat": "timeout {{stage}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "title": "Prefill KV Transfer Wait (P50 / P90 / P99)",
+      "description": "From prefill handoff until transfer starts, including worker queueing, buffer preparation and GPU readiness. Short waits remain visible in the histogram even between scrapes.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 87 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum(rate(chitu_kv_transfer_wait_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.9, sum(rate(chitu_kv_transfer_wait_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P90",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(chitu_kv_transfer_wait_seconds_bucket{job=\"chitu_service\"}[$__rate_interval])) by (le, instance_id, rank))",
+          "legendFormat": "instance{{instance_id}} rank{{rank}} P99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "title": "KV Transfer Speed",
+      "description": "Transferred bytes divided by transfer time, per rank.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 87 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": { "lineWidth": 2, "fillOpacity": 10 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(chitu_kv_transfer_size_bytes_sum{job=\"chitu_service\"}[$__rate_interval])) by (instance_id, rank) / sum(rate(chitu_kv_transfer_duration_seconds_sum{job=\"chitu_service\"}[$__rate_interval])) by (instance_id, rank)",
+          "legendFormat": "instance{{instance_id}} rank{{rank}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "Prefill KV Transfer Requests",
+      "description": "Waiting: prefill handed off, transfer not started. Active: transfer started, worker not completed. Counts are per rank; summing ranks does not count unique requests. Short states may fall between scrapes. Each point is the maximum observed within the displayed interval to preserve sampled queue peaks.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 95 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "lineWidth": 2, "fillOpacity": 10, "axisSoftMax": 1 }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] } },
+      "targets": [
+        {
+          "expr": "max_over_time(chitu_kv_transfer_pending_requests{job=\"chitu_service\"}[$__interval])",
+          "legendFormat": "waiting instance{{instance_id}} rank{{rank}}",
+          "refId": "A"
+        },
+        {
+          "expr": "max_over_time(chitu_kv_transfer_inflight_requests{job=\"chitu_service\"}[$__interval])",
+          "legendFormat": "active instance{{instance_id}} rank{{rank}}",
           "refId": "B"
         }
       ]

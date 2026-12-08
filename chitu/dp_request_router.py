@@ -49,7 +49,6 @@ from chitu.metrics import start_prometheus_server_and_metrics_monitor
 from chitu.metrics.prometheus_collector import (
     PrometheusMetricsCollector,
     inc_request_timeouts,
-    observe_e2e_duration,
 )
 from chitu.metrics.registry import get_active_metrics_runtime
 from chitu.dp_router import (
@@ -1169,13 +1168,7 @@ class RequestRouter:
         error: Optional[str] = None,
     ):
         """Finish request before receiving stop signal."""
-        was_finished = request.finished
         request.stop_stream(finish_reason, error=error)
-        if not was_finished and request.completion_time > 0:
-            observe_e2e_duration(request.completion_time - request.start_time)
-        token_router = get_token_router()
-        if token_router is not None:
-            token_router.active_requests.pop(request.request_id, None)
         remove_request_everywhere(request.request_id)
 
     def _find_inflight_request(self, request_id: str) -> Optional[UserRequest]:

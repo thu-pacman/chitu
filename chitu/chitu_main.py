@@ -1690,6 +1690,7 @@ def chitu_run_main_rank():
 
     # 1. Schedule
     global _last_step_task_type
+    task_count_before_schedule = len(TaskPool.pool)
     if (
         Backend.args.multi_inst.role == "prefill"
         or Backend.args.multi_inst.role == "decode"
@@ -1856,6 +1857,12 @@ def chitu_run_main_rank():
         # Reap after the final task is removed: an idle service may not run
         # another scheduling step to finish its deferred transfer cleanup.
         get_pd_scheduler_instance()._reap_deferred_kv_teardown()
+    # Rank zero owns scheduling. Sample after removals and deferred KV cleanup.
+    PrometheusMetricsCollector.refresh_worker_metrics(
+        request_event=backend_payload_type == SerializedPackedTasksPayloadType.Prefill
+        or len(TaskPool.pool) != task_count_before_schedule
+        or bool(removed_task_ids or no_dp_remove)
+    )
     return backend_payload_type
 
 

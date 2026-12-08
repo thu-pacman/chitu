@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from chitu.kv_cache import PagedKVCacheManager
 
 
-def paged_kvcache_stats() -> dict[int, tuple[int, int, float]]:
+def paged_kvcache_stats() -> dict[int, tuple[int, int, float, int]]:
     if Backend.cache_managers is None:
         return {}
     kvcache_stats = {}
@@ -33,21 +33,39 @@ def paged_kvcache_stats() -> dict[int, tuple[int, int, float]]:
             kvcache_usage = used_blocks / total_blocks
         else:
             kvcache_usage = -1
-        kvcache_stats[dp_id] = (total_blocks, used_blocks, kvcache_usage)
+        # Only published, canonical prefix blocks can be reused. The idle list
+        # also contains partial tails and duplicate or unpublished blocks.
+        # Scan the smaller partition to bound the cost of retained prefixes.
+        published = kv_cache_manager.cache_idx_to_hash
+        active = kv_cache_manager.active_blocks
+        idle = kv_cache_manager.cached_idle_blocks
+        reusable_blocks = (
+            len(published) - sum(idx in published for idx in active)
+            if len(active) <= len(idle)
+            else sum(idx in published for idx in idle)
+        )
+        kvcache_stats[dp_id] = (
+            total_blocks,
+            used_blocks,
+            kvcache_usage,
+            reusable_blocks,
+        )
     return kvcache_stats
 
 
-def per_dp_kvcache_stats(dp_id: int) -> dict[int, tuple[int, int, float]]:
+def per_dp_kvcache_stats(dp_id: int) -> dict[int, tuple[int, int, float, int]]:
     total_blocks = Backend.cache_dict[MAIN_CACHE_NAME].num_blocks
     used_blocks = Backend.cache_dict[MAIN_CACHE_NAME].num_used_blocks
     if total_blocks > 0:
         kvcache_usage = used_blocks / total_blocks
     else:
         kvcache_usage = -1
-    return {dp_id: (total_blocks, used_blocks, kvcache_usage)}
+    return {dp_id: (total_blocks, used_blocks, kvcache_usage, 0)}
 
 
-def kvcache_stats(is_main_rank: bool, dp_id: int) -> dict[int, tuple[int, int, float]]:
+def kvcache_stats(
+    is_main_rank: bool, dp_id: int
+) -> dict[int, tuple[int, int, float, int]]:
     from chitu.kv_cache import PagedKVCache
 
     if Backend.cache_dict is None:

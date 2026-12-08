@@ -9,3 +9,5 @@ datasources:
     url: http://${PROMETHEUS_HOST}:${PROMETHEUS_PORT}
     isDefault: true
     editable: true
+    jsonData:
+      timeInterval: ${PROMETHEUS_SCRAPE_INTERVAL}

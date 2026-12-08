@@ -47,7 +47,7 @@ Total request timeouts.
 
 #### `chitu_kv_cache_usage_ratio`
 
-KV cache usage ratio (used_blocks / total_blocks).
+Main KV pool active block ratio (used_blocks / total_blocks). Excludes idle reusable prefixes; not device memory utilization. Paged caches report one pool per DP rank.
 
 | Property | Value |
 |---|---|
@@ -61,7 +61,7 @@ KV cache usage ratio (used_blocks / total_blocks).
 
 #### `chitu_used_blocks`
 
-KV cache used blocks.
+Main KV pool blocks held by requests, including PD reservations. Shared blocks are counted once; idle prefix blocks are excluded.
 
 | Property | Value |
 |---|---|
@@ -73,9 +73,23 @@ KV cache used blocks.
 | Stdout | yes |
 | Grafana | yes |
 
+#### `chitu_prefix_cache_idle_blocks`
+
+Main KV pool idle blocks with a published, reusable prefix. Excludes partial, unpublished and duplicate blocks. These blocks can be evicted for new requests.
+
+| Property | Value |
+|---|---|
+| Type | `gauge` |
+| Prometheus query name | `chitu_prefix_cache_idle_blocks` |
+| Labels | `rank`, `dp_id`, `instance_id` |
+| Unit | none |
+| Scope | `per_rank` |
+| Stdout | no |
+| Grafana | yes |
+
 #### `chitu_total_blocks`
 
-KV cache total blocks.
+Main KV pool capacity in blocks. The pool's device memory stays allocated when blocks become idle.
 
 | Property | Value |
 |---|---|
@@ -148,7 +162,7 @@ Accelerator total memory in bytes.
 
 #### `chitu_cuda_used_bytes`
 
-Accelerator used memory in bytes, including torch allocated memory, torch reserved but unused memory, and other accelerator memory.
+Whole-device used memory in bytes, including all processes and runtime allocations. Divide by chitu_cuda_total_bytes for device memory utilization.
 
 | Property | Value |
 |---|---|
@@ -221,6 +235,49 @@ KV cache transfer duration in seconds.
 | Grafana | yes |
 | Prometheus also exposes | `chitu_kv_transfer_duration_seconds_bucket`, `chitu_kv_transfer_duration_seconds_count`, `chitu_kv_transfer_duration_seconds_sum` |
 
+#### `chitu_kv_transfer_wait_seconds`
+
+Time from prefill handoff to transfer submission, including worker queueing, buffer preparation and waiting for GPU readiness.
+
+| Property | Value |
+|---|---|
+| Type | `histogram` |
+| Prometheus query name | `chitu_kv_transfer_wait_seconds` |
+| Labels | `instance_id`, `rank` |
+| Unit | seconds |
+| Scope | `per_rank` |
+| Stdout | no |
+| Grafana | yes |
+| Prometheus also exposes | `chitu_kv_transfer_wait_seconds_bucket`, `chitu_kv_transfer_wait_seconds_count`, `chitu_kv_transfer_wait_seconds_sum` |
+
+#### `chitu_kv_transfer_pending_requests`
+
+Prefill requests handed off but not yet submitting KV transfers, per rank.
+
+| Property | Value |
+|---|---|
+| Type | `gauge` |
+| Prometheus query name | `chitu_kv_transfer_pending_requests` |
+| Labels | `instance_id`, `rank` |
+| Unit | none |
+| Scope | `per_rank` |
+| Stdout | no |
+| Grafana | yes |
+
+#### `chitu_kv_transfer_inflight_requests`
+
+Requests whose KV transfer workers have started submission and have not finished, per rank.
+
+| Property | Value |
+|---|---|
+| Type | `gauge` |
+| Prometheus query name | `chitu_kv_transfer_inflight_requests` |
+| Labels | `instance_id`, `rank` |
+| Unit | none |
+| Scope | `per_rank` |
+| Stdout | no |
+| Grafana | yes |
+
 #### `chitu_kv_transfer_size_bytes`
 
 KV cache transfer size in bytes per request.
@@ -255,7 +312,7 @@ Current queue size for PD disaggregation stages.
 
 #### `chitu_e2e_request_duration_seconds`
 
-End-to-end request latency from router receive to decode completion.
+Server request latency from HTTP handler entry to successful stream completion.
 
 | Property | Value |
 |---|---|
@@ -270,7 +327,7 @@ End-to-end request latency from router receive to decode completion.
 
 #### `chitu_time_to_first_token_seconds`
 
-Time from request arrival to first token generated.
+Time from HTTP handler entry to the first output token entering the response stream.
 
 | Property | Value |
 |---|---|
@@ -282,6 +339,36 @@ Time from request arrival to first token generated.
 | Stdout | no |
 | Grafana | yes |
 | Prometheus also exposes | `chitu_time_to_first_token_seconds_bucket`, `chitu_time_to_first_token_seconds_count`, `chitu_time_to_first_token_seconds_sum` |
+
+#### `chitu_time_per_output_token_seconds`
+
+Per-request mean output token time: (last output time - first output time) / (output tokens - 1).
+
+| Property | Value |
+|---|---|
+| Type | `histogram` |
+| Prometheus query name | `chitu_time_per_output_token_seconds` |
+| Labels | none |
+| Unit | seconds |
+| Scope | `whole_service` |
+| Stdout | no |
+| Grafana | yes |
+| Prometheus also exposes | `chitu_time_per_output_token_seconds_bucket`, `chitu_time_per_output_token_seconds_count`, `chitu_time_per_output_token_seconds_sum` |
+
+#### `chitu_inter_token_latency_seconds`
+
+Time between consecutive output tokens entering the HTTP-facing response stream.
+
+| Property | Value |
+|---|---|
+| Type | `histogram` |
+| Prometheus query name | `chitu_inter_token_latency_seconds` |
+| Labels | none |
+| Unit | seconds |
+| Scope | `whole_service` |
+| Stdout | no |
+| Grafana | yes |
+| Prometheus also exposes | `chitu_inter_token_latency_seconds_bucket`, `chitu_inter_token_latency_seconds_count`, `chitu_inter_token_latency_seconds_sum` |
 
 #### `chitu_router_pending_requests`
 
@@ -299,7 +386,7 @@ Number of pending requests in router.
 
 #### `chitu_active_requests`
 
-Number of active streaming requests.
+Requests registered with the token router awaiting completion, including streaming and non-streaming requests.
 
 | Property | Value |
 |---|---|
@@ -384,9 +471,24 @@ Total prompt tokens processed by executor.
 | Stdout | yes |
 | Grafana | yes |
 
+#### `chitu_mtp_accepted_draft_tokens`
+
+Accepted draft tokens per request per MTP verification round, excluding the target-model bonus or replacement token.
+
+| Property | Value |
+|---|---|
+| Type | `histogram` |
+| Prometheus query name | `chitu_mtp_accepted_draft_tokens` |
+| Labels | `rank`, `dp_id`, `instance_id`, `draft_tokens` |
+| Unit | none |
+| Scope | `per_dp_rank` |
+| Stdout | no |
+| Grafana | yes |
+| Prometheus also exposes | `chitu_mtp_accepted_draft_tokens_bucket`, `chitu_mtp_accepted_draft_tokens_count`, `chitu_mtp_accepted_draft_tokens_sum` |
+
 #### `chitu_mtp_proposed_tokens_total`
 
-Total MTP proposed tokens (mtp_size-1 per task per decode step).
+Total proposed MTP draft tokens, excluding Prefill and warmup (mtp_size-1 per request per verification round).
 
 | Property | Value |
 |---|---|
@@ -400,7 +502,7 @@ Total MTP proposed tokens (mtp_size-1 per task per decode step).
 
 #### `chitu_mtp_accepted_tokens_total`
 
-Total MTP accepted tokens after verification.
+Total accepted MTP draft tokens, excluding bonus/replacement tokens, Prefill and warmup. Counted before EOS/length clipping.
 
 | Property | Value |
 |---|---|
@@ -505,6 +607,18 @@ Time-to-first-token latency quantiles.
 |---|---|
 | Expression | `histogram_quantile(q, sum(rate(chitu_time_to_first_token_seconds_bucket[interval])) by (le))` |
 | Source metrics | `chitu_time_to_first_token_seconds` |
+| Scope | `whole_service` |
+| Stdout | no |
+| Grafana | yes |
+
+#### `chitu_tpot_latency_quantile`
+
+Quantiles of per-request mean output token time.
+
+| Property | Value |
+|---|---|
+| Expression | `histogram_quantile(q, sum(rate(chitu_time_per_output_token_seconds_bucket[interval])) by (le))` |
+| Source metrics | `chitu_time_per_output_token_seconds` |
 | Scope | `whole_service` |
 | Stdout | no |
 | Grafana | yes |

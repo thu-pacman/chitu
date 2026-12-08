@@ -11,6 +11,7 @@ from chitu.task import Task, TaskStatus, TaskType, UserRequest
 
 def make_request(limit, stop_with_eos=False):
     req = UserRequest.__new__(UserRequest)
+    req.collect_latency_metrics = False
     req.max_new_tokens = limit
     req.num_output_tokens = 0
     req.num_hit_tokens = None

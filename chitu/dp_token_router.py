@@ -29,7 +29,6 @@ from chitu.dp_router import (
     remove_request_everywhere,
 )
 from chitu.serve.crash import report_and_exit, is_dying
-from chitu.metrics.prometheus_collector import observe_e2e_duration
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +136,9 @@ class TokenRouter:
     def remove_request(self, request_id: str):
         """[called by remove_request_everywhere] Remove request data in Token Router"""
         self.active_requests.pop(request_id, None)
+        from chitu.metrics.prometheus_collector import set_active_requests
+
+        set_active_requests("decode", len(self.active_requests))
 
     def finish_request(
         self,
@@ -155,10 +157,7 @@ class TokenRouter:
             and hasattr(request_router, "finalize_request_cache")
         ):
             request_router.finalize_request_cache(request.request_id)
-        was_finished = request.finished
         request.stop_stream(finish_reason, error=error)
-        if not was_finished and request.completion_time > 0:
-            observe_e2e_duration(request.completion_time - request.start_time)
         remove_request_everywhere(request.request_id)
 
     async def _recv_loop(self, instance_id: int, sock):
@@ -256,12 +255,17 @@ class TokenRouter:
             tokens = token_data.get("tokens")
             top_logprobs = token_data.get("top_logprobs")
             top_token_idx = token_data.get("top_token_idx")
-            is_first_token = req.num_output_tokens == 0
+            previous_tokens = req.async_stream.tokens_len
+            first_token_at = time.monotonic() if previous_tokens == 0 else None
             # tokenizer.decode is assumed never to fail (tool-call parsing is the
             # request-isolated failure, not decode). A decode failure is a real
             # engine fault: let it propagate to _recv_loop's except ->
             # report_and_exit (crash protocol), not isolate per-request.
             req.add_data(tokens, top_logprobs, top_token_idx)
+            delivered = req.async_stream.tokens_len - previous_tokens
+            if not delivered:
+                # A finish frame may be preceded by an empty token frame.
+                return
             req.trace_data.debug(
                 {
                     "name": "Router Receive Token",
@@ -269,31 +273,23 @@ class TokenRouter:
                 }
             )
 
-            self.total_tokens_received += 1
+            self.total_tokens_received += delivered
             # per-instance 统计
             instance_id = token_data.get("instance_id", -1)
             if instance_id >= 0:
-                self._per_instance_tokens[instance_id] += 1
+                self._per_instance_tokens[instance_id] += delivered
             router = get_request_router()
             if router is not None and hasattr(router, "record_generated_token"):
-                router.record_generated_token(request_id, 1)
+                router.record_generated_token(request_id, delivered)
 
             # first token arrival time
-            if is_first_token:
-                req.prefill_end_time = time.monotonic()
+            if first_token_at is not None:
+                req.prefill_end_time = first_token_at
                 ttft_s = req.prefill_end_time - req.start_time
-                # Record TTFT metric (router-side, includes network latency)
-                from chitu.metrics.prometheus_collector import (
-                    observe_router_stage,
-                    observe_ttft,
-                )
+                from chitu.metrics.prometheus_collector import observe_router_stage
 
-                observe_ttft(ttft_s)
-                # `req.start_time` is stamped when the UserRequest is built,
-                # i.e. *after* tokenization, so `observe_ttft` misses the
-                # ~100 ms/50K-tokens the Router spends in the tokenizer.
-                # `router_arrival_ts` is the HTTP handler entry, which is what
-                # the client's TTFT actually measures against.
+                # The HTTP arrival timestamp includes tokenization, unlike
+                # start_time, which is stamped when UserRequest is constructed.
                 observe_router_stage(
                     "first_token",
                     req.prefill_end_time
@@ -340,14 +336,6 @@ class TokenRouter:
             # Wire frame -> member; a missing or unknown spelling is a protocol
             # violation and raises here.
             finish_reason = FinishReason(token_data["finish_reason"])
-            # Update active requests gauge
-            from chitu.metrics.prometheus_collector import set_active_requests
-
-            set_active_requests("decode", len(self.active_requests))
-            logger.debug(
-                f"Token Router: Request {request_id} removed from active_requests on finish"
-            )
-
             logger.debug(
                 f"Token Router: Request {request_id} finished, reason={finish_reason}"
             )
@@ -458,7 +446,7 @@ class TokenRouter:
             # The Router is going away mid-request: the answer is incomplete, so
             # the client must see an error rather than a normal finish.
             req.stop_stream(FinishReason.ERROR, error="token router shutting down")
-        self.active_requests.clear()
+            self.remove_request(req.request_id)
 
     async def shutdown(self):
         """Gracefully shutdown the Token Router."""
@@ -468,7 +456,7 @@ class TokenRouter:
 
         for req in list(self.active_requests.values()):
             req.stop_stream(FinishReason.ERROR, error="token router shutting down")
-        self.active_requests.clear()
+            self.remove_request(req.request_id)
 
         for task in self._tasks:
             task.cancel()

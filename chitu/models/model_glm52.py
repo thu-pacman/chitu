@@ -724,10 +724,12 @@ class TransformerGLM52(TransformerDeepSeekV3):
             )
         finally:
             mtp_layer.set_indexer_buffer(None, None)
+        shared_head = mtp_layer.shared_head
+        # The next draft consumes the same post-norm hidden as the logits head.
+        h = shared_head.norm(h, compute_dtype=h.dtype)
         self.update_mtp_hidden_states(h, is_draft=True)
-        h = self._post_layers_mtp(h)
-        h = h.float()
-        return h
+        head = self.lm_head if shared_head.mtp_tie_lm_head else shared_head.head
+        return head(h).float()
 
     @override
     @torch.inference_mode()

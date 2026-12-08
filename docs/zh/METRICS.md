@@ -16,7 +16,7 @@ Python Prometheus client 创建的 Counter 查询名会使用 `_total` 后缀。
 
 #### `chitu_kv_cache_usage_ratio`
 
-KV cache 使用率（used_blocks / total_blocks）。
+主 KV 池活动 block 比例（used_blocks / total_blocks），不含空闲可复用前缀，不代表显存使用率。分页缓存按 DP 池上报。
 
 | 属性 | 值 |
 |---|---|
@@ -30,7 +30,7 @@ KV cache 使用率（used_blocks / total_blocks）。
 
 #### `chitu_used_blocks`
 
-KV cache 已使用 block 数。
+主 KV 池中请求持有的 block 数，包含 PD 预分配。共享块只计一次，不含空闲前缀块。
 
 | 属性 | 值 |
 |---|---|
@@ -42,9 +42,23 @@ KV cache 已使用 block 数。
 | Stdout | 是 |
 | Grafana | 是 |
 
+#### `chitu_prefix_cache_idle_blocks`
+
+主 KV 池中已发布且可复用的空闲前缀 block 数，不含未满块、未发布块和重复副本。新请求可以逐出这些块。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `gauge` |
+| Prometheus 查询名 | `chitu_prefix_cache_idle_blocks` |
+| 标签 | `rank`, `dp_id`, `instance_id` |
+| 单位 | 无 |
+| 范围 | `per_rank` |
+| Stdout | 否 |
+| Grafana | 是 |
+
 #### `chitu_total_blocks`
 
-KV cache 总 block 数。
+主 KV 池的 block 总容量。block 变为空闲时，池的显存仍保持分配。
 
 | 属性 | 值 |
 |---|---|
@@ -131,6 +145,49 @@ KV cache 传输耗时（秒）。
 | Grafana | 是 |
 | Prometheus 还会暴露 | `chitu_kv_transfer_duration_seconds_bucket`, `chitu_kv_transfer_duration_seconds_count`, `chitu_kv_transfer_duration_seconds_sum` |
 
+#### `chitu_kv_transfer_wait_seconds`
+
+从 Prefill 交接到开始传输的等待时间，包含线程池排队、缓冲区准备和等待 GPU 就绪。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `histogram` |
+| Prometheus 查询名 | `chitu_kv_transfer_wait_seconds` |
+| 标签 | `instance_id`, `rank` |
+| 单位 | seconds |
+| 范围 | `per_rank` |
+| Stdout | 否 |
+| Grafana | 是 |
+| Prometheus 还会暴露 | `chitu_kv_transfer_wait_seconds_bucket`, `chitu_kv_transfer_wait_seconds_count`, `chitu_kv_transfer_wait_seconds_sum` |
+
+#### `chitu_kv_transfer_pending_requests`
+
+Prefill 已交接但尚未开始 KV 传输的请求数，按 rank 统计。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `gauge` |
+| Prometheus 查询名 | `chitu_kv_transfer_pending_requests` |
+| 标签 | `instance_id`, `rank` |
+| 单位 | 无 |
+| 范围 | `per_rank` |
+| Stdout | 否 |
+| Grafana | 是 |
+
+#### `chitu_kv_transfer_inflight_requests`
+
+已开始提交 KV 传输、但传输 worker 尚未结束的请求数，按 rank 统计。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `gauge` |
+| Prometheus 查询名 | `chitu_kv_transfer_inflight_requests` |
+| 标签 | `instance_id`, `rank` |
+| 单位 | 无 |
+| 范围 | `per_rank` |
+| Stdout | 否 |
+| Grafana | 是 |
+
 #### `chitu_kv_transfer_size_bytes`
 
 每个请求的 KV cache 传输大小（字节）。
@@ -191,9 +248,24 @@ Executor 处理 prompt token 总数。
 | Stdout | 是 |
 | Grafana | 是 |
 
+#### `chitu_mtp_accepted_draft_tokens`
+
+每个请求每轮 MTP 验证接受的草稿 token 数，不含主模型的 bonus 或纠正 token。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `histogram` |
+| Prometheus 查询名 | `chitu_mtp_accepted_draft_tokens` |
+| 标签 | `rank`, `dp_id`, `instance_id`, `draft_tokens` |
+| 单位 | 无 |
+| 范围 | `per_dp_rank` |
+| Stdout | 否 |
+| Grafana | 是 |
+| Prometheus 还会暴露 | `chitu_mtp_accepted_draft_tokens_bucket`, `chitu_mtp_accepted_draft_tokens_count`, `chitu_mtp_accepted_draft_tokens_sum` |
+
 #### `chitu_mtp_proposed_tokens_total`
 
-MTP 提议 token 总数（每个任务每个 decode step 为 mtp_size-1）。
+MTP 草稿提议总数，不含 Prefill 和预热（每个请求每轮验证为 mtp_size-1）。
 
 | 属性 | 值 |
 |---|---|
@@ -207,7 +279,7 @@ MTP 提议 token 总数（每个任务每个 decode step 为 mtp_size-1）。
 
 #### `chitu_mtp_accepted_tokens_total`
 
-验证后接受的 MTP token 总数。
+验证接受的 MTP 草稿总数，不含 bonus/纠正 token、Prefill 和预热；在 EOS/长度截断前统计。
 
 | 属性 | 值 |
 |---|---|
@@ -238,7 +310,7 @@ MTP 提议 token 总数（每个任务每个 decode step 为 mtp_size-1）。
 
 #### `chitu_cuda_used_bytes`
 
-加速器已用显存（字节），包括 torch 已分配显存、torch 已预留未使用显存以及其他加速器显存。
+整张卡已使用的显存（字节），包含所有进程及运行时分配。除以 chitu_cuda_total_bytes 得到显存使用率。
 
 | 属性 | 值 |
 |---|---|
@@ -283,7 +355,7 @@ Torch 已预留 GPU 显存（字节），包括已分配显存和已预留未使
 
 #### `chitu_e2e_request_duration_seconds`
 
-从 router 接收请求到 decode 完成的端到端请求延迟。
+从 HTTP 处理入口到请求成功结束的服务端延迟。
 
 | 属性 | 值 |
 |---|---|
@@ -298,7 +370,7 @@ Torch 已预留 GPU 显存（字节），包括已分配显存和已预留未使
 
 #### `chitu_time_to_first_token_seconds`
 
-从请求到达到生成首个 token 的时间。
+从 HTTP 处理入口到首个输出 token 进入响应流的时间。
 
 | 属性 | 值 |
 |---|---|
@@ -310,6 +382,36 @@ Torch 已预留 GPU 显存（字节），包括已分配显存和已预留未使
 | Stdout | 否 |
 | Grafana | 是 |
 | Prometheus 还会暴露 | `chitu_time_to_first_token_seconds_bucket`, `chitu_time_to_first_token_seconds_count`, `chitu_time_to_first_token_seconds_sum` |
+
+#### `chitu_time_per_output_token_seconds`
+
+单请求平均输出 token 耗时：（末 token 时间 - 首 token 时间）/（输出 token 数 - 1）。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `histogram` |
+| Prometheus 查询名 | `chitu_time_per_output_token_seconds` |
+| 标签 | 无 |
+| 单位 | seconds |
+| 范围 | `whole_service` |
+| Stdout | 否 |
+| Grafana | 是 |
+| Prometheus 还会暴露 | `chitu_time_per_output_token_seconds_bucket`, `chitu_time_per_output_token_seconds_count`, `chitu_time_per_output_token_seconds_sum` |
+
+#### `chitu_inter_token_latency_seconds`
+
+相邻输出 token 进入 HTTP 服务响应流的时间间隔。
+
+| 属性 | 值 |
+|---|---|
+| 类型 | `histogram` |
+| Prometheus 查询名 | `chitu_inter_token_latency_seconds` |
+| 标签 | 无 |
+| 单位 | seconds |
+| 范围 | `whole_service` |
+| Stdout | 否 |
+| Grafana | 是 |
+| Prometheus 还会暴露 | `chitu_inter_token_latency_seconds_bucket`, `chitu_inter_token_latency_seconds_count`, `chitu_inter_token_latency_seconds_sum` |
 
 #### `chitu_router_pending_requests`
 
@@ -327,7 +429,7 @@ Router 中待处理请求数量。
 
 #### `chitu_active_requests`
 
-活跃流式请求数量。
+Token Router 中尚未完成的请求数，包含流式和非流式请求。
 
 | 属性 | 值 |
 |---|---|
@@ -517,6 +619,18 @@ MTP 接受 token 占提议 token 的比例。
 |---|---|
 | 表达式 | `histogram_quantile(q, sum(rate(chitu_time_to_first_token_seconds_bucket[interval])) by (le))` |
 | 来源指标 | `chitu_time_to_first_token_seconds` |
+| 范围 | `whole_service` |
+| Stdout | 否 |
+| Grafana | 是 |
+
+#### `chitu_tpot_latency_quantile`
+
+单请求平均输出 token 耗时的分位数。
+
+| 属性 | 值 |
+|---|---|
+| 表达式 | `histogram_quantile(q, sum(rate(chitu_time_per_output_token_seconds_bucket[interval])) by (le))` |
+| 来源指标 | `chitu_time_per_output_token_seconds` |
 | 范围 | `whole_service` |
 | Stdout | 否 |
 | Grafana | 是 |

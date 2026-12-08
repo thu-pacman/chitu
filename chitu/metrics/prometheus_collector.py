@@ -3,12 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-import os
 import time
 import threading
 from contextlib import contextmanager
 from typing import Optional
-from prometheus_client import Counter, Gauge, start_http_server
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 import atexit
 import torch
 
@@ -23,6 +22,7 @@ from chitu.distributed.parallel_state import (
 )
 from chitu.boot.tcp_ip import get_local_ip
 from chitu.global_vars import get_global_args
+from chitu.kv_cache.manager_names import MAIN_CACHE_NAME
 from chitu.metrics.cache_stats import kvcache_stats, get_prealloc_blocks
 from chitu.metrics.task_stats import count_tasks_for_dp_rank, count_tasks_non_dp
 from chitu.accelerator_monitor import get_accelerator_memory_bytes
@@ -30,51 +30,22 @@ from chitu.metrics.registry import (
     close_active_metrics_runtime,
     get_active_metrics_runtime,
 )
-from chitu.metrics.definitions import MetricContext, MetricType, raw_metrics_for_context
+from chitu.metrics.definitions import (
+    MetricContext,
+    MetricType,
+    get_metric_definition,
+    raw_metrics_for_context,
+    should_collect_metric,
+)
 
 logger = logging.getLogger(__name__)
 
-# How long the GPU memory gauges may reuse a reading, in seconds. Rebuilding faster than
-# Prometheus scrapes is invisible -- and not free (`update_GPU_usage` asks NVML for the
-# device's process list, ~14 ms on a loaded node, and decode asks for a rebuild on every
-# step that retires a request) -- so the default follows the configured scrape period.
-# Set `metrics.gpu_memory_refresh_interval_s=0` to rebuild on every request.
-#
-# The task count and KV cache gauges are NOT throttled by this interval. Their rebuild is
-# a TaskPool scan (tens of microseconds for a few hundred tasks) or a few counter reads,
-# and callers set them on request events only: a skipped call would lose that change
-# until the next request event, which may never arrive.
-#
-# The GPU memory gauges still have that loss: if no further request arrives, nothing
-# calls them again, so they keep their pre-idle values. That is the accepted cost of not
-# asking NVML on every retiring request.
-_GPU_MEMORY_REFRESH_INTERVAL_FALLBACK_S = 1.0
 
-
-def _gauge_refresh_interval_s() -> float:
-    """Return the minimum interval between GPU memory gauge rebuilds, in seconds.
-
-    Read `metrics.gpu_memory_refresh_interval_s` on each call rather than caching it at
-    import time, so a caller that replaces the global config sees the change. Fall back
-    to the default when global configuration is unavailable, including in unit tests.
-    """
+def _metrics_interval_s(name: str) -> float:
     try:
-        return float(get_global_args().metrics.gpu_memory_refresh_interval_s)
-    except Exception:
-        return _GPU_MEMORY_REFRESH_INTERVAL_FALLBACK_S
-
-
-_gauge_refreshed_at: dict[str, float] = {}
-
-
-def _gauge_refresh_due(name: str) -> bool:
-    """Whether gauge `name` may be rebuilt now (one rebuild per interval)."""
-    now = time.monotonic()
-    last = _gauge_refreshed_at.get(name)
-    if last is not None and now - last < _gauge_refresh_interval_s():
-        return False
-    _gauge_refreshed_at[name] = now
-    return True
+        return max(0.0, float(getattr(get_global_args().metrics, name)))
+    except (AssertionError, AttributeError, TypeError, ValueError):
+        return 1.0
 
 
 _COLLECTOR_ATTR_BY_METRIC_NAME = {
@@ -84,8 +55,10 @@ _COLLECTOR_ATTR_BY_METRIC_NAME = {
     "chitu_total_task_evictions": "total_task_evictions",
     "chitu_mtp_proposed_tokens": "mtp_proposed_tokens",
     "chitu_mtp_accepted_tokens": "mtp_accepted_tokens",
+    "chitu_mtp_accepted_draft_tokens": "mtp_accepted_draft_tokens",
     "chitu_kv_cache_usage_ratio": "kv_cache_usage",
     "chitu_used_blocks": "used_blocks",
+    "chitu_prefix_cache_idle_blocks": "prefix_cache_idle_blocks",
     "chitu_total_blocks": "total_blocks",
     "chitu_cuda_total_bytes": "cuda_total_bytes",
     "chitu_cuda_used_bytes": "cuda_used_bytes",
@@ -237,6 +210,25 @@ def observe_ttft(duration_s: float):
             metric.observe(duration_s)
 
 
+def observe_tpot(duration_s: float):
+    """Record one successful request's mean time per output token."""
+    if duration_s >= 0:
+        metric = _service_metric("chitu_time_per_output_token_seconds")
+        if metric is not None:
+            metric.observe(duration_s)
+
+
+def observe_inter_token_intervals(gap_s: float | None, num_tokens: int):
+    """Record delivery gaps; tokens in one output batch share a timestamp."""
+    metric = _service_metric("chitu_inter_token_latency_seconds")
+    if metric is None:
+        return
+    if gap_s is not None:
+        metric.observe(gap_s)
+    for _ in range(num_tokens - 1):
+        metric.observe(0)
+
+
 def observe_kv_transfer(size_bytes: float = 0, duration_s: float | None = None):
     """Record KV transfer size and duration."""
     if get_active_metrics_runtime() is None:
@@ -323,6 +315,11 @@ class PrometheusMetricsCollector:
             dp_rank=dp_group.rank_in_group,
             inst_id=inst_id,
             inst_role=inst_role,
+            is_frontend=(
+                multi_inst is not None
+                and multi_inst.n_insts == 1
+                and dp_group.global_rank == 0
+            ),
         )
 
     @classmethod
@@ -427,8 +424,10 @@ class PrometheusMetricsCollector:
         self.total_task_evictions: Optional[Counter] = None
         self.mtp_proposed_tokens: Optional[Counter] = None
         self.mtp_accepted_tokens: Optional[Counter] = None
+        self.mtp_accepted_draft_tokens: Optional[Histogram] = None
         self.kv_cache_usage: Optional[Gauge] = None
         self.used_blocks: Optional[Gauge] = None
+        self.prefix_cache_idle_blocks: Optional[Gauge] = None
         self.total_blocks: Optional[Gauge] = None
         self.cuda_total_bytes: Optional[Gauge] = None
         self.cuda_used_bytes: Optional[Gauge] = None
@@ -439,6 +438,12 @@ class PrometheusMetricsCollector:
         self.prealloc_blocks: Optional[Gauge] = None
         self.collector_server = None
         self.collector_thread = None
+        self._memory_thread: threading.Thread | None = None
+        self._memory_stop = threading.Event()
+        self._memory_wake = threading.Event()
+        self._memory_interval_s = _metrics_interval_s("gpu_memory_refresh_interval_s")
+        self._step_interval_s = _metrics_interval_s("prometheus_scrape_interval")
+        self._next_step_refresh = 0.0
         self.ip: Optional[str] = None
         self.port: Optional[int] = None
 
@@ -542,6 +547,28 @@ class PrometheusMetricsCollector:
         runtime = get_active_metrics_runtime()
         if runtime is None:
             raise RuntimeError("Prometheus metrics collector is not initialized")
+        if self.mtp_accepted_draft_tokens is not None:
+            draft_tokens = get_global_args().infer.mtp_size - 1
+            if draft_tokens > 0:
+                self.mtp_accepted_draft_tokens.labels(
+                    rank=self.rank,
+                    dp_id=self.dp_id,
+                    instance_id=self.instance_id,
+                    draft_tokens=draft_tokens,
+                )
+        if metric_context.inst_role == "prefill":
+            # Export zero counts before traffic so rate() includes the first send.
+            for name in (
+                "chitu_kv_transfer_duration_seconds",
+                "chitu_kv_transfer_wait_seconds",
+                "chitu_kv_transfer_size_bytes",
+                "chitu_kv_transfer_pending_requests",
+                "chitu_kv_transfer_inflight_requests",
+            ):
+                runtime.registry.get(name).labels(
+                    instance_id=str(metric_context.inst_id),
+                    rank=str(metric_context.rank),
+                )
         if metric_context.inst_role in {"prefill", "decode"}:
             role = metric_context.inst_role
             runtime.registry.get("chitu_kv_transfer_failures_total").labels(
@@ -567,6 +594,7 @@ class PrometheusMetricsCollector:
                     0
                 )
             _service_metric("chitu_router_pending_requests").set(0)
+            set_active_requests("decode", 0)
 
     @classmethod
     def _metric_attr_or_none(cls, metric_name: str, attr_name: str):
@@ -575,9 +603,9 @@ class PrometheusMetricsCollector:
         collector = cls.get_instance()
         if not collector:
             raise RuntimeError("Prometheus metrics collector is not initialized")
-        if metric_name not in {
-            metric.name for metric in raw_metrics_for_context(collector.metric_context)
-        }:
+        if not should_collect_metric(
+            get_metric_definition(metric_name), collector.metric_context
+        ):
             return collector, None
         metric = getattr(collector, attr_name)
         if metric is None:
@@ -631,6 +659,22 @@ class PrometheusMetricsCollector:
             ).inc(accepted)
         except Exception as e:
             logger.error(f"inc_mtp_tokens failed: {e}")
+
+    @classmethod
+    def observe_mtp_accepted_draft_tokens(cls, lengths: list[int], draft_tokens: int):
+        collector, metric = cls._metric_attr_or_none(
+            "chitu_mtp_accepted_draft_tokens", "mtp_accepted_draft_tokens"
+        )
+        if collector is None or metric is None:
+            return
+        histogram = metric.labels(
+            rank=collector.rank,
+            dp_id=collector.dp_id,
+            instance_id=collector.instance_id,
+            draft_tokens=draft_tokens,
+        )
+        for length in lengths:
+            histogram.observe(length)
 
     @classmethod
     def get_mtp_stats(cls) -> tuple[int, int]:
@@ -692,14 +736,21 @@ class PrometheusMetricsCollector:
             logger.error(f"inc_hit_tokens failed: {e}")
 
     @classmethod
-    def update_task_counts(cls):
-        """Update running/waiting request count metrics.
+    def refresh_worker_metrics(cls, *, request_event: bool):
+        """Publish request events immediately and sample ongoing decode at scrape cadence."""
+        collector = cls.get_instance()
+        if collector is None:
+            return
+        now = time.monotonic()
+        if not request_event and now < collector._next_step_refresh:
+            return
+        collector._next_step_refresh = now + collector._step_interval_s
+        cls.update_GPU_usage(request_event=request_event)
+        cls.update_task_counts()
 
-        This is an event-driven setter: callers run it when a request starts or ends, and
-        nothing refreshes these gauges periodically. So it must not be throttled. A
-        skipped call would leave the gauges at their previous value until the next
-        request event, and a server that just went idle may never get one.
-        """
+    @classmethod
+    def update_task_counts(cls):
+        """Update running/waiting request count metrics."""
         collector, running_metric = cls._metric_attr_or_none(
             "chitu_running_requests", "running_requests"
         )
@@ -729,7 +780,12 @@ class PrometheusMetricsCollector:
     def _update_kvcache_usage(self):
         if Backend.cache_dict is None or "main" not in Backend.cache_dict:
             return
-        if not self.total_blocks or not self.used_blocks or not self.kv_cache_usage:
+        if (
+            self.total_blocks is None
+            or self.used_blocks is None
+            or self.kv_cache_usage is None
+            or self.prefix_cache_idle_blocks is None
+        ):
             raise RuntimeError(
                 f"KV cache metrics are not collected for rank={self.rank} instance={self.instance_id}"
             )
@@ -737,13 +793,18 @@ class PrometheusMetricsCollector:
         kvcache_stats_dict = kvcache_stats(self.is_main_rank, self.dp_id)
         for dp_id in kvcache_stats_dict:
             rank = get_dp_group().rank_list[dp_id]
-            total_blocks, used_blocks, kvcache_usage = kvcache_stats_dict[dp_id]
+            total_blocks, used_blocks, kvcache_usage, reusable_blocks = (
+                kvcache_stats_dict[dp_id]
+            )
             self.total_blocks.labels(
                 rank=rank, dp_id=dp_id, instance_id=self.instance_id
             ).set(total_blocks)
             self.used_blocks.labels(
                 rank=rank, dp_id=dp_id, instance_id=self.instance_id
             ).set(used_blocks)
+            self.prefix_cache_idle_blocks.labels(
+                rank=rank, dp_id=dp_id, instance_id=self.instance_id
+            ).set(reusable_blocks)
             if kvcache_usage >= 0:
                 self.kv_cache_usage.labels(
                     rank=rank, dp_id=dp_id, instance_id=self.instance_id
@@ -765,6 +826,8 @@ class PrometheusMetricsCollector:
     @classmethod
     def update_kvcache_usage(cls):
         """Update KV cache usage metrics."""
+        if get_active_metrics_runtime() is None:
+            return
         collector, metric = cls._metric_attr_or_none(
             "chitu_kv_cache_usage_ratio", "kv_cache_usage"
         )
@@ -777,76 +840,78 @@ class PrometheusMetricsCollector:
             logger.error(f"update_kvcache_usage failed: {e}")
 
     @classmethod
-    def update_GPU_usage(cls):
-        if get_active_metrics_runtime() is None:
+    def update_GPU_usage(cls, *, request_event: bool = True):
+        if get_active_metrics_runtime() is None or not Backend.cache_dict:
             return
-        if Backend.cache_dict is None:
+        main_cache = Backend.cache_dict.get(MAIN_CACHE_NAME)
+        if main_cache is None:
             return
-
-        # KV cache usage is a few counter reads, and callers only run this on request
-        # events, so update it every time. Only the GPU memory block below is expensive
-        # enough to throttle.
         cls.update_kvcache_usage()
-
-        if not _gauge_refresh_due("gpu_memory"):
-            return
-
         collector = cls.get_instance()
-        if not collector:
-            raise RuntimeError("Prometheus metrics collector is not initialized")
-        if (
-            not collector.cuda_total_bytes
-            or not collector.cuda_used_bytes
-            or not collector.torch_allocated_bytes
-            or not collector.torch_reserved_bytes
-        ):
-            raise RuntimeError(
-                f"GPU memory metrics are not collected for rank={collector.rank} instance={collector.instance_id}"
-            )
-
-        try:
-            device = Backend.cache_dict["main"].device
-            if (not isinstance(device, torch.device)) or (
-                isinstance(device, torch.device) and device.type != "cuda"
+        if collector is None:
+            return
+        if collector._memory_thread is not None:
+            if collector._memory_interval_s == 0 and request_event:
+                collector._memory_wake.set()
+            return
+        if collector._memory_interval_s == 0 and not request_event:
+            return
+        device = main_cache.device
+        if not isinstance(device, torch.device) or device.type != "cuda":
+            return
+        device_index = device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        # Driver initialization and device queries can block. Keep them off the
+        # inference thread; cache metadata is still sampled by its owning worker.
+        with cls._lock:
+            if (
+                cls.get_instance() is not collector
+                or collector._memory_thread is not None
             ):
                 return
+            collector._memory_thread = threading.Thread(
+                target=collector._sample_memory,
+                args=(device_index,),
+                name="chitu-memory-metrics",
+                daemon=True,
+            )
+            collector._memory_thread.start()
 
-            device_index = device.index
-            if device_index is None:
-                device_index = torch.cuda.current_device()
-            mem_info = get_accelerator_memory_bytes(device_index, os.getpid())
-            if mem_info is not None:
-                cuda_used_bytes, cuda_total_bytes = mem_info
-            else:
-                free_bytes, cuda_total_bytes = torch.cuda.mem_get_info(device_index)
-                cuda_used_bytes = cuda_total_bytes - free_bytes
-            memory_stats = torch.cuda.memory_stats(device_index)
-            torch_allocated = memory_stats["allocated_bytes.all.current"]
-            torch_reserved = memory_stats["reserved_bytes.all.current"]
-            collector.cuda_total_bytes.labels(
-                rank=collector.rank,
-                dp_id=collector.dp_id,
-                instance_id=collector.instance_id,
-            ).set(cuda_total_bytes)
-            collector.cuda_used_bytes.labels(
-                rank=collector.rank,
-                dp_id=collector.dp_id,
-                instance_id=collector.instance_id,
-            ).set(cuda_used_bytes)
-            collector.torch_allocated_bytes.labels(
-                rank=collector.rank,
-                dp_id=collector.dp_id,
-                instance_id=collector.instance_id,
-            ).set(torch_allocated)
-            collector.torch_reserved_bytes.labels(
-                rank=collector.rank,
-                dp_id=collector.dp_id,
-                instance_id=collector.instance_id,
-            ).set(torch_reserved)
-
-        except Exception as e:
-            logger.error(f"update_GPU_usage failed: {e}")
-            pass
+    def _sample_memory(self, device_index: int):
+        if (
+            self.cuda_total_bytes is None
+            or self.cuda_used_bytes is None
+            or self.torch_allocated_bytes is None
+            or self.torch_reserved_bytes is None
+        ):
+            raise RuntimeError(
+                f"GPU memory metrics are not collected for rank={self.rank} instance={self.instance_id}"
+            )
+        labels = dict(rank=self.rank, dp_id=self.dp_id, instance_id=self.instance_id)
+        total_metric = self.cuda_total_bytes.labels(**labels)
+        used_metric = self.cuda_used_bytes.labels(**labels)
+        allocated_metric = self.torch_allocated_bytes.labels(**labels)
+        reserved_metric = self.torch_reserved_bytes.labels(**labels)
+        while not self._memory_stop.is_set():
+            try:
+                # Device usage covers the whole GPU; Torch gauges cover this worker.
+                mem_info = get_accelerator_memory_bytes(device_index)
+                if mem_info is not None:
+                    used_bytes, total_bytes = mem_info
+                else:
+                    free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+                    used_bytes = total_bytes - free_bytes
+                memory_stats = torch.cuda.memory_stats(device_index)
+                total_metric.set(total_bytes)
+                used_metric.set(used_bytes)
+                allocated_metric.set(memory_stats["allocated_bytes.all.current"])
+                reserved_metric.set(memory_stats["reserved_bytes.all.current"])
+            except Exception as e:
+                logger.error(f"update_GPU_usage failed: {e}")
+            # In event-driven mode, wait for new work even when the server is idle.
+            self._memory_wake.wait(timeout=self._memory_interval_s or None)
+            self._memory_wake.clear()
 
     @classmethod
     def inc_task_eviction(cls):
@@ -875,6 +940,10 @@ class PrometheusMetricsCollector:
                 cls._shutting_down = False
                 return
             try:
+                instance._memory_stop.set()
+                instance._memory_wake.set()
+                if instance._memory_thread:
+                    instance._memory_thread.join(timeout=5.0)
                 if instance.collector_server:
                     instance.collector_server.shutdown()
                     instance.collector_server.server_close()

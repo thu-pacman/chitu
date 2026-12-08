@@ -1417,6 +1417,7 @@ async def prepare_responses(
 
     Return a protocol validation error or the request and its response callbacks.
     """
+    arrival_ts = time.monotonic()
     created_at = int(time.time())
     try:
         response_model = resolve_requested_model_or_error(request.model)
@@ -1544,6 +1545,8 @@ async def prepare_responses(
         )
         if error is not None:
             return responses_error(422, "invalid_request_error", error)
+
+    user_req.router_arrival_ts = arrival_ts
 
     async def collect_response_body() -> dict[str, Any]:
         """Collect this request's output items and return its Responses API body."""

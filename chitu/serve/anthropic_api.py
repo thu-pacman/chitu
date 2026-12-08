@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any, Annotated, Optional, Literal
 from functools import partial
 from logging import getLogger
@@ -851,6 +852,7 @@ async def prepare_messages(
 
     Return a protocol validation error or the request and its response callbacks.
     """
+    arrival_ts = time.monotonic()
     try:
         tools = normalize_anthropic_tools(request.tools)
         tool_config = map_anthropic_tool_choice(request.tool_choice)
@@ -917,6 +919,7 @@ async def prepare_messages(
     except (PromptTooLongError, InvalidToolCallArgumentsError) as e:
         return anthropic_error(400, "invalid_request_error", str(e))
 
+    user_req.router_arrival_ts = arrival_ts
     return PreparedRequest(
         user_request=user_req,
         stream_events=partial(
@@ -999,6 +1002,7 @@ async def prepare_completion(
 
     Return a protocol validation error or the request and its response callbacks.
     """
+    arrival_ts = time.monotonic()
     try:
         response_model = resolve_requested_model_or_error(request.model)
     except ValueError as e:
@@ -1038,6 +1042,7 @@ async def prepare_completion(
     except Exception as e:
         return anthropic_error(400, "invalid_request_error", f"Tokenize error: {e}")
 
+    user_req.router_arrival_ts = arrival_ts
     return PreparedRequest(
         user_request=user_req,
         stream_events=partial(
