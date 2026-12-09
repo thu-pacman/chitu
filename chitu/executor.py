@@ -2012,9 +2012,13 @@ class Executor:
             indices = self.pipe_dispatcher.dispatch_data(indices)
         if self.tensor_broadcast_dispatchers:
             indices = self._broadcast_data_payload(indices)
-        indices_device = create_tensor(indices, device=self.device, dtype=torch.int64)
-        indices_device = torch.clamp(indices_device, min=0)
-        Backend.model.mtp_accept_indices.set(indices_device)
+        assert Backend.model is not None  # avoiding pyrefly missing-attribute warning
+        accept_indices = Backend.model.mtp_accept_indices
+        accept_indices.set_from_list(indices)
+        # Clamp in place in the static buffer. One HtoD lands directly in the
+        # buffer, and the clamp does not need a separate device copy. The host
+        # list below keeps its -1 markers for the cache bookkeeping.
+        accept_indices.get().clamp_(min=0)
         if not is_draft_prepare and self.is_pp_last_stage:
             # skip last stage cache update if not in draft path
             return

@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import chitu.batched_seq_len as batched_seq_len_module
 from chitu.batched_seq_len import BatchedSeqLenDelta, BatchedSeqLenDeltaView
 import chitu.dsa_indexer_backend as dsa_indexer_module
 from chitu.dsa_indexer_backend import DSAIndexer, get_indexer_class
@@ -769,11 +768,7 @@ def triton_prefill_indexer(monkeypatch, global_args):
 
 @pytest.fixture
 def cpu_prefill_delta(monkeypatch):
-    # CPU metadata does not need pinned allocation or CUDA graph capture.
-    def create_tensor(data, device, dtype=None, sync_free=True):
-        return torch.tensor(data, device=device, dtype=dtype)
-
-    monkeypatch.setattr(batched_seq_len_module, "create_tensor", create_tensor)
+    # CPU metadata does not need CUDA graph capture.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     return BatchedSeqLenDelta(
         [1, 3],

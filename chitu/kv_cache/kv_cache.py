@@ -349,19 +349,25 @@ BlockTableUpdate = tuple[int, int, Sequence[int]]  # batch_index, start, block_i
 class GPUBlockTableSyncState:
     """Previous GPU synchronization state indexed by batch index."""
 
-    batch_states: list[Optional[tuple[str, int]]]
+    batch_states: list[
+        Optional[tuple[str, int, int]]
+    ]  # tuple(task_id,n_blocks,block_ids[0])
     batch_size: int = 0
 
     @classmethod
     def create(cls, capacity: int) -> "GPUBlockTableSyncState":
         return cls(batch_states=[None] * capacity)
 
-    def get(self, batch_index: int) -> Optional[tuple[str, int]]:
+    def get(self, batch_index: int) -> Optional[tuple[str, int, int]]:
         return self.batch_states[batch_index]
 
-    def commit(self, task_ids: list[str], lengths: list[int]) -> None:
-        for batch_index, (task_id, length) in enumerate(zip(task_ids, lengths)):
-            self.batch_states[batch_index] = (task_id, length)
+    def commit(self, task_ids: list[str], block_rows: Sequence[Sequence[int]]) -> None:
+        for batch_index, (task_id, blocks) in enumerate(zip(task_ids, block_rows)):
+            self.batch_states[batch_index] = (
+                task_id,
+                len(blocks),
+                blocks[0] if blocks else -1,
+            )
         for batch_index in range(len(task_ids), self.batch_size):
             self.batch_states[batch_index] = None
         self.batch_size = len(task_ids)
@@ -954,6 +960,7 @@ class PagedKVCache(KVCacheBase):
             bump_step_counter("h2d_copies")
             bump_step_counter("block_table_blocks", num_blocks)
             staging_offset += num_blocks
+        bump_step_counter("block_table_row_updates", len(updates))
 
     def _validate_gpu_block_table_batch(self, task_ids: list[str]) -> None:
         if len(task_ids) > self.num_hot_req:
@@ -989,6 +996,7 @@ class PagedKVCache(KVCacheBase):
         if state_of(self).gpu_block_table_rows_unchanged(task_ids, block_rows):
             # Nothing to push, but the decode position still moved: the page ids /
             # in-page offsets come from the positions, not the rows, so drop them.
+            self._gpu_block_table_sync_state.commit(task_ids, block_rows)
             self.update_page_offs()
             return
 
@@ -1001,15 +1009,15 @@ class PagedKVCache(KVCacheBase):
 
         for batch_index, (task_id, blocks) in enumerate(zip(task_ids, block_rows)):
             binding = state.get(batch_index)
-            previous_task_id, previous_len = binding or (None, 0)
-            # Only an unchanged batch-index binding with monotonic growth has a dirty suffix.
-            is_valid_append = (
-                incremental
-                and previous_task_id == task_id
-                and previous_len <= len(blocks)
+            previous_task_id, previous_len, previous_head = binding or (None, 0, -1)
+            head = blocks[0] if blocks else -1
+            # Same request, same batch index, same first physical block: the GPU
+            # already holds the retained prefix. Only a grown suffix is dirty.
+            prefix_is_resident = (
+                incremental and previous_task_id == task_id and previous_head == head
             )
 
-            if is_valid_append:
+            if prefix_is_resident:
                 if previous_len < len(blocks):
                     updates.append((batch_index, previous_len, blocks[previous_len:]))
             else:
@@ -1019,7 +1027,8 @@ class PagedKVCache(KVCacheBase):
         if updates:
             self._copy_gpu_block_table_updates(gpu_block_table, updates)
 
-        state.commit(task_ids, [len(blocks) for blocks in block_rows])
+        state.commit(task_ids, block_rows)
+        bump_step_counter("block_table_rows_copied", len(task_ids))
         self.update_page_offs()
 
     def _update_block_table_from_scheduler(
@@ -1369,6 +1378,7 @@ class SingletonPagedKVCache(PagedKVCache):
         self._ckpt_write_pages: Optional[torch.Tensor] = (
             None  # 写checkpoint缓存, 写checkpoint在cuda graph外，无需StaticTensor
         )
+        self._write_page_ids_written: Optional[tuple[tuple[int, ...], ...]] = None
         # 见 ckpt_cu_starts
         self._ckpt_cu_starts: Optional[torch.Tensor] = None
 
@@ -1438,9 +1448,7 @@ class SingletonPagedKVCache(PagedKVCache):
         if page_ids == self._read_page_ids_written:
             return
         self._read_page_ids_written = page_ids
-        self._read_page_ids.set(
-            create_tensor(page_ids, device=self.device, dtype=torch.int32)
-        )
+        self._read_page_ids.set_from_list(page_ids)
 
     def _update_write_page_ids(self, task_ids: Sequence[str]) -> None:
         """每个请求本 step 的 ``mtp_size`` 列各写哪个 block（``_write_page_ids``）。
@@ -1463,9 +1471,12 @@ class SingletonPagedKVCache(PagedKVCache):
                     row[pos - start_len] = self._ckpt_page_id(tid, pos)
                     pos += C
             pages.append(row)
-        self._write_page_ids.set(
-            create_tensor(pages, device=self.device, dtype=torch.int32)
-        )
+        # Scheduler block lists can be reused and redirected between steps. An
+        # immutable snapshot prevents the dedup cache from observing those edits.
+        page_snapshot = tuple(tuple(row) for row in pages)
+        if self._write_page_ids_written != page_snapshot:
+            self._write_page_ids.set_from_list(pages)
+            self._write_page_ids_written = page_snapshot
 
     def _upd_gpu_block_table(
         self,
