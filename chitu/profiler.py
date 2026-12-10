@@ -607,7 +607,7 @@ class ProfileManager:
 
     def _do_start(self, stage: str | None = None):
         cfg = self._config
-        role = getattr(getattr(get_global_args(), "multi_inst", None), "role", None)
+        role = get_global_args().multi_inst.role
         suffix = f"-{role}" if role and role != "prefill_and_decode" else ""
         self._current_profiler = create_profiler(
             activities=cfg.activities,

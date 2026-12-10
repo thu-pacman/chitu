@@ -44,7 +44,7 @@ def build_layer_id_map(
 ) -> GlobalLocalMap:
     pp_size = int(args.infer.pp_size)
 
-    mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+    mtp_size = int(get_global_args().infer.mtp_size)
     total_n_layers = int(args.models.n_layers) + (1 if mtp_size > 1 else 0)
 
     if pp_size > 1:
@@ -122,7 +122,7 @@ def is_reallocable_kv_cache(cache) -> bool:
 def build_layer_id_map_lastlayer(args):
     layer_ids = []
     if get_pp_group().is_last_rank:
-        mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+        mtp_size = int(get_global_args().infer.mtp_size)
         total_n_layers = int(args.models.n_layers) + (1 if mtp_size > 1 else 0)
         layer_ids = [total_n_layers - 1]
     return GlobalLocalMap.from_list(layer_ids)
@@ -134,11 +134,17 @@ def get_peak_live_and_target_bytes(
 ) -> tuple[int, int, dict[str, int]]:
     """
     Return:
-        live_bytes: peak memory bytes until now (including activation memory
-            observed during warming-up)
+        live_bytes: memory bytes that the KV cache cannot use: the peak
+            allocated bytes (including the activation memory observed during
+            warming-up), the bytes reserved by CUDA graph private pools, and
+            non-torch allocated bytes
         target_budget_bytes: target live-memory budget after applying
             memory_utilization and reserve_bytes
-        allocator_debug_bytes: allocator peak/current debug fields
+        allocator_debug_bytes: allocator debug fields, not part of the budget.
+            `graph_pool_bytes` is the bytes currently reserved by CUDA graph
+            private pools. `reserved_peak_gap_bytes` is the peak reserved bytes
+            minus the peak allocated bytes, i.e., the public cache and private
+            pools held at the moment of the peak.
     """
 
     if get_global_args().infer.op_impl == "cpu":
@@ -151,6 +157,7 @@ def get_peak_live_and_target_bytes(
             live_bytes,
             target_budget_bytes,
             {
+                "graph_pool_bytes": 0,
                 "reserved_peak_gap_bytes": 0,
             },
         )
@@ -166,46 +173,84 @@ def get_peak_live_and_target_bytes(
     ###################################################################
     # Memory stats part 1: Peak torch allocated bytes
     #
-    # We use peak becuase it includes the activation memory observed during
-    # warming-up
+    # Allocated bytes are the bytes of live tensors. Their peak includes the
+    # activation memory observed during warming-up, which recurs on every
+    # non-CUDA-graph-replay run and must be reserved for. Non-CUDA-graph-replay
+    # runs include prefill runs and CUDA-graph-recapturing decode runs.
+    #
+    # The peak of reserved bytes is not used as a budget: it also includes the
+    # public cache held at that moment, which the KV cache allocation can
+    # reuse.
+    #
+    # TODO: Memory allocated in CUDA graph lives in both part 1 (as allocation
+    # during warmup) and part 2 (as part of a private pool), so there is
+    # potential over-estimation. This may be a problem in decode-only instances,
+    # or when a decode step occupies more memory than a prefill step. A finer-
+    # grained memory statistic is required to fix this.
     peak_torch_allocated_bytes = memory_stats["allocated_bytes.all.peak"]
     peak_torch_reserved_bytes = memory_stats["reserved_bytes.all.peak"]
     # Memory stats part 1 ends.
     ###################################################################
 
     ###################################################################
-    # Memory stats part 2: Current non-torch allocated bytes
+    # Memory stats part 2: Current bytes unusable by the KV cache
     #
-    # We fallback to current instead of peak, beacuse we have no way to
-    # track peak non-torch allocated bytes.
-
+    # These are the bytes in use on the device but not allocatable by torch
+    # in the future. The KV cache cannot reuse either of their two kinds:
+    # - Non-torch memory, such as the CUDA context and communication buffers.
+    #   We use the current value because we have no way to track its peak.
+    # - CUDA graph private pools. CUDA graphs capture into private pools, and
+    #   PyTorch never reuses the memory of a private pool for allocations
+    #   outside that pool. Between captures the pool's blocks are free, so
+    #   they are not in the allocated bytes either.
+    # - A small amount of fragments in public pools that cannot be released.
+    #
+    # Free blocks in the public pools are not counted, because the KV cache can
+    # reuse them. `torch.cuda.empty_cache()` above has already released them,
+    # except for the small amount of fragments.
+    #
+    # Only private pools captured so far are counted. Later captures must not
+    # grow them, so the largest batch size must be captured before this
+    # function is called.
     current_cuda_allocated_bytes = total_bytes - free_bytes
-    # current_cuda_allocated_bytes includes torch allocated bytes, torch unused
-    # bytes, and non-torch allocated bytes
+    # current_cuda_allocated_bytes includes torch allocated bytes and the bytes
+    # unusable by the KV cache described above
 
-    current_torch_reserved_bytes = memory_stats["reserved_bytes.all.current"]
-    # current_torch_reserved_bytes includes torch allocated bytes and torch
-    # unused bytes
+    current_torch_allocated_bytes = memory_stats["allocated_bytes.all.current"]
 
-    current_non_torch_allocations = max(
-        0, current_cuda_allocated_bytes - current_torch_reserved_bytes
+    current_unusable_bytes = max(
+        0, current_cuda_allocated_bytes - current_torch_allocated_bytes
     )
     # Memory stats part 2 ends.
     ###################################################################
 
-    live_bytes = int(peak_torch_allocated_bytes + current_non_torch_allocations)
+    live_bytes = int(peak_torch_allocated_bytes + current_unusable_bytes)
     target_budget_bytes = int(total_bytes * memory_utilization) - int(reserve_bytes)
+
+    # Debug fields, not part of the budget. `torch.cuda.empty_cache()` above has
+    # released the free blocks in the public pools, so the current gap between
+    # reserved and allocated bytes is the CUDA graph private pools plus a small
+    # amount of public fragments. The gap at the moment of the peak also includes
+    # the public cache held at that moment.
+    current_torch_reserved_bytes = memory_stats["reserved_bytes.all.current"]
     allocator_debug_bytes = {
+        "graph_pool_bytes": max(
+            0, int(current_torch_reserved_bytes) - int(current_torch_allocated_bytes)
+        ),
         "reserved_peak_gap_bytes": max(
             0, int(peak_torch_reserved_bytes) - int(peak_torch_allocated_bytes)
         ),
     }
 
     logger.debug(
-        "Current live KV budget: total_bytes=%d, live_bytes=%d, reserve_bytes=%d, "
-        "target_budget_bytes=%d",
+        "Current live KV budget: total_bytes=%d, peak_allocated_bytes=%d, "
+        "unusable_bytes=%d, graph_pool_bytes=%d, reserved_peak_gap_bytes=%d, "
+        "reserve_bytes=%d, target_budget_bytes=%d",
         total_bytes,
-        live_bytes,
+        peak_torch_allocated_bytes,
+        current_unusable_bytes,
+        allocator_debug_bytes["graph_pool_bytes"],
+        allocator_debug_bytes["reserved_peak_gap_bytes"],
         reserve_bytes,
         target_budget_bytes,
     )

@@ -24,15 +24,18 @@ behaviour is identical for every non-V3.1 model.
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 
 import chitu.serve.common as serve_common
 
 
 def _patch_model_name(monkeypatch, name):
-    monkeypatch.setattr(
-        serve_common,
-        "get_global_args",
-        lambda: SimpleNamespace(models=SimpleNamespace(name=name)),
+    set_global_args(
+        OmegaConf.create({"models": {"name": name}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
 
 

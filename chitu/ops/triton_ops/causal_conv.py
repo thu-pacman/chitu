@@ -345,8 +345,8 @@ def causal_conv1d_update_all_state_triton(
         stride_new_h,
         stride_new_w,
         BLOCK_H,
-        T=num_tokens,
-        W=state_len,
+        T=num_tokens,  # pyrefly: ignore[bad-argument-type]
+        W=state_len,  # pyrefly: ignore[bad-argument-type]
     )
     return out, new_hidden_states
 

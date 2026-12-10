@@ -6,6 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 
 import chitu.moe.batched_expert_result as batched_expert_result_mod
 import chitu.moe.batched_routed_activation as batched_routed_activation_mod
@@ -318,10 +321,10 @@ def test_hygon_deepgemm_moe_forward_no_sum_pads_small_masked_layout(monkeypatch)
             ..., : x.shape[-1] // 2
         ].contiguous(),
     )
-    monkeypatch.setattr(
-        w8a8_per_token_per_channel_dyn,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(max_batch_size=64, mtp_size=1)),
+    set_global_args(
+        OmegaConf.create({"infer": {"max_batch_size": 64, "mtp_size": 1}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
 
     module = w8a8_per_token_per_channel_dyn.HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(
@@ -432,10 +435,10 @@ def test_hygon_deepgemm_moe_masked_forward_no_sum_matches_reference(monkeypatch)
             * x[..., x.shape[-1] // 2 :]
         ),
     )
-    monkeypatch.setattr(
-        w8a8_per_token_per_channel_dyn,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(max_batch_size=64, mtp_size=1)),
+    set_global_args(
+        OmegaConf.create({"infer": {"max_batch_size": 64, "mtp_size": 1}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
 
     module = w8a8_per_token_per_channel_dyn.HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(

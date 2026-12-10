@@ -44,7 +44,7 @@ logger = getLogger(__name__)
 def _dcp_size(args) -> int:
     """Read Decode-CP size while keeping old configs equivalent to size 1."""
 
-    return int(getattr(args.infer, "dcp_size", 1))
+    return int(args.infer.dcp_size)
 
 
 def _validate_dcp_config(args) -> int:
@@ -310,7 +310,7 @@ def _linear_checkpoint_interval(args, main_block_size: Optional[int]) -> Optiona
     if not args.infer.enable_prefix_caching:
         return None
 
-    if getattr(args.multi_inst, "role", None) == "decode":
+    if args.multi_inst.role == "decode":
         if args.infer.linear_checkpoint_interval is not None:
             logger.warning(
                 "infer.linear_checkpoint_interval=%s is ignored on a decode-only "

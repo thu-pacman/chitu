@@ -340,7 +340,7 @@ truncate long outputs. A large value reduces truncation but sends those requests
 long-sequence instances. Clients that need a specific length should set it
 explicitly.
 
-*Default: `1024`.*
+*Default: `10240`.*
 
 ### Argument `serve.api_keys`
 
@@ -495,6 +495,10 @@ Number of Expert Parallel ranks for MoE modules in MoE models. See
 ### Argument `infer.embed_tokens_lm_head_tp_size`
 
 Number of Tensor Parallel ranks for embed_tokens and lm_head.
+
+Acceptable values:
+- "auto": Same as `infer.tp_size`.
+- An integer written without quotes, e.g. `2`.
 
 *Default: `auto`.*
 
@@ -671,11 +675,17 @@ MiniMax M3 only: sparse-layer prefill backend.
 
 Device memory utilization rate for automatic page allocation for paged KV cache.
 
-Chitu will try to allocate as many pages as possible, satisfying that
-`kv_cache_mem + weight_mem + estimated_activation_mem <= memory_utilization * total_gpu_mem`,
-where `estimated_activation_mem` is estimated during engine warmup. Since the
-esitimation may not be accurate enough, `memory_utilization` may be needed to be
-tuned.
+Chitu will try to allocate as many pages as possible, satisfying that:
+
+```
+   kv_cache_mem + weight_mem + estimated_activation_mem + cuda_graph_mem + non_torch_mem
+<= memory_utilization * total_gpu_mem
+```
+
+`estimated_activation_mem` is the activation memory observed during engine warmup, and
+`cuda_graph_mem` is the memory reserved by CUDA graph private pools captured during engine
+warmup. Since the estimation may not be accurate enough, `memory_utilization` may be needed
+to be tuned.
 
 Acceptable values: 0.0 to 1.0, e.g., 0.98 means 98% of GPU memory will be used.
 
@@ -1038,6 +1048,12 @@ overwrite memory the wire is still reading or writing.
 
 *Default: `60.0`.*
 
+##### Argument `multi_inst.pd_disaggregation.kv_transfer.queue_log_interval_s`
+
+Minimum interval between two log lines about the Decode queue statistics, in seconds.
+
+*Default: `1.0`.*
+
 ### Argument `multi_inst.inst_overrides`
 
 Per-instance config overrides keyed by instance ID.
@@ -1141,6 +1157,14 @@ within the selected bucket. Larger buckets are tried only when smaller
 compatible buckets have no alive instance below max_inflight_per_instance.
 
 *Default: `False`.*
+
+#### Argument `multi_inst.router.router_decode_token_equiv`
+
+Prefill-token equivalents charged for one request that is past its first token when the
+router estimates an instance's load. A decoding request only steals decode step time
+from a new prefill, so it counts as this many pending prefill tokens.
+
+*Default: `16.0`.*
 
 ## `metrics`
 

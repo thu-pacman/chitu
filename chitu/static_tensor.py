@@ -4,10 +4,8 @@
 
 from typing import Optional
 import functools
-
 import torch
-
-from chitu.device_type import has_accelerator
+from chitu.device_type import has_accelerator, is_ascend
 
 
 class StaticTensor:
@@ -68,6 +66,12 @@ class StaticTensor:
         )
         self._cur_nelem = 0
         self._cur_shape: tuple[int] | torch.Size = (0,)
+        # 写 list 时能否用 pinned host 中转。只有 CUDA 类加速卡可用。
+        self._pin_staging = (
+            torch.device(self._buffer.device).type == "cuda"
+            and torch.cuda.is_available()
+            and not is_ascend()
+        )
 
         if tensor is not None:
             self.set(tensor)
@@ -94,6 +98,61 @@ class StaticTensor:
         self._buffer[: tensor.numel()].copy_(tensor.flatten())
         self._cur_nelem = tensor.numel()
         self._cur_shape = tensor.shape
+
+    def set_from_host(self, host_tensor: torch.Tensor, *, non_blocking: bool = True):
+        """把 host tensor 直接写入静态 buffer，避免额外的设备临时分配。
+
+        只改变 buffer 内容，不改变 buffer 的设备。调用方应保证 source 是 host
+        tensor；底层 ``copy_`` 支持 pinned 或普通 host memory。
+        """
+        nelem = host_tensor.numel()
+        assert (
+            host_tensor.device.type == "cpu"
+        ), f"set_from_host expects a CPU tensor, got {host_tensor.device}"
+        if nelem > self._buffer.numel():
+            raise ValueError(
+                f"The assigned tensor ({host_tensor.shape}) cannot be larger than "
+                f"the buffer ({self._buffer.shape})"
+            )
+        if host_tensor.dtype != self._buffer.dtype:
+            raise ValueError(
+                f"The assigned tensor ({host_tensor.dtype}) must have the same data "
+                f"type as the buffer ({self._buffer.dtype})"
+            )
+        if nelem > 0:
+            self._buffer[:nelem].copy_(
+                host_tensor.reshape(-1), non_blocking=non_blocking
+            )
+            from chitu.utils import bump_step_counter
+
+            bump_step_counter("h2d_copies")
+        self._cur_nelem = nelem
+        self._cur_shape = host_tensor.shape
+
+    def set_from_list(self, values, *, non_blocking: Optional[bool] = None):
+        """把 Python list 或 numpy 数组写进 buffer，只做一次 HtoD 拷贝。
+
+        host tensor 每次现分配。pinned 分配由 PyTorch 的 host allocator 缓存。
+        异步拷贝的生命周期也由它用 stream event 保护，所以这里不维护 ring。
+        ``non_blocking`` 为 None 时，目标是加速卡就用异步拷贝。
+        """
+        if self._pin_staging and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "StaticTensor.set_from_list must not run inside a CUDA graph "
+                "capture: the graph would keep the pointer of a host tensor "
+                "that is freed when this call returns"
+            )
+        host = torch.tensor(
+            values, dtype=self._buffer.dtype, pin_memory=self._pin_staging
+        )
+        self.set_from_host(
+            host,
+            non_blocking=(
+                self._buffer.device.type != "cpu"
+                if non_blocking is None
+                else non_blocking
+            ),
+        )
 
     def set_shape(self, shape):
         """

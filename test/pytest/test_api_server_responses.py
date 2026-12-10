@@ -1,10 +1,13 @@
 from types import SimpleNamespace
 
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
+
 from fastapi.testclient import TestClient
 
 import chitu.serve.api_server as api_server
 import chitu.serve.common as serve_common
-import chitu.serve.middleware as serve_middleware
 import chitu.serve.responses_api as responses_api
 from chitu.finish_reason import FinishReason
 from chitu.tool_call import ChoiceDelta
@@ -62,30 +65,25 @@ class DummyToolParser:
 
 
 def create_client(monkeypatch):
-    monkeypatch.setattr(
-        serve_middleware,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            infer=SimpleNamespace(max_concurrent_requests=None),
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {
+                    "max_seq_len": 4096,
+                    "max_concurrent_requests": None,
+                },
+                "multi_inst": {"n_insts": 1, "role": "prefill_and_decode"},
+                "debug": {"save_trace_dir": None},
+                "models": {"name": "Qwen3-32B"},
+                "serve": {
+                    "api_keys": [],
+                    "validate_api_key": False,
+                    "default_max_new_tokens": 1024,
+                },
+            }
         ),
-    )
-    monkeypatch.setattr(
-        serve_common,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            serve=SimpleNamespace(api_keys=[], validate_api_key=False),
-            models=SimpleNamespace(name="Qwen3-32B"),
-        ),
-    )
-    monkeypatch.setattr(
-        responses_api,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            multi_inst=SimpleNamespace(n_insts=1),
-            infer=SimpleNamespace(max_seq_len=4096),
-            debug=SimpleNamespace(save_trace_dir=None),
-            serve=SimpleNamespace(default_max_new_tokens=1024),
-        ),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(
         responses_api,

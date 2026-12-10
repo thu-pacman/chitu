@@ -19,14 +19,6 @@ from chitu.cp_utils import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _cpu_safe_create_tensor(monkeypatch):
-    def _create_tensor(data, device, dtype=None, sync_free=True):
-        return torch.tensor(data, dtype=dtype, device=device)
-
-    monkeypatch.setattr("chitu.batched_seq_len.create_tensor", _create_tensor)
-
-
 class _FakeCPGroup:
     def __init__(self, rank: int, gathered: torch.Tensor):
         self.rank_in_group = rank

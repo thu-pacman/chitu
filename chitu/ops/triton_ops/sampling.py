@@ -28,6 +28,7 @@ def apply_frequency_penalty_triton(
     """
     assert logits.is_contiguous()
     assert indices.is_contiguous()
+    assert blocks.stride(1) == 1
     assert penalties.is_contiguous()
     assert sizes.is_contiguous()
     vocab_size = logits.size(-1)
@@ -73,7 +74,9 @@ def apply_frequency_penalty_kernel(
     for token_pos in range(thread_id, size, num_threads):
         token_id = tl.load(blocks_ptr + pid * blocks_row_stride + token_pos)
         logits_pos = row_start + token_id * logits_col_stride
-        tl.atomic_add(logits_ptr + logits_pos, -penalty, token_id < vocab_size)
+        tl.atomic_add(
+            logits_ptr + logits_pos, -penalty, (token_id >= 0) & (token_id < vocab_size)
+        )
 
 
 @triton.jit
@@ -128,13 +131,13 @@ def mtp_acceptance_triton(q, q_ids, p, p_ids, draft, exact, greedy, uniform):
     assert q.shape == q_ids.shape == (batch * depth, target_k)
     assert p.shape == p_ids.shape == (batch, depth, draft_k)
     assert exact.shape == draft.shape and greedy.shape == (batch,)
-    inputs = (q, q_ids, p, p_ids, draft, exact, greedy)
+    assert uniform.shape == draft.shape
+    inputs = (q, q_ids, p, p_ids, draft, exact, greedy, uniform)
     assert all(value.device == q.device for value in inputs)
-    accepted = torch.empty_like(uniform, dtype=torch.bool)
+    accepted = torch.empty(uniform.shape, device=q.device, dtype=torch.bool)
     first_rejected = torch.empty(batch, device=q.device, dtype=torch.long)
     _mtp_acceptance_kernel[(batch,)](
         *(value.contiguous() for value in inputs),
-        uniform,
         accepted,
         first_rejected,
         depth,

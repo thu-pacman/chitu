@@ -210,9 +210,7 @@ class Sampler:
         # distribution keeps its SampleParams semantics, even when its width
         # differs from the proposal width. Verification uses the actual proposal
         # probabilities, so this does not change the rejection-sampling target.
-        self.max_top_k_samples = max(
-            int(getattr(args.infer, "max_top_k_samples", 50)), 1
-        )
+        self.max_top_k_samples = max(int(args.infer.max_top_k_samples), 1)
 
         self.states: dict[str, TaskSampleState] = {}
         # The rows of the step whose draft has run but whose verify has not.

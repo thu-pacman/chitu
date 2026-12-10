@@ -405,7 +405,7 @@ class Backend:
 
         initialize_parallel_groups(
             tp_size=parallelism_sizes.tp_size,
-            dcp_size=int(getattr(args.infer, "dcp_size", 1)),
+            dcp_size=int(args.infer.dcp_size),
             dp_size=parallelism_sizes.dp_size,
             etp_size=parallelism_sizes.etp_size,
             ep_size=parallelism_sizes.ep_size,
@@ -822,7 +822,7 @@ class Backend:
         """
         # Only meaningful when EP is enabled
         try:
-            ep_size = int(getattr(Backend.args.infer, "ep_size", 1))
+            ep_size = int(Backend.args.infer.ep_size)
         except Exception:
             ep_size = 1
         if ep_size <= 1:

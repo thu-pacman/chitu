@@ -41,7 +41,12 @@ def setup_global_args():
                     "dp_size": 1,
                     "use_cuda_graph": False,
                     "enable_prefix_caching": False,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,

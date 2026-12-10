@@ -32,8 +32,15 @@ def _build_router(
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"max_seq_len": 8192, "enable_prefix_caching": True},
-                "multi_inst": {"n_insts": len(max_seq_lens)},
+                "infer": {
+                    "max_seq_len": 8192,
+                    "enable_prefix_caching": True,
+                    "max_top_k_samples": 50,
+                },
+                "multi_inst": {
+                    "n_insts": len(max_seq_lens),
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,

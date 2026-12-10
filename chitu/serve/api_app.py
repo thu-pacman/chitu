@@ -641,7 +641,7 @@ async def get_chitu_load_status():
         "load_score": f"{load_score}",
         "handle_reqs": f"{handle_reqs}",
         "max_batch_size": f"{args.infer.max_batch_size}",
-        "max_concurrent_requests": f"{getattr(args.infer, 'max_concurrent_requests', '')}",
+        "max_concurrent_requests": f"{args.infer.max_concurrent_requests}",
     }
 
 
@@ -663,9 +663,7 @@ async def get_chitu_ping():
 
 def _is_router_process() -> bool:
     """Detect whether this process is the multi-instance Router."""
-    args = get_global_args()
-    router_cfg = getattr(getattr(args, "multi_inst", None), "router", None)
-    return bool(getattr(router_cfg, "is_router", False))
+    return bool(get_global_args().multi_inst.router.is_router)
 
 
 def _validate_pd_profile_request(request: "ProfileRequest") -> None:

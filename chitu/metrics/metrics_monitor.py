@@ -32,15 +32,10 @@ class MetricsFormatter:
 
     def __init__(self):
         args = get_global_args()
-        dp_enabled = (
-            getattr(args, "multi_inst", None) is not None
-            and args.multi_inst.n_insts > 1
-        )
+        dp_enabled = args.multi_inst.n_insts > 1
 
         self.use_instance_info: bool = dp_enabled
-        self.use_dp_info: bool = dp_enabled or (
-            getattr(args, "infer", None) is not None and args.infer.dp_size > 1
-        )
+        self.use_dp_info: bool = dp_enabled or args.infer.dp_size > 1
         self.use_rank_info: bool = True
 
         if dp_enabled:
@@ -410,7 +405,7 @@ def start_prometheus_server_and_metrics_monitor(
         )
         return
 
-    if getattr(metrics_cfg, "grafana_enabled", False):
+    if metrics_cfg.grafana_enabled:
         try:
             prometheus_url = (
                 f"http://{metrics_cfg.prometheus_listening_host}:{manager.server_port}"

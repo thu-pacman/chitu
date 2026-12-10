@@ -6,6 +6,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
@@ -80,15 +83,16 @@ def test_invalid_or_unsupported_namespace_tools_are_rejected(tool):
 @pytest.fixture
 def client_and_params(monkeypatch):
     captured = []
-    monkeypatch.setattr(
-        api,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            infer=SimpleNamespace(max_seq_len=4096),
-            debug=SimpleNamespace(save_trace_dir=None),
-            serve=SimpleNamespace(default_max_new_tokens=1024),
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {"max_seq_len": 4096, "max_concurrent_requests": None},
+                "debug": {"save_trace_dir": None},
+                "serve": {"default_max_new_tokens": 1024},
+            }
         ),
-        raising=False,
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(
         api,

@@ -99,17 +99,13 @@ class KVManagerPrefill(KVManagerBase):
         # `<= 0` means "no timeout" on that side, which changes who has to
         # release the Decode task (see sweep_stuck_transfers).
         kv_cfg = self._kv_cfg
-        self._decode_timeout_s = float(
-            getattr(kv_cfg, "decode_wait_timeout_s", 0.0) or 0.0
-        )
+        self._decode_timeout_s = float(kv_cfg.decode_wait_timeout_s or 0.0)
         # How long a request may sit in `_task_infos` before its transfer is
         # even submitted. On DP > 1 only the DP group that runs the prefill
         # writes `submitted_ts`, so on this rank it stays 0 forever and cannot
         # separate "a long prefill" from "a prefill that never produced a first
         # frame". The sweep falls back to this timeout for that case.
-        self._prefill_wait_timeout_s = float(
-            getattr(kv_cfg, "prefill_wait_timeout_s", 0.0) or 600.0
-        )
+        self._prefill_wait_timeout_s = float(kv_cfg.prefill_wait_timeout_s or 600.0)
         # `transfer_timeout` is the configured RDMA transfer budget, and it is
         # also how long a transfer may go without progress before this side
         # starts tearing it down. Nothing adjusts it here: the configured number

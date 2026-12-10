@@ -8,7 +8,26 @@ from chitu.kv_cache.builders import (
     _build_indexer_layer_id_map,
     _build_kimi_k3_cache_managers,
 )
+from chitu.global_vars import set_global_args
 from chitu.models.registry import ModelType
+
+GLM52_INDEXER_TYPES = [
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+]
+
+
+def _install_args(models, infer):
+    """Install the configuration the cache builders read, and return it for passing to them."""
+    cfg = OmegaConf.create({"models": models, "infer": infer})
+    set_global_args(cfg, need_ensure=False, need_preprocess=False)
+    return cfg
 
 
 def _global_layers(layer_id_map):
@@ -26,22 +45,13 @@ def _global_layers(layer_id_map):
 def test_glm52_indexer_cache_maps_only_full_layers_and_mtp(
     monkeypatch, pp_rank, expected
 ):
-    args = SimpleNamespace(
-        models=SimpleNamespace(
-            type=ModelType.GLM_5_2,
-            n_layers=8,
-            indexer_types=[
-                "full",
-                "shared",
-                "shared",
-                "shared",
-                "full",
-                "shared",
-                "shared",
-                "shared",
-            ],
-        ),
-        infer=SimpleNamespace(pp_size=3, mtp_size=2),
+    args = _install_args(
+        models={
+            "type": ModelType.GLM_5_2,
+            "n_layers": 8,
+            "indexer_types": GLM52_INDEXER_TYPES,
+        },
+        infer={"pp_size": 3, "mtp_size": 2},
     )
     pp_group = SimpleNamespace(rank_in_group=pp_rank)
 
@@ -49,28 +59,18 @@ def test_glm52_indexer_cache_maps_only_full_layers_and_mtp(
         "chitu.kv_cache.utils.compute_layer_dist_in_pp", lambda pp_size: [3, 3, 3]
     )
     monkeypatch.setattr("chitu.kv_cache.utils.get_pp_group", lambda: pp_group)
-    monkeypatch.setattr("chitu.kv_cache.utils.get_global_args", lambda: args)
 
     assert _global_layers(_build_indexer_layer_id_map(args)) == expected
 
 
 def test_glm52_indexer_cache_mapping_can_be_empty_for_shared_only_stage(monkeypatch):
-    args = SimpleNamespace(
-        models=SimpleNamespace(
-            type=ModelType.GLM_5_2,
-            n_layers=8,
-            indexer_types=[
-                "full",
-                "shared",
-                "shared",
-                "shared",
-                "full",
-                "shared",
-                "shared",
-                "shared",
-            ],
-        ),
-        infer=SimpleNamespace(pp_size=4, mtp_size=2),
+    args = _install_args(
+        models={
+            "type": ModelType.GLM_5_2,
+            "n_layers": 8,
+            "indexer_types": GLM52_INDEXER_TYPES,
+        },
+        infer={"pp_size": 4, "mtp_size": 2},
     )
     pp_group = SimpleNamespace(rank_in_group=1)
 
@@ -79,15 +79,14 @@ def test_glm52_indexer_cache_mapping_can_be_empty_for_shared_only_stage(monkeypa
         lambda pp_size: [2, 2, 3, 2],
     )
     monkeypatch.setattr("chitu.kv_cache.utils.get_pp_group", lambda: pp_group)
-    monkeypatch.setattr("chitu.kv_cache.utils.get_global_args", lambda: args)
 
     assert _global_layers(_build_indexer_layer_id_map(args)) == []
 
 
 def test_deepseek_indexer_cache_layer_mapping_is_unchanged(monkeypatch):
-    args = SimpleNamespace(
-        models=SimpleNamespace(type=ModelType.DEEPSEEK_V3, n_layers=8),
-        infer=SimpleNamespace(pp_size=2, mtp_size=1),
+    args = _install_args(
+        models={"type": ModelType.DEEPSEEK_V3, "n_layers": 8},
+        infer={"pp_size": 2, "mtp_size": 1},
     )
     pp_group = SimpleNamespace(rank_in_group=1)
 
@@ -95,18 +94,15 @@ def test_deepseek_indexer_cache_layer_mapping_is_unchanged(monkeypatch):
         "chitu.kv_cache.utils.compute_layer_dist_in_pp", lambda pp_size: [4, 4]
     )
     monkeypatch.setattr("chitu.kv_cache.utils.get_pp_group", lambda: pp_group)
-    monkeypatch.setattr("chitu.kv_cache.utils.get_global_args", lambda: args)
 
     assert _global_layers(_build_indexer_layer_id_map(args)) == [4, 5, 6, 7]
 
 
 def test_non_glm_indexer_cache_mapping_preserves_caller_filter(monkeypatch):
-    args = SimpleNamespace(
-        models=SimpleNamespace(type=ModelType.DEEPSEEK_V3, n_layers=8),
-        infer=SimpleNamespace(pp_size=1, mtp_size=1),
+    args = _install_args(
+        models={"type": ModelType.DEEPSEEK_V3, "n_layers": 8},
+        infer={"pp_size": 1, "mtp_size": 1},
     )
-
-    monkeypatch.setattr("chitu.kv_cache.utils.get_global_args", lambda: args)
 
     assert _global_layers(
         _build_indexer_layer_id_map(
@@ -194,6 +190,7 @@ def _kimi_k3_builder_args(**dsa_fields):
         tp_size=1,
         pp_size=1,
         dp_size=1,
+        dcp_size=1,
         max_batch_size=4,
         max_seq_len=256,
         mtp_size=1,

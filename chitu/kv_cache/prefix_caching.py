@@ -154,7 +154,7 @@ class BlockIdentityChainBuilder:
         # 优化不开启前缀缓存/不计算块哈希时的耗时
         # 单个请求可被寻址到的最大 token 数：prefix_tokens 含 ghost token，
         # 长度可超过 infer.max_seq_len（见 chitu/utils.max_alloc_seq_len）
-        max_seq_len = getattr(get_global_args().infer, "max_seq_len", 8192)
+        max_seq_len = get_global_args().infer.max_seq_len
         max_alloc_len = max_alloc_seq_len(max_seq_len)
 
         self._placeholder_identity = BlockIdentity(blk_size=block_size)

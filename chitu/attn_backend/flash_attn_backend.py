@@ -55,7 +55,7 @@ class FlashAttnBackend(RefAttnBackend):
                 "to README.md for installing optional dependencies"
             )
 
-        self.mtp_size = getattr(self.args.infer, "mtp_size", 1)
+        self.mtp_size = self.args.infer.mtp_size
         self._latent_decode_backend = None
 
     @override
@@ -625,7 +625,7 @@ class FlashAttnBackend(RefAttnBackend):
         # absorb-kv-only decode. Keep the latent cache and delegate decode to
         # the Triton MLA kernel; prefill still uses FlashAttention over full K/V.
         if (
-            getattr(self.args.infer, "mla_absorb", "none") == "absorb-kv-only"
+            self.args.infer.mla_absorb == "absorb-kv-only"
             and q_nope.shape[-1] == self.args.models.kv_lora_rank
         ):
             if self._latent_decode_backend is None:

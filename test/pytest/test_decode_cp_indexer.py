@@ -8,7 +8,6 @@ import pytest
 
 import torch
 
-import chitu.batched_seq_len as seq_len_module
 from chitu.batched_seq_len import BatchedSeqLenDelta
 from chitu.dsa_indexer_backend import (
     DSAIndexer,
@@ -33,11 +32,7 @@ def _indexer_without_runtime_init(impl: str) -> DSAIndexer:
 
 @pytest.fixture
 def cpu_delta(monkeypatch):
-    # Keep CPU metadata independent of CUDA allocation and graph state.
-    def create_tensor(data, device, dtype=None, sync_free=True):
-        return torch.tensor(data, device=device, dtype=dtype)
-
-    monkeypatch.setattr(seq_len_module, "create_tensor", create_tensor)
+    # Keep CPU metadata independent of CUDA graph state.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     delta = BatchedSeqLenDelta(
         [0, 0], [1, 1], device="cpu", max_total_len=64, max_total_delta_len=64

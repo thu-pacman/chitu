@@ -153,15 +153,9 @@ class RoutePolicy:
     def __init__(self, config):
         self.config = config
         self.scheduler_stats: dict[int, SchedulerStats] = {}
-        self.algorithm = getattr(
-            self.config,
-            "routing_algorithm",
-            "power_of_two_choices",
-        )
+        self.algorithm = self.config.routing_algorithm
         # admission control: per-scheduler running_requests cap
-        self.max_inflight_per_scheduler = max(
-            1, int(getattr(config, "max_inflight_per_instance", "24"))
-        )
+        self.max_inflight_per_scheduler = max(1, int(config.max_inflight_per_instance))
 
     @property
     def max_support_prompt_length(self):
@@ -265,9 +259,7 @@ class LoadBalancer(RoutePolicy):
         self.w_pending_tokens = float(PENDING_TOKENS_WEIGHT)
         # Prefill-token equivalents charged for one request that is past its first
         # token, used by the token-denominated queue estimate below.
-        self.decode_token_equiv = float(
-            getattr(config, "router_decode_token_equiv", 16.0)
-        )
+        self.decode_token_equiv = float(config.router_decode_token_equiv)
 
         # router maintains its own state to comupte load score
         self.router_reservations: OrderedDict[str, RouterLoadReservation] = (
@@ -481,13 +473,9 @@ class PrefixCacheAwarePolicy(LoadBalancer):
         #  - cache_threshold: min prefix match_rate to stick to the prefix host.
         #  - balance_abs/rel_threshold: only rebalance when the load spread is
         #    BOTH absolutely and relatively large.
-        self.cache_threshold = float(getattr(config, "router_cache_threshold", 0.5))
-        self.balance_abs_threshold = float(
-            getattr(config, "router_balance_abs_threshold", 32)
-        )
-        self.balance_rel_threshold = float(
-            getattr(config, "router_balance_rel_threshold", 1.1)
-        )
+        self.cache_threshold = float(config.router_cache_threshold)
+        self.balance_abs_threshold = float(config.router_balance_abs_threshold)
+        self.balance_rel_threshold = float(config.router_balance_rel_threshold)
 
         # Router-side per-instance shadow cache (LRU by block hash).
         # The element lifecycle of the LRU :
@@ -508,9 +496,7 @@ class PrefixCacheAwarePolicy(LoadBalancer):
 
         # Remember hashes evicted from the shadow LRU until instance eviction reports arrive.
         self.evict_buffer: dict[int, OrderedDict[str, float]] = {}
-        self.evict_buffer_size = max(
-            1, int(getattr(config, "router_evict_buffer_size", 64))
-        )
+        self.evict_buffer_size = max(1, int(config.router_evict_buffer_size))
 
     def clear_prefix_cache(self):
         self.cached_blocks.clear()
@@ -766,9 +752,7 @@ class RequestRouter:
     def __init__(self, config: ServeRouterConfig):
         self.config = config
         self.prefill_and_decode_schedulers: dict[int, dict] = {}
-        self.routing_by_req_len = bool(
-            getattr(self.config, "routing_by_req_len", False)
-        )
+        self.routing_by_req_len = bool(self.config.routing_by_req_len)
         if self.routing_by_req_len:
             self._parse_scheduler_configs()
         if config.routing_algorithm == "prefix_cache_aware":
@@ -818,9 +802,7 @@ class RequestRouter:
 
     def _scheduler_max_seq_len(self, inst_id: int) -> int:
         inst_override = get_multi_inst_config(inst_id)
-        infer_cfg = getattr(inst_override, "infer", None)
-        max_seq_len = getattr(infer_cfg, "max_seq_len", 10240)
-        return max_seq_len
+        return inst_override.infer.max_seq_len
 
     def _parse_scheduler_configs(self):
         for i, inst_id in enumerate(get_multi_inst_ids_by_role("prefill_and_decode")):

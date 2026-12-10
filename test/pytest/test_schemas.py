@@ -44,11 +44,22 @@ class TestServeConfigRules:
                     "op_impl": "torch",
                     "bind_process_to_cpu": "auto",
                     "bind_thread_to_cpu": "physical_core",
+                    # The callback runs on a fully composed configuration, so every
+                    # field it reads must be present here as well.
+                    "tp_size": 1,
+                    "dcp_size": 1,
+                    "mla_absorb": "none",
+                    "latent_tp": "replicated",
+                    "pcp_layout": "interleaved",
+                    "dense_mla_cp_layout": "contiguous",
+                    "linear_checkpoint_interval": None,
                 },
+                "logging": {"level": "INFO", "loggers": {}},
                 "scheduler": {"type": "prefill_first"},
                 "multi_inst": {
                     "inst_id": 0,
                     "n_insts": 1,
+                    "role": "prefill_and_decode",
                     "router": {"is_router": False},
                 },
             }

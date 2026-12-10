@@ -21,6 +21,7 @@ import re
 from chitu.boot.arg_utils import apply_multi_inst_override, resolve_default_args
 from chitu.device_type import has_native_fp8
 
+from chitu.schemas.check import check_config_types
 from chitu.schemas.serve_config import ServeConfig, StaticConfig
 from chitu.schemas.utils import ModelConfigResolver
 
@@ -30,7 +31,6 @@ from chitu.optdep import triton, numa, deep_ep
 
 _RAW_GLOBAL_ARGS: Optional[ServeConfig] = None
 _GLOBAL_ARGS = None
-_GLOBAL_TENSORBOARD_WRITER = None
 _GLOBAL_TIMERS = None
 _GLOBAL_MEMORY_BUFFER = None
 _GLOBAL_SLOT_HANDLE = None
@@ -53,8 +53,8 @@ def set_global_variables(global_args=None, debug=False):
     _set_debug(debug)
     set_global_args(global_args)
     _set_timers()
-    multi_inst_args = getattr(get_global_args(), "multi_inst")
-    if multi_inst_args is not None and multi_inst_args.inst_id is not None:
+    multi_inst_args = get_global_args().multi_inst
+    if multi_inst_args.inst_id is not None:
         _set_instance_id(multi_inst_args.inst_id)
 
 
@@ -265,7 +265,7 @@ def resolve_full_default_args(args):
             args.infer.use_cuda_graph = False
         elif args.infer.attn_type == "ref":
             args.infer.use_cuda_graph = False
-        elif args.infer.op_impl is not None and args.infer.op_impl == "cpu":
+        elif args.infer.op_impl == "cpu":
             args.infer.use_cuda_graph = False
         elif (
             args.models is not None
@@ -349,32 +349,6 @@ def set_slot_handle(max_batch_size, pp_size):
     _GLOBAL_SLOT_HANDLE = SlotHandle(max_batch_size, pp_size)
 
 
-def _set_tensorboard_writer(args):
-    """Set tensorboard writer."""
-    global _GLOBAL_TENSORBOARD_WRITER
-    _ensure_var_is_not_initialized(_GLOBAL_TENSORBOARD_WRITER, "tensorboard writer")
-
-    if (
-        hasattr(args, "tensorboard_dir")
-        and args.tensorboard_dir
-        and args.rank == (args.world_size - 1)
-    ):
-        try:
-            from torch.utils.tensorboard import SummaryWriter
-
-            logger.info("> setting tensorboard ...")
-            _GLOBAL_TENSORBOARD_WRITER = SummaryWriter(
-                log_dir=args.tensorboard_dir, max_queue=args.tensorboard_queue_size
-            )
-        except ModuleNotFoundError:
-            logger.warning(
-                "TensorBoard writing requested but is not "
-                "available (are you using PyTorch 1.1.0 or later?), "
-                "no TensorBoard logs will be written.",
-                flush=True,
-            )
-
-
 @functools.cache
 def get_multi_inst_config(inst_id: int) -> Any:
     """Return the resolved effective config for one multi-instance."""
@@ -382,7 +356,9 @@ def get_multi_inst_config(inst_id: int) -> Any:
     cfg = apply_multi_inst_override(
         copy.deepcopy(_RAW_GLOBAL_ARGS), override_inst_id=inst_id
     )
-    return resolve_default_args(StaticConfig(cfg))
+    args = resolve_default_args(StaticConfig(cfg))
+    check_config_types(args)
+    return args
 
 
 @functools.cache
@@ -390,12 +366,11 @@ def get_multi_inst_ids_by_role(role: str) -> list[int]:
     """Return global instance IDs whose effective config has the given role."""
     _ensure_var_is_initialized(_RAW_GLOBAL_ARGS, "global args")
     base_cfg = _RAW_GLOBAL_ARGS
-    base_multi_inst = getattr(base_cfg, "multi_inst", None)
+    base_multi_inst = base_cfg.multi_inst
     role_ids = []
-    for inst_id in range(int(getattr(base_multi_inst, "n_insts", 1))):
+    for inst_id in range(int(base_multi_inst.n_insts)):
         cfg = apply_multi_inst_override(base_cfg, override_inst_id=inst_id)
-        multi_inst = getattr(cfg, "multi_inst", None)
-        if getattr(multi_inst, "role", "prefill_and_decode") == role:
+        if cfg.multi_inst.role == role:
             role_ids.append(inst_id)
     return role_ids
 
@@ -405,18 +380,9 @@ def _get_effective_multi_inst_roles() -> tuple[str, ...]:
     """Return effective roles for all configured instances."""
     _ensure_var_is_initialized(_RAW_GLOBAL_ARGS, "global args")
     base_cfg = _RAW_GLOBAL_ARGS
-    base_multi_inst = getattr(base_cfg, "multi_inst", None)
     return tuple(
-        getattr(
-            getattr(
-                apply_multi_inst_override(base_cfg, override_inst_id=inst_id),
-                "multi_inst",
-                None,
-            ),
-            "role",
-            "prefill_and_decode",
-        )
-        for inst_id in range(int(getattr(base_multi_inst, "n_insts", 1)))
+        apply_multi_inst_override(base_cfg, override_inst_id=inst_id).multi_inst.role
+        for inst_id in range(int(base_cfg.multi_inst.n_insts))
     )
 
 
@@ -480,13 +446,12 @@ def set_global_args(raw_args, need_ensure=True, need_preprocess=True):
         # Keep the original rules for each instance. Apply model overrides
         # before normalizing the rules and validating the KV-cache configuration.
         args = copy.deepcopy(raw_args)
-        if (multi_inst := getattr(args, "multi_inst", None)) and getattr(
-            multi_inst, "inst_id", None
-        ) is not None:
+        if args.multi_inst.inst_id is not None:
             args = apply_multi_inst_override(args)
         set_quant_variables(args)
         set_backend_variables(args)
         args = resolve_full_default_args(StaticConfig(args))
+    check_config_types(args)
     _GLOBAL_ARGS = args
 
 

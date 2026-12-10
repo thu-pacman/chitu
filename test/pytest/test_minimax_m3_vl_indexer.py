@@ -66,6 +66,10 @@ def _make_args(*, cache_type="skew"):
                 "num_blocks": 8,
                 "prefill_chunk_size": None,
                 "use_cuda_graph": False,
+                "dcp_size": 1,
+                "process_group_timeout_seconds": None,
+                "minimax_sparse_decode_backend": "remap",
+                "minimax_sparse_prefill_backend": "auto",
             },
         }
     )

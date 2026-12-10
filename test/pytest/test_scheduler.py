@@ -31,12 +31,18 @@ def test_prefix_cache_probe_does_not_fill_single_slot_scheduler():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -83,12 +89,18 @@ def test_chunked_prefill():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 32768,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -169,6 +181,7 @@ def test_chunked_prefill_skew():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 32768,
                     "max_batch_size": 256,
                     "op_impl": "torch",
@@ -177,7 +190,12 @@ def test_chunked_prefill_skew():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -270,12 +288,18 @@ def test_priority_prefill_first():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -369,6 +393,7 @@ def test_priority_prefill_first_skew():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -377,7 +402,12 @@ def test_priority_prefill_first_skew():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -472,12 +502,18 @@ def test_priority_fcfs():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -567,6 +603,7 @@ def test_priority_fcfs_skew():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -575,7 +612,12 @@ def test_priority_fcfs_skew():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -669,12 +711,18 @@ def test_priority_request_preset_over_prefill_first():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -772,6 +820,7 @@ def test_priority_request_preset_over_prefill_first_skew():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -780,7 +829,12 @@ def test_priority_request_preset_over_prefill_first_skew():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -875,12 +929,18 @@ def test_max_running_tasks():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -951,12 +1011,18 @@ def test_single_prompt_seq_bigger_than_scheduler_capacity():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1010,12 +1076,18 @@ def test_single_decode_prompt_seq_bigger_than_kvcache_capacity():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024000,  # Larger than kv_cache capacity
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1084,12 +1156,18 @@ def test_evict_task():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 5123,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1211,13 +1289,19 @@ def test_scheduler_group():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "pp_size": 2,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1357,6 +1441,7 @@ def test_slot_group_skew():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "max_batch_size": 8,
                     "op_impl": "torch",
@@ -1365,7 +1450,12 @@ def test_slot_group_skew():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1503,6 +1593,7 @@ def test_skew_full_slot_group_of_decode_keeps_scheduling():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 4096,
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -1511,7 +1602,12 @@ def test_skew_full_slot_group_of_decode_keeps_scheduling():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1601,6 +1697,7 @@ def test_skew_interleaved_slot_group_keeps_batch_contiguous():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 4096,
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -1609,7 +1706,12 @@ def test_skew_interleaved_slot_group_keeps_batch_contiguous():
                     "dp_size": 1,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1697,12 +1799,18 @@ def test_pp_chunked_prefill():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1797,13 +1905,19 @@ def test_auto_current_group_decode_limit_distributes_requests_across_pp_groups()
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 1024,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "pp_size": 4,
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1868,12 +1982,18 @@ def test_prepare_prefill_metadata_multi_cache_managers():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -1957,12 +2077,18 @@ def test_check_prefill_capacity_requires_all_cache_managers():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2015,12 +2141,18 @@ def test_check_prefill_capacity_exceeds_physical_blocks():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2057,12 +2189,18 @@ def test_check_decode_capacity_requires_all_cache_managers():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2146,12 +2284,18 @@ def test_schedule_prefill_tasks_eviction_breaks_deadlock():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 4096,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2227,12 +2371,18 @@ def test_prefill_capacity_reserves_for_inflight_prefill():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 4096,
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2316,12 +2466,18 @@ def test_scheduler_rejects_ttft_expired_prefill_candidates(monkeypatch):
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "op_impl": "torch",
                     "cache_type": "paged",
                     "schedule_overlap": True,
                     "mtp_size": 1,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,
@@ -2385,6 +2541,7 @@ def _build_linear_prefix_cache_scheduler():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "op_impl": "torch",
                     "cache_type": "paged",
@@ -2393,7 +2550,12 @@ def _build_linear_prefix_cache_scheduler():
                     "prefill_chunk_size": _CHUNK,
                     "dp_size": 1,
                     "enable_prefix_caching": True,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,

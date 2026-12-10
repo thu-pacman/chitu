@@ -10,7 +10,13 @@ from chitu.global_vars import set_global_args
 
 def _init_global_args():
     set_global_args(
-        OmegaConf.create({"infer": {}, "models": {"weight_act_quant": {"rules": []}}}),
+        OmegaConf.create(
+            {
+                # `None` selects torch.distributed's default timeout.
+                "infer": {"process_group_timeout_seconds": None},
+                "models": {"weight_act_quant": {"rules": []}},
+            }
+        ),
         need_ensure=False,
         need_preprocess=False,
     )

@@ -391,7 +391,6 @@ multi_inst:
       decode_wait_timeout_s: 300.0     # Decode 等待 KV 传输完成的超时
       decode_resend_interval_s: 0.5    # Decode 重发 DecodePrepare 间隔
       decode_poll_interval_s: 0.05     # Decode 轮询 KV 状态间隔
-      queue_max_pending: 32            # 队列最大 pending 数
       queue_log_interval_s: 1.0        # 队列背压日志间隔
       decode_prealloc_max_pending: null # prealloc 并发上限
       decode_prealloc_token_budget: 0  # prealloc token 预算

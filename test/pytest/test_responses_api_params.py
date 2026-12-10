@@ -5,6 +5,9 @@
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 from pydantic import ValidationError
 
 import chitu.serve.responses_api as responses_api
@@ -20,10 +23,10 @@ from chitu.serve.responses_api import (
 
 
 def _patch_model_name(monkeypatch, name):
-    monkeypatch.setattr(
-        responses_api,
-        "get_global_args",
-        lambda: SimpleNamespace(models=SimpleNamespace(name=name)),
+    set_global_args(
+        OmegaConf.create({"models": {"name": name}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
 
 

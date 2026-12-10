@@ -82,7 +82,7 @@ def _set_global_config(*, n_kv_heads=4, n_layers=None, tp_size=1):
             "n_insts": 2,
             "inst_id": 0,
             "pd_disaggregation": {"kv_transfer": {}},
-            "router": {"host": "127.0.0.1"},
+            "router": {"is_router": False},
         },
     }
     if n_layers is not None:

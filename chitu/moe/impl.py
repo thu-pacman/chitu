@@ -160,7 +160,7 @@ def init_moe_impl(args) -> None:
             raise ValueError(
                 "n_layers or num_hidden_layers must be specified in model args"
             )
-        if int(getattr(args.infer, "mtp_size", 1)) > 1:
+        if int(args.infer.mtp_size) > 1:
             n_layers += 1
 
         # CP→DP mapping: when pcp_size > 1, MoE treats the CP domain as DP domain.
@@ -222,18 +222,18 @@ def init_moe_impl(args) -> None:
         if (
             dp_etp_layout_candidate
             and is_hygon()
-            and getattr(args, "float_16bit_variant", None) == "bfloat16"
-            and int(getattr(args.infer, "mtp_size", 1)) == 1
+            and args.float_16bit_variant == "bfloat16"
+            and int(args.infer.mtp_size) == 1
         ):
-            scheduler = getattr(args, "scheduler", None)
-            pp_config = getattr(scheduler, "pp_config", None)
-            decode_limit = getattr(pp_config, "pp_micro_batch_size_decode", "max")
+            scheduler = args.scheduler
+            pp_config = scheduler.pp_config
+            decode_limit = pp_config.pp_micro_batch_size_decode
             dp_etp_global_capacity = _compute_dp_etp_global_capacity(
                 args.infer.max_batch_size,
                 args.infer.dp_size,
                 args.infer.pp_size,
                 decode_limit,
-                getattr(args.infer, "cache_type", None),
+                args.infer.cache_type,
             )
             hidden_dim = getattr(args.models, "dim", None) or getattr(
                 args.models, "hidden_size", None

@@ -21,7 +21,7 @@ def set_default_global_args(gpu_memory_refresh_interval_s=1.0):
                 "infer": {"mtp_size": 1},
                 "metrics": {
                     "gpu_memory_refresh_interval_s": gpu_memory_refresh_interval_s,
-                    "prometheus_scrape_interval": 1.0,
+                    "prometheus_scrape_interval": 1,
                 },
             }
         ),
@@ -162,7 +162,7 @@ def collector_endpoint_setup(monkeypatch):
     args = OmegaConf.create(
         {"infer": {"mtp_size": 1}, "boot": {"restart_instance_id": 4}}
     )
-    monkeypatch.setattr(pc, "get_global_args", lambda: args)
+    set_global_args(args, need_ensure=False, need_preprocess=False)
     monkeypatch.setattr(Backend, "cache_dict", None)
     monkeypatch.setattr(pc, "get_local_ip", lambda: "10.0.0.4")
     find_endpoint = Mock(return_value=None)

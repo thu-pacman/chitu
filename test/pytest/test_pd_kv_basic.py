@@ -76,7 +76,7 @@ def _set_global_config():
             "pd_disaggregation": {
                 "kv_transfer": {},
             },
-            "router": {"host": "127.0.0.1"},
+            "router": {"is_router": False},
         },
     }
     set_global_args(OmegaConf.create(cfg), need_ensure=False, need_preprocess=False)

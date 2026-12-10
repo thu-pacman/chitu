@@ -97,9 +97,7 @@ class KVManagerBase:
         # than in one subclass. This is `transfer_grace_timeout`, a different key
         # from `transfer_timeout`: the former is the extra wait after the
         # teardown trigger, the latter is the transfer budget itself.
-        self._release_defer_s = float(
-            getattr(self._kv_cfg, "transfer_grace_timeout", 0.0) or 60.0
-        )
+        self._release_defer_s = float(self._kv_cfg.transfer_grace_timeout or 60.0)
 
         # transfer engine
         ib_device = detect_ib_devices()

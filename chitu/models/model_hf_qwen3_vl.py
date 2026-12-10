@@ -156,7 +156,7 @@ class Qwen3VLVisionAttention(Qwen25VisionAttention):
         super().__init__(
             dim=int(config.hidden_size),
             num_heads=int(config.num_heads),
-            op_impl=str(getattr(get_global_args().infer, "op_impl", "torch")),
+            op_impl=str(get_global_args().infer.op_impl),
             checkpoint_prefix=checkpoint_prefix,
             has_bias=True,
         )

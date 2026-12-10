@@ -304,8 +304,8 @@ def resolve_default_args(args):
     if args.infer.embed_tokens_lm_head_tp_size == "auto":
         args.infer.embed_tokens_lm_head_tp_size = args.infer.tp_size
     else:
-        assert (
-            args.infer.embed_tokens_lm_head_tp_size.isdigit()
+        assert isinstance(
+            args.infer.embed_tokens_lm_head_tp_size, int
         ), "embed_tokens_lm_head_tp_size must be auto or an integer"
 
     if args.infer.mla_absorb == "auto":

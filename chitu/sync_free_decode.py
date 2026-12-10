@@ -47,10 +47,9 @@ _STEP_ATTR = "sync_free_step"
 
 
 def is_sync_free_decode_enabled() -> bool:
-    """``infer.sync_free_decode``, default False. Read through ``getattr`` so an infer
-    config that predates the field still works."""
-    infer = getattr(get_global_args(), "infer", None)
-    return bool(getattr(infer, "sync_free_decode", False))
+    """``infer.sync_free_decode``, default False."""
+    infer = get_global_args().infer
+    return bool(infer.sync_free_decode)
 
 
 def device_path_layout_supported() -> bool:
@@ -72,10 +71,8 @@ def device_path_layout_supported() -> bool:
 
     Any ``tp`` / ``dp`` is covered. Unsupported layouts use the base executor queue.
     """
-    infer = getattr(get_global_args(), "infer", None)
-    if infer is None:
-        return False
-    if int(getattr(infer, "pcp_size", 1)) != 1:
+    infer = get_global_args().infer
+    if int(infer.pcp_size) != 1:
         return False
     if is_pd_prefill_only():
         return False
@@ -84,9 +81,7 @@ def device_path_layout_supported() -> bool:
     try:
         probe = torch.empty(
             0,
-            device=torch.device(
-                "cpu" if getattr(infer, "op_impl", None) == "cpu" else "cuda"
-            ),
+            device=torch.device("cpu" if infer.op_impl == "cpu" else "cuda"),
         )
     except Exception:
         return False

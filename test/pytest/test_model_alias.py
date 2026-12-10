@@ -1,10 +1,11 @@
 import asyncio
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from omegaconf import OmegaConf
 
+from chitu.global_vars import set_global_args
 from chitu.serve import api_app, anthropic_api, openai_api
 import chitu.serve.common as serve_common
 from chitu.serve.model_names import resolve_model_name, available_model_names
@@ -13,11 +14,27 @@ from test_api_server_openai import create_client
 
 
 def args(alias="alias"):
-    return SimpleNamespace(
-        models=SimpleNamespace(name="internal-model"),
-        serve=SimpleNamespace(model_alias=alias),
-        infer=SimpleNamespace(max_concurrent_requests=None),
+    """Install the configuration used by these tests and return it."""
+    cfg = OmegaConf.create(
+        {
+            "models": {"name": "internal-model"},
+            "serve": {
+                "model_alias": alias,
+                "api_keys": [],
+                "validate_api_key": False,
+                "default_max_new_tokens": 1024,
+            },
+            "infer": {
+                "max_seq_len": 4096,
+                "max_concurrent_requests": None,
+                "max_top_k_samples": 50,
+            },
+            "debug": {"save_trace_dir": None},
+            "multi_inst": {"n_insts": 1, "inst_id": 0, "role": "prefill_and_decode"},
+        }
     )
+    set_global_args(cfg, need_ensure=False, need_preprocess=False)
+    return cfg
 
 
 @pytest.mark.parametrize(
@@ -32,7 +49,6 @@ def test_default_name_and_models_list(monkeypatch, alias, names):
     config = args(alias)
     assert available_model_names(config) == names
     assert resolve_model_name(None, config) == "internal-model"
-    monkeypatch.setattr(api_app, "get_global_args", lambda: config)
     assert [
         model["id"] for model in asyncio.run(api_app.list_models())["data"]
     ] == names
@@ -42,14 +58,13 @@ def test_default_name_and_models_list(monkeypatch, alias, names):
 def test_public_name_and_aliases(monkeypatch, name):
     config = args()
     assert resolve_model_name(name, config) == name
-    monkeypatch.setattr(anthropic_api, "get_global_args", lambda: config)
     assert anthropic_api.resolve_requested_model_or_error(name) == name
 
 
 @pytest.mark.parametrize("name", ["", "missing", "wrong", "public-model"])
 @pytest.mark.parametrize("completion", [False, True])
 def test_openai_rejects_unknown_before_submission(monkeypatch, name, completion):
-    monkeypatch.setattr(openai_api, "get_global_args", args)
+    args()
     request = (
         openai_api.CompletionsRequest(prompt="hi", model=name)
         if completion
@@ -76,7 +91,7 @@ def test_openai_response_uses_resolved_name(
     monkeypatch, completion, stream, name, expected
 ):
     client = create_client(monkeypatch)
-    monkeypatch.setattr(openai_api, "get_global_args", args)
+    args()
     monkeypatch.setattr(openai_api, "set_min_batch_size", lambda _: None)
 
     async def submit(_):
@@ -108,7 +123,7 @@ def test_openai_response_uses_resolved_name(
 def test_other_apis_reject_unavailable_name(monkeypatch, api):
     from chitu.serve import responses_api
 
-    monkeypatch.setattr(anthropic_api, "get_global_args", args)
+    args()
     if api == "responses":
         request = responses_api.ResponsesCreateRequest(model="missing", input="hi")
         response = asyncio.run(

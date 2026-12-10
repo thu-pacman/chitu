@@ -7,12 +7,11 @@ Unit test: verify that the marlin int4 MoE groupgemm (moe_wna16_marlin_gemm)
 produces the same output as the per-expert iterative path.
 """
 
-from types import SimpleNamespace
-
 import pytest
 import torch
+from omegaconf import OmegaConf
 
-import chitu.ops.activation as activation_ops
+from chitu.global_vars import set_global_args
 import chitu.quantization.blockint4 as blockint4
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization import (
@@ -211,8 +210,11 @@ def test_ep_unrouted_rows_are_zero(monkeypatch, merge_gate_up, group_size):
 
     torch.manual_seed(42)
     torch.set_default_dtype(torch.bfloat16)
-    args = SimpleNamespace(infer=SimpleNamespace(op_impl="torch"))
-    monkeypatch.setattr(activation_ops, "get_global_args", lambda: args)
+    set_global_args(
+        OmegaConf.create({"infer": {"op_impl": "torch"}}),
+        need_ensure=False,
+        need_preprocess=False,
+    )
     dim, moe_inter_dim, n_experts, topk = 256, 128, 8, 2
     module = _make_experts_module(
         dim,
@@ -257,8 +259,11 @@ def isolated_bf16_torch_state():
 def test_kimi26_deepep_ll_merged_cuda_graph(monkeypatch, isolated_bf16_torch_state):
     """Kimi-2.6's merged Marlin path must accept DeepEP-LL during capture."""
 
-    args = SimpleNamespace(infer=SimpleNamespace(op_impl="torch"))
-    monkeypatch.setattr(activation_ops, "get_global_args", lambda: args)
+    set_global_args(
+        OmegaConf.create({"infer": {"op_impl": "torch"}}),
+        need_ensure=False,
+        need_preprocess=False,
+    )
     dim, moe_inter_dim, n_experts, capacity = 256, 128, 8, 128
     module = _make_experts_module(
         dim,

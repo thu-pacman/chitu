@@ -38,9 +38,7 @@ def _max_prefill_query_len(seq_len_delta) -> int:
 def _resolve_decode_backend() -> MiniMaxSparseDecodeBackend:
     from chitu.global_vars import get_global_args
 
-    backend = str(
-        getattr(get_global_args().infer, "minimax_sparse_decode_backend", "remap")
-    )
+    backend = str(get_global_args().infer.minimax_sparse_decode_backend)
     if backend not in ("remap", "triton"):
         raise ValueError(
             f"Unsupported minimax_sparse_decode_backend={backend!r}; "
@@ -59,9 +57,7 @@ def _resolve_prefill_backend_config(
 
     from chitu.global_vars import get_global_args
 
-    backend = str(
-        getattr(get_global_args().infer, "minimax_sparse_prefill_backend", "auto")
-    )
+    backend = str(get_global_args().infer.minimax_sparse_prefill_backend)
     if backend not in ("dense_flash", "triton", "auto"):
         raise ValueError(
             f"Unsupported minimax_sparse_prefill_backend={backend!r}; "

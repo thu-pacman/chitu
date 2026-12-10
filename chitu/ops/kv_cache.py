@@ -574,6 +574,7 @@ def convert_req_index_to_global_ragged_index_triton_impl(
 ) -> torch.Tensor:
     if num_topk_tokens is None:
         num_topk_tokens = token_indices.size(-1)
+    block_n = triton.next_power_of_2(num_topk_tokens) if req_id.numel() >= 256 else 128
     return convert_req_index_to_global_ragged_index_triton(
         req_id,
         position_id,
@@ -582,9 +583,7 @@ def convert_req_index_to_global_ragged_index_triton_impl(
         token_indices,
         causal=causal,
         NUM_TOPK_TOKENS=num_topk_tokens,
-        BLOCK_N=(
-            triton.next_power_of_2(num_topk_tokens) if req_id.numel() >= 256 else 128
-        ),
+        BLOCK_N=block_n,  # pyrefly: ignore[bad-argument-type]
     )
 
 

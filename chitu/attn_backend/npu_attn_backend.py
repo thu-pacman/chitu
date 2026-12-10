@@ -91,7 +91,7 @@ class NpuAttnBackend(RefAttnBackend):
         self.sparse_mla_block_table = None
         if hasattr(self.args.models, "index_topk") and self.args.models.index_topk:
             index_topk = self.args.models.index_topk
-            mtp_size = int(getattr(self.args.infer, "mtp_size", 1))
+            mtp_size = int(self.args.infer.mtp_size)
             n_blocks_per_token = (
                 index_topk + self.sparse_mla_block_size - 1
             ) // self.sparse_mla_block_size

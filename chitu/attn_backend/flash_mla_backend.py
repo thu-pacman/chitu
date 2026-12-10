@@ -160,7 +160,7 @@ class FlashMLABackend(TritonAttnBackend):
     ):
         super().__init__(qk_nope_head_dim=qk_nope_head_dim)
 
-        self.mtp_size = getattr(self.args.infer, "mtp_size", 1)
+        self.mtp_size = self.args.infer.mtp_size
         self.kv_heads = 1
         self.supports_dsv4_mtp_slidingwindow_index_fusion = True
         self._padded_attn_sink_cache: dict[
@@ -251,7 +251,7 @@ class FlashMLABackend(TritonAttnBackend):
                     "fp8_e5m2 KV cache requires "
                     "flash_mla_with_kvcache_fp8_e5m2_dense"
                 )
-            if getattr(self.args.infer, "cache_type", "paged") != "paged":
+            if self.args.infer.cache_type != "paged":
                 raise NotImplementedError("fp8_e5m2 KV cache requires paged cache")
             if self.index_topk is not None:
                 raise NotImplementedError("fp8_e5m2 only supports dense MLA")

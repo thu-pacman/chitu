@@ -9,7 +9,7 @@ import torch
 
 from chitu.static_tensor import StaticTensor
 from chitu.cuda_graph import cuda_graph_safe_cached_property
-from chitu.utils import invalidate_cached_property, create_tensor, resolved_device
+from chitu.utils import invalidate_cached_property, resolved_device
 
 
 @functools.cache
@@ -78,14 +78,9 @@ class BatchedSeqLen:
         self._host_lens_stale = False
         self.device = device
         self.lens_static_tensor_device = StaticTensor(
-            create_tensor(
-                self._lens_list,
-                device=self.device,
-                dtype=torch.int32,
-                sync_free=True,
-            ),
-            max_nelem=max_batch_size,
+            max_nelem=max_batch_size, dtype=torch.int32, device=self.device
         )
+        self.lens_static_tensor_device.set_from_list(self._lens_list)
 
         self.use_prefix_lens_static_tensor = use_prefix_lens_static_tensor
         self._prefix_lens_tensor_device_up_to_date = False
@@ -133,10 +128,10 @@ class BatchedSeqLen:
     def copy_from_list(self, lens_list: list[int]):
         self._lens_list = lens_list
         self._host_lens_stale = False
-        self.lens_static_tensor_device.set(
-            create_tensor(self._lens_list, device=self.device, dtype=torch.int32)
-        )
+        self.lens_static_tensor_device.set_from_list(lens_list)
+        self._invalidate_derived()
 
+    def _invalidate_derived(self) -> None:
         self._prefix_lens_tensor_device_up_to_date = False
         self._position_ids_tensor_device_up_to_date = False
         self._seq_ids_tensor_device_up_to_date = False
@@ -499,11 +494,13 @@ class BatchedSeqLenDelta:
         self.is_decode_stage = False
 
     def copy_from_list(self, old_len_list: list[int], new_len_list: list[int]):
+        delta_len_list = [x - y for x, y in zip(new_len_list, old_len_list)]
         self.old.copy_from_list(old_len_list)
         self.new.copy_from_list(new_len_list)
-        self._delta.copy_from_list(
-            [x - y for x, y in zip(self.new.lens_list, self.old.lens_list)]
-        )
+        self._delta.copy_from_list(delta_len_list)
+        self._finish_copy_from_list()
+
+    def _finish_copy_from_list(self) -> None:
         self.is_classic_decoding = all(x > 0 for x in self.old.lens_list) and all(
             (x + 1 == y for x, y in zip(self.old.lens_list, self.new.lens_list))
         )

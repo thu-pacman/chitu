@@ -39,7 +39,7 @@ def _is_deepseek_v4_flash_mla_backend(attn_backend_type) -> bool:
 def _uses_deepseek_v4_flashmla_packed_cache(args, attn_backend_type) -> bool:
     return (
         _is_deepseek_v4_flash_mla_backend(attn_backend_type)
-        and getattr(args.infer, "cache_type", None) == "paged"
+        and args.infer.cache_type == "paged"
     )
 
 
@@ -194,7 +194,7 @@ def _deepseek_v4_initial_num_blocks(args, block_size: int, cap: int) -> int:
 
 def _deepseek_v4_compress_ratios(args) -> list[int]:
     compress_ratios = [int(ratio) for ratio in args.models.compress_ratios]
-    mtp_size = int(getattr(args.infer, "mtp_size", 1))
+    mtp_size = int(args.infer.mtp_size)
     if mtp_size > 1:
         n_layers = int(args.models.n_layers)
         if len(compress_ratios) <= n_layers:
@@ -276,9 +276,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
                 layer_filter_fn=_layer_filter_for_compress_ratio(args, ratio),
             )
             coff = 1 + int(ratio == 4)
-            pending_rows = coff * ratio + max(
-                int(getattr(args.infer, "mtp_size", 1)) - 1, 0
-            )
+            pending_rows = coff * ratio + max(int(args.infer.mtp_size) - 1, 0)
             request_shape_dict = {
                 "pending_kv_state": (pending_rows, coff * head_dim),
                 "pending_score_state": (pending_rows, coff * head_dim),
@@ -368,7 +366,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
         )
         # The sliding-window ring must hold the model's logical window plus
         # the MTP margin.
-        if int(getattr(args.infer, "mtp_size", 1)) > 1:
+        if int(args.infer.mtp_size) > 1:
             min_sliding_block_size = window_size + int(args.infer.mtp_size)
             if min_sliding_block_size > sliding_block_size:
                 raise ValueError(
@@ -419,9 +417,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
                 layer_filter_fn=_layer_filter_for_compress_ratio(args, ratio),
             )
             coff = 1 + int(ratio == 4)
-            pending_rows = coff * ratio + max(
-                int(getattr(args.infer, "mtp_size", 1)) - 1, 0
-            )
+            pending_rows = coff * ratio + max(int(args.infer.mtp_size) - 1, 0)
             request_shape_dict = {
                 "pending_kv_state": (pending_rows, coff * head_dim),
                 "pending_score_state": (pending_rows, coff * head_dim),

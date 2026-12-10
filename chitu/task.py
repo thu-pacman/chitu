@@ -75,9 +75,7 @@ class SampleParams:
             self.temperature = 1
             self.top_k = 1
         else:
-            max_top_k = max(
-                int(getattr(get_global_args().infer, "max_top_k_samples", 50)), 1
-            )
+            max_top_k = max(int(get_global_args().infer.max_top_k_samples), 1)
             self.top_k = (
                 max_top_k if self.top_k < 0 else max(1, min(self.top_k, max_top_k))
             )
@@ -1574,9 +1572,7 @@ class PackedTasks(PackedTasksBase):
         # metadata
         self.rank = rank
         args = get_global_args()
-        # Use getattr for safe access in test environments where infer config may be incomplete
-        infer_cfg = getattr(args, "infer", None)
-        if getattr(infer_cfg, "op_impl", None) == "cpu":
+        if args.infer.op_impl == "cpu":
             self.rank = "cpu"
         self.task_ids = task_ids
         self.num_tasks = len(task_ids)

@@ -97,7 +97,7 @@ class HunyuanAttnBackend(AttnBackend):
                 "Hunyuan backend requires k and v to use the same kv_cache quant type, "
                 f"but got k={k_quant_type!r}, v={v_quant_type!r}."
             )
-        fp16_variant = getattr(self.args, "float_16bit_variant", None)
+        fp16_variant = self.args.float_16bit_variant
         if k_quant_type is None and fp16_variant != "bfloat16":
             raise NotImplementedError(
                 "Hunyuan bf16 path requires `float_16bit_variant=bfloat16` when kv cache is not fp8."

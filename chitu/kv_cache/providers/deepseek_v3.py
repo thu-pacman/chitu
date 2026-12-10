@@ -35,7 +35,7 @@ def _uses_fp8_pertoken_indexer(models) -> bool:
 
 
 def _deepseek_v3_paged_block_size(args, attn_backend_type, *, cache_name: str):
-    if getattr(args.infer, "mla_absorb", "none") == "none":
+    if args.infer.mla_absorb == "none":
         return None
 
     if attn_backend_type is NpuAttnBackend:
@@ -154,7 +154,7 @@ def deepseek_v3_kv_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     tp = int(args.infer.tp_size)
     ds_fp8_quant = _uses_fp8_pertoken_dsa(args.models)
 
-    mla_absorb = getattr(args.infer, "mla_absorb", "none")
+    mla_absorb = args.infer.mla_absorb
 
     kvargs: dict[str, Any] = {}
 

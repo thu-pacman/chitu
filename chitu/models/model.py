@@ -496,7 +496,7 @@ class Transformer(nn.Module):
         self.pp_end_stage = self.pp_size - 1
 
         # `get_global_args()` can be a Hydra/OmegaConf object; force to plain int for type checkers.
-        self.mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+        self.mtp_size = int(get_global_args().infer.mtp_size)
         self.mtp_tie_word_embeddings = getattr(params, "mtp_tie_word_embeddings", False)
         """ share word embedding between main model and mtp model """
 
@@ -504,7 +504,7 @@ class Transformer(nn.Module):
         self.vocab_size = params.vocab_size
         self.global_n_layers = params.n_layers + (1 if self.mtp_size > 1 else 0)
         self.max_batch_size_per_dp = ceil_div(
-            int(getattr(get_global_args().infer, "max_batch_size", 1)), get_dp_size()
+            int(get_global_args().infer.max_batch_size), get_dp_size()
         )
         if self.pp_size > 1:
             num_layers_of_each_rank = compute_layer_dist_in_pp(self.pp_size)
@@ -553,16 +553,12 @@ class Transformer(nn.Module):
         # Experimental: capture the whole K-1 step MTP draft loop into a single
         # CUDA graph. Requires a supported attention backend; disabled by
         # default.
-        self.mtp_draft_single_graph = bool(
-            getattr(args.infer, "mtp_draft_single_graph", False)
-        )
+        self.mtp_draft_single_graph = bool(args.infer.mtp_draft_single_graph)
         # Candidate width the single-graph draft samples its proposal p' from:
         # a config constant rather than the widest top_k in the running batch,
         # so one callable serves every batch -- a per-batch width would capture
         # its own graph per (batch size, width) pair.
-        self.max_top_k_samples = max(
-            int(getattr(args.infer, "max_top_k_samples", 50)), 1
-        )
+        self.max_top_k_samples = max(int(args.infer.max_top_k_samples), 1)
         self.specialize_embed_tokens_lm_head_parallel = (
             self.tp_size == 1 and self.embed_tokens_lm_head_tp_size > 1
         )
