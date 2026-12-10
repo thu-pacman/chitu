@@ -22,6 +22,9 @@ has_hygon_indexer_topk = (
     and hasattr(chitu_backend, "hygon_indexer_topk")
     and callable(chitu_backend.hygon_indexer_topk)
 )
+has_hygon_sorted_indexer_topk = bool(chitu_backend) and bool(
+    getattr(chitu_backend, "hygon_indexer_topk_supports_sorted", False)
+)
 has_nvidia_indexer_topk = bool(chitu_backend) and callable(
     getattr(chitu_backend, "nvidia_indexer_topk", None)
 )
@@ -196,7 +199,16 @@ def topk_indices_hygon_indexer(
         )
 
     indices = torch.empty((logits.shape[0], k), dtype=out_dtype, device=logits.device)
-    chitu_backend.hygon_indexer_topk(logits, indices, lengths, row_starts)
+    # Current X40 decode stays below 256 rows. Smaller prefill chunks keep the
+    # wrapper sort; target long prefills take the sorted TopK path.
+    indices_sorted = logits.dtype == torch.bfloat16 and logits.shape[0] >= 256
+    if has_hygon_sorted_indexer_topk:
+        chitu_backend.hygon_indexer_topk(
+            logits, indices, lengths, row_starts, indices_sorted=indices_sorted
+        )
+    else:
+        # Older chitu_backend builds do not accept the new keyword.
+        chitu_backend.hygon_indexer_topk(logits, indices, lengths, row_starts)
     return indices
 
 
