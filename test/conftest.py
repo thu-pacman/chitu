@@ -612,6 +612,11 @@ def global_args():
                 "prefill_chunk_size": 128,
                 "use_cuda_graph": False,
                 "enable_prefix_caching": False,
+                # Read on the sampling and request paths that many tests exercise.
+                "max_top_k_samples": 50,
+                "raise_lower_bit_float_to": "float8_e4m3fn",
+                "process_group_timeout_seconds": None,
+                "indexer_logits_chunk_bytes": None,
             },
             "scheduler": {
                 "type": "fcfs",
@@ -625,14 +630,16 @@ def global_args():
             "multi_inst": {
                 "n_insts": 2,
                 "inst_id": 0,
+                "role": "prefill_and_decode",
                 "pd_disaggregation": {
                     "kv_transfer": {
                         "decode_wait_timeout_s": 5.0,
                         "decode_resend_interval_s": 0.2,
+                        "prefill_wait_timeout_s": 600.0,
                     },
                 },
                 "router": {
-                    "host": "127.0.0.1",
+                    "is_router": False,
                 },
             },
         }
@@ -645,8 +652,14 @@ def global_args():
 
 @pytest.fixture(autouse=True)
 def _restore_global_args(global_args):
-    """Reset global args before each test to avoid cross-test pollution."""
-    set_global_args(global_args, need_ensure=False, need_preprocess=False)
+    """Reset global args before each test to avoid cross-test pollution.
+
+    A test that replaced the global args gets the session configuration back. When the global
+    args still are that configuration there is nothing to restore, and re-installing it would
+    only repeat its type check for every test in the suite.
+    """
+    if global_vars.get_global_args(need_ensure=False) is not global_args:
+        set_global_args(global_args, need_ensure=False, need_preprocess=False)
     yield
 
 

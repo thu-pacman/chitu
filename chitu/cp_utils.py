@@ -69,7 +69,7 @@ def get_cp_context() -> CPContext | NoOpCPContext:
         else:
             from chitu.global_vars import get_global_args
 
-            layout = getattr(get_global_args().infer, "pcp_layout", "interleaved")
+            layout = get_global_args().infer.pcp_layout
             _CP_CONTEXT_INSTANCE = create_cp_context(pcp_size, get_pcp_group(), layout)
     return _CP_CONTEXT_INSTANCE
 

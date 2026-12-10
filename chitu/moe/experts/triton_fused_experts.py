@@ -263,11 +263,7 @@ def inter_op_auto_tune(
             )
         else:
             default_config = default_config_fn(*args, **kwargs)
-            if getattr(
-                getattr(get_global_args(), "debug", {}),
-                "disable_inter_op_auto_tune",
-                False,
-            ):
+            if get_global_args().debug.disable_inter_op_auto_tune:
                 config = default_config
                 logger.debug_once(
                     f"Disabled auto-tuning for {name}: use default config={config}"

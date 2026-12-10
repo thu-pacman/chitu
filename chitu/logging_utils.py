@@ -101,14 +101,10 @@ class ChituFormatter(logging.Formatter):
         original_msg = record.getMessage()
 
         record.rank = ""
-        if (args := get_global_args(need_ensure=False)) is not None and hasattr(
-            args, "multi_inst"
-        ):
-            if hasattr(args.multi_inst, "router") and getattr(
-                args.multi_inst.router, "is_router", False
-            ):
+        if (args := get_global_args(need_ensure=False)) is not None:
+            if args.multi_inst.router.is_router:
                 record.rank += maybe_colored_by_idx("[Router]", 0, underline=True)
-            elif hasattr(args.multi_inst, "inst_id"):
+            else:
                 record.rank += maybe_colored_by_idx(
                     f"[Inst {args.multi_inst.inst_id}]",
                     args.multi_inst.inst_id + 1,
@@ -165,15 +161,11 @@ def setup_chitu_logging():
     a later call are reset to NOTSET.
     """
     args = get_global_args(need_ensure=False)
-    logging_cfg = getattr(args, "logging", None) if args is not None else None
-    base_level = (
-        getattr(logging_cfg, "level", "INFO") if logging_cfg is not None else "INFO"
-    )
+    logging_cfg = args.logging if args is not None else None
+    base_level = logging_cfg.level if logging_cfg is not None else "INFO"
     logging.getLogger("chitu").setLevel(str(base_level).upper())
 
-    overrides = (
-        getattr(logging_cfg, "loggers", None) if logging_cfg is not None else None
-    )
+    overrides = logging_cfg.loggers if logging_cfg is not None else None
     configured: Set[str] = set()
     if overrides:
         for name, level in overrides.items():

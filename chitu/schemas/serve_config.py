@@ -89,7 +89,9 @@ class InferConfig(InferConfigLegacy):
     schedule_overlap: bool | str = MISSING
     full_warmup: bool | str = MISSING
     process_group_timeout_seconds: Optional[int | str] = MISSING
-    embed_tokens_lm_head_tp_size: str = MISSING
+    # The number of ranks is `infer.tp_size` when this field is "auto", so the resolved value
+    # is an integer.
+    embed_tokens_lm_head_tp_size: str | int = MISSING
     experts_stats_path: Optional[str] = MISSING
     num_experts_slots: Optional[int] = MISSING
     moe_lb_trigger: int = MISSING
@@ -169,6 +171,8 @@ class KvTransferConfig:
     prepare_backpressure_log_interval_s: float = MISSING
     # Bootstrap poll interval for Prefill waiting for DecodeAllocated, in seconds.
     prefill_bootstrap_poll_interval_s: float = 0.01
+    # Minimum interval between two log lines about the Decode statistics, in seconds.
+    queue_log_interval_s: float = 1.0
 
 
 @dataclass
@@ -247,6 +251,10 @@ class RouterConfig:
     router_balance_rel_threshold: float = MISSING
     router_evict_buffer_size: int = MISSING
     router_local_reservation_timeout_s: float = MISSING
+    # Prefill-token equivalents charged for one request that is past its first token when the
+    # router estimates an instance's load. A decoding request only steals decode step time from
+    # a new prefill, so it counts as this many pending prefill tokens.
+    router_decode_token_equiv: float = 16.0
     launch_timeout: float = MISSING
     # Crash-protocol window: once a process decides it must crash, it has this
     # many seconds to notify the Router / terminate in-flight requests before a

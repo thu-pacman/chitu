@@ -28,6 +28,7 @@ def setup_global_args():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "max_seq_len": 2048,
                     "max_batch_size": 10,
                     "op_impl": "torch",
@@ -39,6 +40,7 @@ def setup_global_args():
                 },
                 "multi_inst": {
                     "n_insts": 2,
+                    "role": "prefill_and_decode",
                     "router": {},
                 },
             }
@@ -357,6 +359,7 @@ class TestPagedKVCacheManager:
             OmegaConf.create(
                 {
                     "infer": {
+                        "max_top_k_samples": 50,
                         "max_seq_len": 2048,
                         "max_batch_size": 10,
                         "op_impl": "torch",

@@ -155,9 +155,7 @@ class PDRequestRouter(RequestRouter):
         self.prefill_schedulers: dict[int, dict] = {}  # local_instance_id -> info
         self.decode_schedulers: dict[int, dict] = {}  # local_instance_id -> info
 
-        self.decode_routing_by_req_len = bool(
-            getattr(self.config, "decode_routing_by_req_len", False)
-        )
+        self.decode_routing_by_req_len = bool(self.config.decode_routing_by_req_len)
 
         self.pd_coordination_service = PDCoordinationService()
         self._parse_pd_scheduler_configs()
@@ -169,7 +167,7 @@ class PDRequestRouter(RequestRouter):
         self._pd_shutdown_started = False
 
         # Keep P/D stats in separate policy instances so local_instance_id spaces can overlap.
-        routing_algorithm = getattr(self.config, "routing_algorithm", "")
+        routing_algorithm = self.config.routing_algorithm
         if routing_algorithm == "prefix_cache_aware":
             self.prefill_policy = PrefixCacheAwarePolicy(self.config)
         elif routing_algorithm in ("round_robin", "power_of_two_choices"):
@@ -182,9 +180,7 @@ class PDRequestRouter(RequestRouter):
                 f"(got {routing_algorithm!r})"
             )
 
-        decode_algorithm = getattr(
-            self.config, "routing_algorithm_for_decode", "prefix_cache_aware"
-        )
+        decode_algorithm = self.config.routing_algorithm_for_decode
         if decode_algorithm == "prefix_cache_aware":
             assert get_global_args().infer.enable_prefix_caching, (
                 "multi_inst.router.routing_algorithm_for_decode=prefix_cache_aware "
@@ -1069,7 +1065,7 @@ class PDRequestRouter(RequestRouter):
 
     async def _start_bootstrap_server_if_needed(self):
         """Start Mooncake Bootstrap HTTP server on Router when Mooncake transfer is enabled."""
-        if getattr(self.pd_config, "kv_transfer_backend", "mooncake") == "mooncake":
+        if self.pd_config.kv_transfer_backend == "mooncake":
             # Start only once
             if self.bootstrap_server is None:
                 logger.info("starting mooncake bootstrap server")

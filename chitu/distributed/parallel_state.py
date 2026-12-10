@@ -554,7 +554,7 @@ def initialize_parallel_groups(
     if pcp_size > 1:
         from chitu.global_vars import get_global_args
 
-        layout = getattr(get_global_args().infer, "pcp_layout", "interleaved")
+        layout = get_global_args().infer.pcp_layout
         _set_cp_context(create_cp_context(pcp_size, _PCP_GROUP, layout))
     else:
         _set_cp_context(NoOpCPContext())

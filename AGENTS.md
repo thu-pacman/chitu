@@ -153,6 +153,26 @@ After checking the rules above, if you still think the config is needed, please 
 2. Otherwise, if you are editing a standalone test or installation script, a command line argument is preferred.
 3. Environment variables are last resort, for special cases like options handled before Hydra initialization. If you really need to add an environment variable, please also update the environment variable sections in related documents.
 
+## No additional type checks on variables already have systematic type checks
+
+In order to keep the code clean, if we already have a systematic type check on some variables, no matter static or dynamic, don't check it again with ad-hoc code. If the existing systematic check is wrong, fix it instead of adding ad-hoc code.
+
+Please especially note that most global configurations in this repo already have systematic type check against the type definition in `chitu/schemas/serve_config.py`.
+
+Bad example 1:
+
+```
+x: int  # <- If this is already statically checked
+if isinstance(x, int):  # <- Then don't check it again
+```
+
+Bad example 2:
+
+```
+ensure_int(x)  # <- If this is already dynamically checked
+if isinstance(x, int):  # <- Then don't check it again
+```
+
 ## Always leave a TODO comment for temporary workarounds
 
 Future developers often imitate the current code. If the code you write is only a temporary workaround but you think it's not a good design, you won't want future developers to follow its pattern, so leave a comment.

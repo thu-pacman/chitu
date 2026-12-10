@@ -238,16 +238,7 @@ class PDInstanceRequestManager:
         # Queue config
         pd_cfg = args.multi_inst.pd_disaggregation
         self._kv_cfg = pd_cfg.kv_transfer
-        self._queue_max_pending = int(
-            self._kv_cfg.queue_max_pending
-            if hasattr(self._kv_cfg, "queue_max_pending")
-            else args.infer.max_batch_size
-        )
-        self._queue_log_interval_s = float(
-            self._kv_cfg.queue_log_interval_s
-            if hasattr(self._kv_cfg, "queue_log_interval_s")
-            else 1.0
-        )
+        self._queue_log_interval_s = float(self._kv_cfg.queue_log_interval_s)
 
         # Initialize PD components
         self._init_pd_components()
@@ -780,7 +771,7 @@ class PrefillOnlyManager(PDInstanceRequestManager):
         self._bootstrap_timeout_s = float(self._kv_cfg.prefill_wait_timeout_s)
         # 轮询间隔：实测写成 0 就 CPU 卡死了
         self._bootstrap_poll_interval_s = float(
-            getattr(self._kv_cfg, "prefill_bootstrap_poll_interval_s", 0.01)
+            self._kv_cfg.prefill_bootstrap_poll_interval_s
         )
         self._bootstrap_last_poll_ts = 0.0
 
@@ -991,24 +982,24 @@ class DecodeOnlyManager(PDInstanceRequestManager):
         )
 
         # 解耦预分配并发与运行并发
-        prealloc_max = getattr(self._kv_cfg, "decode_prealloc_max_pending", None)
+        prealloc_max = self._kv_cfg.decode_prealloc_max_pending
         if prealloc_max is None or int(prealloc_max) <= 0:
             prealloc_max = int(self.decode_num_tasks)
         self._decode_prealloc_max_pending = int(prealloc_max)
         self._decode_prealloc_poll_interval_s = float(
-            getattr(self._kv_cfg, "decode_prealloc_poll_interval_s", 0.01)
+            self._kv_cfg.decode_prealloc_poll_interval_s
         )
         if self._decode_prealloc_poll_interval_s <= 0:
             self._decode_prealloc_poll_interval_s = 0.01
-        budget = getattr(self._kv_cfg, "decode_prealloc_token_budget", None)
+        budget = self._kv_cfg.decode_prealloc_token_budget
         if budget is None or int(budget) <= 0:
             budget = 0
         self._decode_prealloc_token_budget = int(budget)
-        reserved = getattr(self._kv_cfg, "decode_prealloc_reserved_tokens", 0)
+        reserved = self._kv_cfg.decode_prealloc_reserved_tokens
         if reserved is None or int(reserved) < 0:
             reserved = 0
         self._decode_prealloc_reserved_tokens = int(reserved)
-        run_limit = getattr(self._kv_cfg, "decode_max_running_tasks_per_dp", None)
+        run_limit = self._kv_cfg.decode_max_running_tasks_per_dp
         if run_limit is None or int(run_limit) <= 0:
             run_limit = 0
         self._decode_max_running_tasks_per_dp = int(run_limit)
@@ -1313,9 +1304,7 @@ class DecodeOnlyManager(PDInstanceRequestManager):
             if not prefill_done:
                 if test_inject_exception_prefill_done_missing(self, rid):
                     continue
-                wait_timeout_s = float(
-                    getattr(self._kv_cfg, "decode_wait_timeout_s", 0.0) or 0.0
-                )
+                wait_timeout_s = float(self._kv_cfg.decode_wait_timeout_s or 0.0)
                 if info.check_if_timeout(now, wait_timeout_s, True):
                     logger.warning(
                         "[PD_BOOTSTRAP][decode.timeout] "

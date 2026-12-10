@@ -46,8 +46,8 @@ class ServeConfigRules(Callback):
             if config.multi_inst.inst_id is not None
             else config
         )
-        dcp_size = int(dcp_config.infer.get("dcp_size", 1))
-        tp_size = int(dcp_config.infer.get("tp_size", 1))
+        dcp_size = int(dcp_config.infer.dcp_size)
+        tp_size = int(dcp_config.infer.tp_size)
         if dcp_size < 1 or dcp_size not in {1, tp_size}:
             self._exit_with_error(
                 "dcp_size must be 1 or equal tp_size while Decode CP "
@@ -119,7 +119,7 @@ class ServeConfigRules(Callback):
                 f"op_impl must be one of [torch, muxi_custom_kernel, cpu], got {op_impl}"
             )
 
-        mla_absorb = config.infer.get("mla_absorb", "auto")
+        mla_absorb = config.infer.mla_absorb
         if mla_absorb not in {
             "auto",
             "none",
@@ -144,14 +144,14 @@ class ServeConfigRules(Callback):
                 f"bind_process_to_cpu must be one of [auto, none, one_numa_per_rank numa_near_device], got {bind_process_to_cpu}"
             )
 
-        logging_config = config.get("logging", {}) or {}
-        log_level = logging_config.get("level", "INFO")
+        logging_config = config.logging
+        log_level = logging_config.level
         if not isinstance(log_level, str) or log_level.upper() not in _LOG_LEVELS:
             self._exit_with_error(
                 "logging.level must be one of [NOTSET, DEBUG, INFO, WARNING, "
                 f"ERROR, CRITICAL], got {log_level}"
             )
-        loggers = logging_config.get("loggers", {}) or {}
+        loggers = logging_config.loggers
         if not (isinstance(loggers, dict) or OmegaConf.is_dict(loggers)):
             self._exit_with_error(
                 f"logging.loggers must be a mapping of logger name to level, got {loggers}"
@@ -199,7 +199,7 @@ class ServeConfigRules(Callback):
             return
         # decode 实例整体不做 linear 的 prefix caching（见 builders._linear_checkpoint_interval），
         # 没有 checkpoint 要写，什么实现都能用
-        if getattr(config.multi_inst, "role", None) == "decode":
+        if config.multi_inst.role == "decode":
             return
         impl = config.models.get("linear_attention_impl", "auto")
         if impl == "fla":
@@ -211,7 +211,7 @@ class ServeConfigRules(Callback):
 
     def _check_pcp_layout(self, config: DictConfig) -> None:
         """Validate the token layout selected for prefill context parallelism."""
-        layout = config.infer.get("pcp_layout", "interleaved")
+        layout = config.infer.pcp_layout
         if layout not in {"interleaved", "contiguous"}:
             self._exit_with_error(
                 "infer.pcp_layout must be one of "
@@ -220,7 +220,7 @@ class ServeConfigRules(Callback):
 
     def _check_dense_mla_cp_layout(self, config: DictConfig) -> None:
         """Validate the MLA chunk layout selected for PCP."""
-        layout = config.infer.get("dense_mla_cp_layout", "contiguous")
+        layout = config.infer.dense_mla_cp_layout
         if layout not in {"contiguous", "zigzag"}:
             self._exit_with_error(
                 "infer.dense_mla_cp_layout must be one of "
@@ -241,7 +241,7 @@ class ServeConfigRules(Callback):
         # (chitu/kv_cache/providers/qwen.py).
         linear_attn_model_types = {"hf-qwen3-next", "hf-qwen3-5"}
 
-        interval = config.infer.get("linear_checkpoint_interval", None)
+        interval = config.infer.linear_checkpoint_interval
         model_type = config.models.type
 
         if interval is None:

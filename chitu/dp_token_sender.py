@@ -81,9 +81,7 @@ class DPTokenSender:
         self.socket.setsockopt(zmq.TCP_KEEPALIVE, tcp_keepalive)
 
         # Wait for the router token endpoint of this instance, then connect to it.
-        launch_timeout = getattr(
-            get_global_args().multi_inst.router, "launch_timeout", None
-        )
+        launch_timeout = get_global_args().multi_inst.router.launch_timeout
         ip, port = get_endpoint(
             "router", f"token_port_{self.instance_id}", timeout=launch_timeout
         )

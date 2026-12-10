@@ -31,7 +31,6 @@ from omegaconf import OmegaConf
 
 import chitu.dp_router as dp_router
 import chitu.serve.abort as serve_abort
-import chitu.testing.exception as test_exceptions
 from chitu.distributed.pd_disaggregation.pd_request_router import PDRequestRouter
 from chitu.distributed.pd_disaggregation.pd_scheduler import (
     PDInstanceRequestManager,
@@ -101,7 +100,11 @@ def _set_multi_inst(n_insts: int) -> None:
         OmegaConf.create(
             {
                 "models": {"vocab_size": 128},
-                "infer": {"max_seq_len": 512, "enable_prefix_caching": False},
+                "infer": {
+                    "max_seq_len": 512,
+                    "enable_prefix_caching": False,
+                    "max_top_k_samples": 50,
+                },
                 "multi_inst": {"n_insts": n_insts, "inst_id": 0},
             }
         ),
@@ -115,7 +118,7 @@ def _set_pd_global_args() -> None:
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"enable_prefix_caching": True},
+                "infer": {"enable_prefix_caching": True, "max_top_k_samples": 50},
                 "multi_inst": {
                     "n_insts": 3,
                     "inst_id": None,
@@ -196,7 +199,11 @@ def _build_router(
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"max_seq_len": 8192, "enable_prefix_caching": True},
+                "infer": {
+                    "max_seq_len": 8192,
+                    "enable_prefix_caching": True,
+                    "max_top_k_samples": 50,
+                },
                 "multi_inst": {"n_insts": n_insts},
             }
         ),
@@ -383,12 +390,10 @@ def test_wait_for_requests_drained_honors_stuck_injection(monkeypatch):
     router = _build_router()
     dp_router._request_router = router
     dp_router._token_router = _FakeTokenRouter({})
-    monkeypatch.setattr(
-        test_exceptions,
-        "get_global_args",
-        lambda need_ensure=False: types.SimpleNamespace(
-            test=types.SimpleNamespace(inject_exception="terminate_drain_stuck")
-        ),
+    set_global_args(
+        OmegaConf.create({"test": {"inject_exception": "terminate_drain_stuck"}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
 
     assert asyncio.run(router.wait_for_requests_drained(0.01)) is False

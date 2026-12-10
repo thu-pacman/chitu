@@ -833,7 +833,7 @@ async def prepare_chat_completion(
 
     error = min_batch_size_error(
         request.min_batch_size,
-        getattr(args.infer, "max_concurrent_requests", None),
+        args.infer.max_concurrent_requests,
     )
     if error is not None:
         return _invalid_min_batch_size_error(error)
@@ -1152,7 +1152,7 @@ async def prepare_completion(
         return _request_build_error(e)
     error = min_batch_size_error(
         request.min_batch_size,
-        getattr(args.infer, "max_concurrent_requests", None),
+        args.infer.max_concurrent_requests,
     )
     if error is not None:
         return _invalid_min_batch_size_error(error)

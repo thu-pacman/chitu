@@ -44,7 +44,7 @@ class HybridAttnBackend(AttnBackend):
 
     def _select_backend(self, batch_size: int) -> AttnBackend:
         if self.triton_backend is not None and self.flash_attn_backend is not None:
-            if getattr(self.args.infer, "mtp_size", 1) > 1:
+            if self.args.infer.mtp_size > 1:
                 return self.flash_attn_backend
             if batch_size <= self.batch_threshold:
                 return self.triton_backend

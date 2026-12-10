@@ -7,7 +7,7 @@
 
 def available_model_names(args) -> list[str]:
     loaded = args.models.name
-    alias = getattr(args.serve, "model_alias", None)
+    alias = args.serve.model_alias
     return [loaded, alias] if alias and alias != loaded else [loaded]
 
 

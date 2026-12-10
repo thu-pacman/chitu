@@ -8,6 +8,9 @@ from unittest.mock import Mock, call
 
 import pytest
 import torch
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 
 import chitu.executor as executor_module
 import chitu.moe.impl as moe_impl_module
@@ -292,10 +295,10 @@ def test_dllm_prefill_prepares_actual_rows_once(
     model.dummy_input = torch.empty(0, 1)
     monkeypatch.setattr(Backend, "model", model)
     monkeypatch.setattr(Backend, "cache_dict", model.cache_dict)
-    monkeypatch.setattr(
-        executor_module,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(dllm_block_length=32)),
+    set_global_args(
+        OmegaConf.create({"infer": {"dllm_block_length": 32}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(
         executor_module.PrometheusMetricsCollector, "update_kvcache_usage", lambda: None

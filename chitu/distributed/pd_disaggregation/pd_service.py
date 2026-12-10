@@ -86,7 +86,7 @@ _LIVENESS_HEARTBEAT_INTERVAL_S = 1.0
 
 def _determine_pd_scheduler_id(args, pd_mode: PDSchedulerMode, rank: int) -> int:
     """Return the role-local scheduler ID used by PDRequestRouter."""
-    instance_id = int(getattr(args.multi_inst, "inst_id", rank))
+    instance_id = int(args.multi_inst.inst_id)
     if pd_mode == PDSchedulerMode.PREFILL_ONLY:
         return get_multi_inst_ids_by_role("prefill").index(instance_id)
     if pd_mode == PDSchedulerMode.DECODE_ONLY:
@@ -157,7 +157,7 @@ class PDSchedulerService:
                 "Mixing prefill_and_decode with prefill/decode roles is not supported"
             )
 
-        role = getattr(self.args.multi_inst, "role", "prefill_and_decode")
+        role = self.args.multi_inst.role
         if role == "prefill":
             return PDSchedulerMode.PREFILL_ONLY
         if role == "decode":
@@ -366,9 +366,7 @@ class PDSchedulerService:
         # Get the router stats endpoint from the coordinator, then connect to it.
         # Use the PD launch timeout here because the router publishes this endpoint
         # only after PD scheduler endpoints are discovered.
-        launch_timeout = getattr(
-            get_global_args().multi_inst.router, "launch_timeout", None
-        )
+        launch_timeout = get_global_args().multi_inst.router.launch_timeout
         stats_ip, stats_port = get_endpoint(
             "router", "stats_port", timeout=launch_timeout
         )
@@ -666,7 +664,7 @@ class PDSchedulerService:
                     "is_tp_main_rank=%s is_cp_main_rank=%s",
                     self.pd_mode.value,
                     self.rank,
-                    getattr(self.args.multi_inst, "inst_id", None),
+                    self.args.multi_inst.inst_id,
                     getattr(self.scheduler, "local_instance_id", None),
                     stats.get("local_instance_id"),
                     self.is_tp_main_rank,
@@ -709,7 +707,7 @@ class PDSchedulerService:
             "local_instance_id": self.scheduler.local_instance_id,
             "instance_uuid": self.instance_uuid,
             "pd_mode": self.pd_mode.value,
-            "max_seq_len": getattr(get_global_args().infer, "max_seq_len", None),
+            "max_seq_len": get_global_args().infer.max_seq_len,
             # FIXME: stats from all cache?
             "num_blocks": main_cache.num_blocks,
             # Router hashes cover one logical group of physical pages.

@@ -116,7 +116,7 @@ def should_pretty_log(args=None) -> bool:
     When `args` is omitted or does not define `pretty_log` (e.g. global args
     are not initialized yet during logging setup), fall back to "auto"
     """
-    pretty_log = getattr(args, "pretty_log", "auto") if args else "auto"
+    pretty_log = args.pretty_log if args else "auto"
     if pretty_log is True:
         return True
     elif pretty_log is False:
@@ -195,7 +195,7 @@ def max_alloc_seq_len(max_seq_len: int) -> int:
     batched seq len 缓冲 / dense cache 存储长度）与 RoPE 表长（chitu/backend.py 的
     max_position_embeddings），不为 mtp / 主模型维护两套长度。
     """
-    draft_len = max(0, int(getattr(get_global_args().infer, "mtp_size", 1)) - 1)
+    draft_len = max(0, int(get_global_args().infer.mtp_size) - 1)
     return max_seq_len - 1 + 3 * draft_len
 
 

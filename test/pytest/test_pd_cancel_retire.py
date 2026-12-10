@@ -879,6 +879,7 @@ def test_capacity_kill_keeps_a_task_whose_blocks_are_still_on_the_wire(monkeypat
                     "cache_type": "paged",
                     "op_impl": "torch",
                     "mtp_size": 1,
+                    "max_top_k_samples": 50,
                 }
             }
         ),
@@ -1155,7 +1156,7 @@ def _build_manager_through_init(
     decode_wait_timeout_s: float,
     transfer_timeout: float,
     transfer_grace_timeout: float | None = None,
-    prefill_wait_timeout_s: float | None = None,
+    prefill_wait_timeout_s: float = 600.0,
 ) -> KVManagerPrefill:
     """Run the real ``KVManagerPrefill.__init__`` with the heavy parts stubbed.
 
@@ -1164,18 +1165,19 @@ def _build_manager_through_init(
     thread pool and the cache registration are replaced; the values and the
     asserts they feed are production code.
 
-    ``transfer_timeout`` has no default here because the config schema declares
-    it as ``MISSING``: every real config carries it, so a test that leaves it out
-    would test a config the engine never boots with.
+    ``transfer_timeout`` and ``prefill_wait_timeout_s`` have no default of
+    ``None`` because the config schema declares them as ``MISSING``: every real
+    config carries them, so a test that leaves them out would test a config the
+    engine never boots with. ``prefill_wait_timeout_s`` defaults to the value in
+    ``serve_config.yaml``.
     """
     kv_transfer = {
         "decode_wait_timeout_s": decode_wait_timeout_s,
         "transfer_timeout": transfer_timeout,
+        "prefill_wait_timeout_s": prefill_wait_timeout_s,
     }
     if transfer_grace_timeout is not None:
         kv_transfer["transfer_grace_timeout"] = transfer_grace_timeout
-    if prefill_wait_timeout_s is not None:
-        kv_transfer["prefill_wait_timeout_s"] = prefill_wait_timeout_s
     set_global_args(
         OmegaConf.create(
             {

@@ -45,7 +45,7 @@ from chitu.async_stream import AsyncDataStream
 from chitu.backend import Backend
 from chitu.dp_token_sender import DPAsyncDataStream, DPTokenSender
 from chitu.finish_reason import FinishReason
-from chitu.global_vars import set_global_args
+from chitu.global_vars import get_global_args, set_global_args
 from chitu.output_parser import (
     OutputParser,
     OutputParserParams,
@@ -224,6 +224,24 @@ def new_k3_stream(monkeypatch, *, enable_thinking=True):
     return AsyncDataStream(enable_thinking=enable_thinking)
 
 
+def _set_models_args(models, infer=None):
+    """Replace the `models` section (and merge `infer`) of the current global args.
+
+    The tests that drive the HTTP API first install a complete configuration through
+    `create_client`; the parser tests only need to swap the model configuration, so the rest of
+    the configuration (serve, debug, ...) is kept.
+    """
+    overrides = {"models": models}
+    if infer is not None:
+        overrides["infer"] = infer
+    current = get_global_args(need_ensure=False)
+    if current is None:
+        cfg = OmegaConf.create(overrides)
+    else:
+        cfg = OmegaConf.merge(current, OmegaConf.create(overrides))
+    set_global_args(cfg, need_ensure=False, need_preprocess=False)
+
+
 def _make_parser(
     enable_thinking: bool,
     *,
@@ -251,11 +269,7 @@ def _make_parser(
         models["message_end_delimiter_ids"] = list(message_end)
         models["tool_call_start_delimiter_ids"] = list(tool_start)
         models["tool_call_end_delimiter_ids"] = list(tool_end)
-    set_global_args(
-        OmegaConf.create({"models": models}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args(models, infer={"max_top_k_samples": 50})
     parser = make_output_parser(enable_thinking)
     assert isinstance(parser, OutputParser)
     return parser
@@ -729,11 +743,7 @@ def test_separated_model_requires_every_channel_marker(missing, match):
         "message_end_delimiter_ids": list(_K3_MESSAGE_CLOSE),
     }
     del models[missing]
-    set_global_args(
-        OmegaConf.create({"models": models}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args(models)
     with pytest.raises(AssertionError, match=match):
         make_output_parser(True)
 
@@ -785,11 +795,7 @@ def test_enabled_types_require_reasoning_end_delimiter(rtype):
     a silently broken parser (for K3 the derivation fails too: its tokenizer
     encodes the classic tag string as >2 ordinary tokens)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create({"models": {"reasoning_type": rtype}}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args({"reasoning_type": rtype})
     with pytest.raises(ValueError, match="Invalid reasoning token id"):
         get_output_parser_params(True)
 
@@ -798,17 +804,11 @@ def test_enabled_types_require_reasoning_end_delimiter(rtype):
 def test_invalid_delimiter_config_raises(ids):
     """A configured-but-invalid delimiter list is a config error."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": ids,
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": ids,
+        }
     )
     with pytest.raises(ValueError, match="int token id"):
         get_output_parser_params(True)
@@ -818,17 +818,11 @@ def test_single_int_delimiter_config_accepted():
     """A bare int token id in the model config is the length-1 special case
     of the list form (``id`` means ``[id]``)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": _CLOSE,
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": _CLOSE,
+        }
     )
     params = get_output_parser_params(True)
     assert params.reasoning_end_delimiter_ids == [_CLOSE]
@@ -840,17 +834,11 @@ def test_auto_with_configured_delimiters_resolves_triggered():
     configured ids — not only tokenizer-derived markers — make a model
     reasoning-capable (the Kimi-K2.5 shape)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_start_delimiter_ids": [101],
-                    "reasoning_end_delimiter_ids": [102],
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_start_delimiter_ids": [101],
+            "reasoning_end_delimiter_ids": [102],
+        }
     )
     params = get_output_parser_params(True)
     assert params.enable_reasoning
@@ -865,17 +853,11 @@ def test_config_end_plus_tokenizer_start_is_valid(monkeypatch):
     configured end delimiter combines with a tokenizer-derived start
     marker (the old type-gated resolution rejected this combination)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "triggered",
-                    "reasoning_end_delimiter_ids": [102],
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "triggered",
+            "reasoning_end_delimiter_ids": [102],
+        }
     )
     monkeypatch.setattr(
         output_parser_utils, "get_output_parser_marker_token_ids", lambda: (101, -1)
@@ -889,17 +871,11 @@ def test_config_end_plus_tokenizer_start_is_valid(monkeypatch):
 def test_configured_end_wins_over_tokenizer_end(monkeypatch):
     """Config beats tokenizer derivation per field (no mixing)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "triggered",
-                    "reasoning_end_delimiter_ids": [102],
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "triggered",
+            "reasoning_end_delimiter_ids": [102],
+        }
     )
     monkeypatch.setattr(
         output_parser_utils,
@@ -919,11 +895,7 @@ def test_legacy_rs_re_config_fields_are_ignored(monkeypatch):
     output_parser_utils._output_parser_params_cache.clear()
     output_parser_utils.get_output_parser_marker_token_ids.cache_clear()
     monkeypatch.setattr(Backend, "tokenizer", None)
-    set_global_args(
-        OmegaConf.create({"models": {"rs_token_id": 101, "re_token_id": 102}}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args({"rs_token_id": 101, "re_token_id": 102})
     assert not get_output_parser_params(True).enable_reasoning
 
 
@@ -931,11 +903,7 @@ def test_switchable_disabled_needs_no_delimiter():
     """Switchable + enable_thinking=False disables reasoning before the
     delimiter is ever read (and the parser watches only the ending marker)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create({"models": {"reasoning_type": "switchable"}}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args({"reasoning_type": "switchable"})
     assert get_output_parser_params(False).enable_reasoning is False
 
 
@@ -945,17 +913,11 @@ def test_reasoning_flag_values_follow_the_effective_state():
     it never adds or renames keys. Which kwarg name a template reads is decided
     solely by the serve layer's build_chat_template_kwargs."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
+        }
     )
     # Values follow the request's effective state.
     kwargs = {"thinking": True}
@@ -982,17 +944,11 @@ def test_marker_strings_decoded_from_delimiter_ids(monkeypatch):
     instead of the classic-tag default (the K3 tools+thinking grammar used
     to expect a literal `</think>`)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
+        }
     )
     monkeypatch.setattr(Backend, "tokenizer", K3Tokenizer())
     params = get_output_parser_params(True)
@@ -1007,11 +963,7 @@ def test_marker_strings_classic_roundtrip(monkeypatch):
     round-trips to the same marker strings the defaults carry."""
     output_parser_utils._output_parser_params_cache.clear()
     output_parser_utils.get_output_parser_marker_token_ids.cache_clear()
-    set_global_args(
-        OmegaConf.create({"models": {"reasoning_type": "triggered"}}),
-        need_ensure=False,
-        need_preprocess=False,
-    )
+    _set_models_args({"reasoning_type": "triggered"})
     monkeypatch.setattr(Backend, "tokenizer", GLM53Tokenizer())
     params = get_output_parser_params(True)
     assert params.reasoning_start_token == OutputParserParams.reasoning_start_token
@@ -1022,17 +974,11 @@ def test_marker_strings_fall_back_without_tokenizer(monkeypatch):
     """Unit-test contexts without a tokenizer keep the classic defaults
     (with a warning) instead of failing."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
+        }
     )
     monkeypatch.setattr(Backend, "tokenizer", None)
     params = get_output_parser_params(True)
@@ -1051,17 +997,11 @@ def test_marker_strings_empty_decode_falls_back(monkeypatch):
             return ""
 
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "reasoning_end_delimiter_ids": [163585],
-                }
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "reasoning_end_delimiter_ids": [163585],
+        }
     )
     monkeypatch.setattr(Backend, "tokenizer", StopTokenTokenizer())
     params = get_output_parser_params(True)
@@ -1290,23 +1230,17 @@ def _set_k3_model_args():
     parser would hide the markers and split the channels (making raw-output
     assertions meaningful)."""
     output_parser_utils._output_parser_params_cache.clear()
-    set_global_args(
-        OmegaConf.create(
-            {
-                "models": {
-                    "reasoning_type": "switchable",
-                    "separated_tool_calling": True,
-                    "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
-                    "output_end_delimiter_ids": list(_K3_RESPONSE_CLOSE),
-                    "message_end_delimiter_ids": list(_K3_MESSAGE_CLOSE),
-                    "tool_call_start_delimiter_ids": list(_K3_TOOLS_OPEN),
-                    "tool_call_end_delimiter_ids": list(_K3_TOOLS_CLOSE),
-                },
-                "infer": {"max_seq_len": 4096},
-            }
-        ),
-        need_ensure=False,
-        need_preprocess=False,
+    _set_models_args(
+        {
+            "reasoning_type": "switchable",
+            "separated_tool_calling": True,
+            "reasoning_end_delimiter_ids": list(_K3_REASONING_END),
+            "output_end_delimiter_ids": list(_K3_RESPONSE_CLOSE),
+            "message_end_delimiter_ids": list(_K3_MESSAGE_CLOSE),
+            "tool_call_start_delimiter_ids": list(_K3_TOOLS_OPEN),
+            "tool_call_end_delimiter_ids": list(_K3_TOOLS_CLOSE),
+        },
+        infer={"max_seq_len": 4096, "max_top_k_samples": 50},
     )
 
 
@@ -1472,15 +1406,9 @@ def _post_chat(monkeypatch, req, streaming):
     client = create_client(monkeypatch)
     monkeypatch.setattr(chat, "build_user_request", AsyncMock(return_value=req))
     monkeypatch.setattr(chat, "set_min_batch_size", lambda *args: None)
-    monkeypatch.setattr(
-        chat,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            models=SimpleNamespace(name="GLM-5.3"),
-            serve=SimpleNamespace(model_alias=None),
-            infer=SimpleNamespace(max_concurrent_requests=None),
-        ),
-    )
+    args = get_global_args()
+    args.models.name = "GLM-5.3"
+    args.serve.model_alias = None
 
     async def submit(_req):
         pass
@@ -1652,14 +1580,7 @@ def test_messages_json_empty_signature_can_be_passed_back(monkeypatch):
     monkeypatch.setattr(
         anthropic, "resolve_requested_model_or_error", lambda _: "test-model"
     )
-    monkeypatch.setattr(
-        anthropic,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            infer=SimpleNamespace(max_seq_len=100),
-            debug=SimpleNamespace(save_trace_dir=None),
-        ),
-    )
+    get_global_args().infer.max_seq_len = 100
     monkeypatch.setattr(anthropic.UserRequest, "from_request_params", lambda _: req)
 
     async def submit(_req):
@@ -2061,14 +1982,7 @@ def _post_messages(monkeypatch, req, streaming):
     monkeypatch.setattr(
         anthropic, "resolve_requested_model_or_error", lambda _: "test-model"
     )
-    monkeypatch.setattr(
-        anthropic,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            infer=SimpleNamespace(max_seq_len=100),
-            debug=SimpleNamespace(save_trace_dir=None),
-        ),
-    )
+    get_global_args().infer.max_seq_len = 100
     monkeypatch.setattr(anthropic.UserRequest, "from_request_params", lambda _: req)
 
     async def submit(_req):
@@ -2380,15 +2294,9 @@ def test_reasoning_usage_http_json_and_sse(
     if api == "chat":
         monkeypatch.setattr(chat, "build_user_request", AsyncMock(return_value=req))
         monkeypatch.setattr(chat, "set_min_batch_size", lambda *args: None)
-        monkeypatch.setattr(
-            chat,
-            "get_global_args",
-            lambda: SimpleNamespace(
-                models=SimpleNamespace(name="test-model"),
-                serve=SimpleNamespace(model_alias=None),
-                infer=SimpleNamespace(max_concurrent_requests=None),
-            ),
-        )
+        args = get_global_args()
+        args.models.name = "test-model"
+        args.serve.model_alias = None
         monkeypatch.setattr(serve_common, "submit_request", submit)
         payload = {
             "messages": [{"role": "user", "content": "hi"}],

@@ -45,7 +45,7 @@ class RejectOverloadMiddleware:
                 return
 
             args = get_global_args()
-            max_total = getattr(args.infer, "max_concurrent_requests", None)
+            max_total = args.infer.max_concurrent_requests
             if max_total is not None:
                 current = len(TaskPool.pool) + len(TaskPool.pending_queue)
                 if current >= max_total:

@@ -226,7 +226,7 @@ class TasksDispatcher(ABC):
 
     def _rank_role(self, rank: int) -> str:
         args = get_global_args()
-        inst_id = getattr(getattr(args, "multi_inst", None), "inst_id", 0)
+        inst_id = args.multi_inst.inst_id
         return f"instance_{inst_id}_rank_{rank}"
 
     def _get_ipc_url(self, rank: int, group_name: str, ipc_suffix: str = "") -> str:

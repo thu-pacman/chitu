@@ -306,9 +306,9 @@ class PrometheusMetricsCollector:
             .cartesian_product(get_pcp_group())
             .cartesian_product(get_pp_group())
         )
-        multi_inst = getattr(get_global_args(), "multi_inst", None)
-        inst_id = 0 if multi_inst is None else multi_inst.inst_id
-        inst_role = None if multi_inst is None else getattr(multi_inst, "role", None)
+        multi_inst = get_global_args().multi_inst
+        inst_id = multi_inst.inst_id
+        inst_role = multi_inst.role
         return MetricContext(
             rank=dp_group.global_rank,
             rank_in_dp=tp_pcp_pp_group.rank_in_group,

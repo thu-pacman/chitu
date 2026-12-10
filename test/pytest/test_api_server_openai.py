@@ -5,12 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 
 import chitu.serve.anthropic_api as anthropic_api
 import chitu.serve.api_server as api_server
 import chitu.serve.api_app as api_app
 import chitu.serve.common as serve_common
-import chitu.serve.middleware as serve_middleware
 import chitu.serve.openai_api as openai_api
 import chitu.serve.responses_api as responses_api
 import chitu.task as task
@@ -93,28 +95,30 @@ def create_client(
     n_insts=1,
     max_concurrent_requests=None,
 ):
-    args = SimpleNamespace(
-        infer=SimpleNamespace(
-            max_seq_len=max_seq_len,
-            max_concurrent_requests=max_concurrent_requests,
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {
+                    "max_seq_len": max_seq_len,
+                    "max_concurrent_requests": max_concurrent_requests,
+                    "max_top_k_samples": 50,
+                },
+                "debug": {"save_trace_dir": None},
+                "models": {"name": "test-model"},
+                "serve": {
+                    "api_keys": [],
+                    "validate_api_key": False,
+                    "default_max_new_tokens": 1024,
+                    "model_alias": None,
+                },
+                "multi_inst": {"n_insts": n_insts, "role": "prefill_and_decode"},
+            }
         ),
-        debug=SimpleNamespace(save_trace_dir=None),
-        models=SimpleNamespace(name="test-model"),
-        serve=SimpleNamespace(
-            api_keys=[],
-            validate_api_key=False,
-            default_max_new_tokens=1024,
-        ),
-        multi_inst=SimpleNamespace(n_insts=n_insts),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(api_server.Backend, "formatter", formatter or DummyFormatter())
     monkeypatch.setattr(api_server.Backend, "tokenizer", DummyTokenizer())
-    monkeypatch.setattr(task, "get_global_args", lambda: args)
-    monkeypatch.setattr(openai_api, "get_global_args", lambda: args)
-    monkeypatch.setattr(anthropic_api, "get_global_args", lambda: args)
-    monkeypatch.setattr(responses_api, "get_global_args", lambda: args)
-    monkeypatch.setattr(serve_common, "get_global_args", lambda: args)
-    monkeypatch.setattr(serve_middleware, "get_global_args", lambda: args)
     monkeypatch.setattr(api_app, "get_server_status", lambda: True)
     monkeypatch.setattr(serve_common, "min_batch_size", 1)
     monkeypatch.setattr(

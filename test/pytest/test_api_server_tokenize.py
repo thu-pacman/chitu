@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 from fastapi.testclient import TestClient
 
 import chitu.serve.api_server as api_server
-import chitu.serve.common as serve_common
 import chitu.tool_call.utils as tool_call_utils
 
 
@@ -33,10 +35,10 @@ def create_client():
 def patch_message_tokenize_deps(monkeypatch, formatter):
     monkeypatch.setattr(api_server.Backend, "tokenizer", DummyTokenizer())
     monkeypatch.setattr(api_server.Backend, "formatter", formatter)
-    monkeypatch.setattr(
-        serve_common,
-        "get_global_args",
-        lambda: SimpleNamespace(models=SimpleNamespace(name="Qwen3-32B")),
+    set_global_args(
+        OmegaConf.create({"models": {"name": "Qwen3-32B"}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(
         tool_call_utils,

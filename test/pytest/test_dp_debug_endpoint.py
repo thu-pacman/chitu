@@ -15,6 +15,9 @@ same load, so it is covered here too.
 import asyncio
 from types import SimpleNamespace
 
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 import chitu.serve.api_app as api_app
 from chitu.dp_request_router import SchedulerStats
 
@@ -34,10 +37,10 @@ def _stats(local_instance_id, running, waiting, *, is_alive=True, kv_send_inflig
 
 
 def _patch_debug_sources(monkeypatch, request_router, *, active_requests=0):
-    monkeypatch.setattr(
-        api_app,
-        "get_global_args",
-        lambda: SimpleNamespace(multi_inst=SimpleNamespace(n_insts=2)),
+    set_global_args(
+        OmegaConf.create({"multi_inst": {"n_insts": 2, "role": "prefill_and_decode"}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(api_app, "get_request_router", lambda *a, **kw: request_router)
     monkeypatch.setattr(

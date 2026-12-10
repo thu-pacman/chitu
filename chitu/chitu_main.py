@@ -823,7 +823,7 @@ def _auto_set_num_blocks_after_warmup(args):
         logger.warning(
             f"KV cache token capacity {int(max_tokens)} < max_alloc_seq_len {floor_tokens}: "
             f"insufficient GPU memory to hold a single max-length request "
-            f"(role={getattr(args.multi_inst, 'role', None)}, "
+            f"(role={args.multi_inst.role}, "
             f"target_budget={int(target_budget_bytes)}, baseline={int(baseline_bytes)}). "
             f"Reduce max_seq_len, raise memory_utilization, or add GPUs."
         )
@@ -1326,17 +1326,15 @@ def warmup_engine(args):
     # 避免推理过程中因 m 变化触发 JIT 编译导致延迟波动。
     # DG_WARMUP_MAX_M 若已由外部设置则不覆盖。
     if "DG_WARMUP_MAX_M" not in os.environ and full_warmup:
-        _pcs = getattr(args.infer, "prefill_chunk_size", None)
+        _pcs = args.infer.prefill_chunk_size
         if not (_pcs and isinstance(_pcs, int) and _pcs > 0):
-            _pcs = getattr(args.infer, "max_seq_len", 0) * getattr(
-                args.infer, "max_batch_size", 0
-            )
+            _pcs = args.infer.max_seq_len * args.infer.max_batch_size
         if _pcs and isinstance(_pcs, int) and _pcs > 0:
             # DG_WARMUP_MAX_M bounds the per-rank token count (m) DeepGEMM must
             # warm kernels for. prefill_chunk_size is the GLOBAL budget, so a
             # single rank processes at most _pcs // pcp_size // dp_size tokens.
-            _dp_size = max(getattr(args.infer, "dp_size", 1), 1)
-            _pcp_size = max(getattr(args.infer, "pcp_size", 1), 1)
+            _dp_size = max(args.infer.dp_size, 1)
+            _pcp_size = max(args.infer.pcp_size, 1)
             _warmup_max_m = _pcs // _pcp_size // _dp_size
             os.environ["DG_WARMUP_MAX_M"] = str(_warmup_max_m)
             logger.info(
@@ -1595,15 +1593,9 @@ def _update_tasks_preferred_dp_rank(
         return
 
     # two-layer gate knobs.
-    cache_threshold = float(
-        getattr(args.infer, "dp_prefix_caching_cache_threshold", 0.5)
-    )
-    balance_abs_threshold = float(
-        getattr(args.infer, "dp_prefix_caching_balance_abs_threshold", 4)
-    )
-    balance_rel_threshold = float(
-        getattr(args.infer, "dp_prefix_caching_balance_rel_threshold", 1.5)
-    )
+    cache_threshold = float(args.infer.dp_prefix_caching_cache_threshold)
+    balance_abs_threshold = float(args.infer.dp_prefix_caching_balance_abs_threshold)
+    balance_rel_threshold = float(args.infer.dp_prefix_caching_balance_rel_threshold)
 
     max_load = -math.inf
     task_ids_by_dp = [[] for _ in range(dp_size)]

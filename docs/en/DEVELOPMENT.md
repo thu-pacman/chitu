@@ -823,7 +823,7 @@ First pull the latest code and install it, taking the H20 machine as an example
 TORCH_CUDA_ARCH_LIST=9.0 CHITU_SETUP_JOBS=4 MAX_JOBS=4 pip install --no-build-isolation ".[cpu,flash_mla]"
 ```
 
-Then refer to the startup script below, where `+cpu_layer_num=58` means that the MoE parts of 58 layers are placed on the CPU for calculation, and the number of layers can be appropriately set according to the capacity of the GPU video memory.
+Then refer to the startup script below. The layers whose MoE parts run on the CPU are selected by the model's `backend_config` (see `chitu/config/models/backend_config/`); `DeepSeek-R1-Q4_K_M` uses `cpu-mlp` by default.
 
 ```bash
 torchrun --nproc_per_node 1 \ 
@@ -834,7 +834,6 @@ models.ckpt_dir=<path/to/your/model> \
 models.tokenizer_path=<path/to/your/tokenizer> \
 infer.use_cuda_graph=True \ 
 quant=gguf \ 
-+cpu_layer_num=58\ 
 infer.tp_size=1 \ 
 infer.pp_size=1 \ 
 infer.cache_type=paged \ 

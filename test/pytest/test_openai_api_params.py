@@ -10,6 +10,9 @@ Tests ChatRequest, TokenizeRequest, DetokenizeRequest models.
 import asyncio
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 from pydantic import ValidationError
 
 from chitu.serve.api_server import (
@@ -502,20 +505,18 @@ class TestBuildUserRequestReasoningEffort:
         import chitu.serve.common as serve_common
 
         # build_user_request reads serve.default_max_new_tokens / debug.save_trace_dir
-        monkeypatch.setattr(
-            openai_api,
-            "get_global_args",
-            lambda: SimpleNamespace(
-                infer=SimpleNamespace(max_seq_len=4096),
-                debug=SimpleNamespace(save_trace_dir=None),
-                serve=SimpleNamespace(default_max_new_tokens=1024),
+        set_global_args(
+            OmegaConf.create(
+                {
+                    "infer": {"max_seq_len": 4096, "max_concurrent_requests": None},
+                    "debug": {"save_trace_dir": None},
+                    "serve": {"default_max_new_tokens": 1024},
+                    # build_chat_template_kwargs reads models.name
+                    "models": {"name": "GLM-5.2"},
+                }
             ),
-        )
-        # build_chat_template_kwargs reads models.name
-        monkeypatch.setattr(
-            serve_common,
-            "get_global_args",
-            lambda: SimpleNamespace(models=SimpleNamespace(name="GLM-5.2")),
+            need_ensure=False,
+            need_preprocess=False,
         )
         # Capture the RequestParams instead of constructing a real UserRequest.
         captured = {}
@@ -578,19 +579,18 @@ class TestBuildUserRequestMaxNewTokens:
         import chitu.serve.openai_api as openai_api
         import chitu.serve.common as serve_common
 
-        monkeypatch.setattr(
-            openai_api,
-            "get_global_args",
-            lambda: SimpleNamespace(
-                infer=SimpleNamespace(max_seq_len=4096),
-                debug=SimpleNamespace(save_trace_dir=None),
-                serve=SimpleNamespace(default_max_new_tokens=1024),
+        set_global_args(
+            OmegaConf.create(
+                {
+                    "infer": {"max_seq_len": 4096, "max_concurrent_requests": None},
+                    "debug": {"save_trace_dir": None},
+                    "serve": {"default_max_new_tokens": 1024},
+                    # build_chat_template_kwargs reads models.name
+                    "models": {"name": "GLM-5.2"},
+                }
             ),
-        )
-        monkeypatch.setattr(
-            serve_common,
-            "get_global_args",
-            lambda: SimpleNamespace(models=SimpleNamespace(name="GLM-5.2")),
+            need_ensure=False,
+            need_preprocess=False,
         )
         captured = {}
 

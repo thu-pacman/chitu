@@ -306,8 +306,14 @@ def test_parallel_moe_block(
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
+                "infer": {
+                    "op_impl": "torch",
+                    "npu_fusion_fp4": False,
+                    "process_group_timeout_seconds": None,
+                },
                 "models": {"weight_act_quant": {"rules": []}},
+                # Read when the benchmarked operators choose their implementation.
+                "debug": {"disable_inter_op_auto_tune": False},
             }
         ),
         need_ensure=False,
@@ -824,6 +830,7 @@ def test_parallel_moe_block_blockfp8(
         OmegaConf.create(
             {
                 "infer": {
+                    "process_group_timeout_seconds": None,
                     "op_impl": "torch",
                     "npu_fusion_fp4": False,
                     "raise_lower_bit_float_to": "float8_e4m3fn",
@@ -833,6 +840,7 @@ def test_parallel_moe_block_blockfp8(
                         "rules": [{"regex": r"ffn\.experts", "type": "blockfp8"}]
                     }
                 },
+                "debug": {"disable_inter_op_auto_tune": False},
             }
         ),
         need_ensure=False,
@@ -1387,7 +1395,11 @@ def test_parallel_moe_block_w8a8_per_token_per_channel_dyn(
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
+                "infer": {
+                    "op_impl": "torch",
+                    "npu_fusion_fp4": False,
+                    "process_group_timeout_seconds": None,
+                },
                 "models": {
                     "weight_act_quant": {
                         "rules": [
@@ -1399,6 +1411,7 @@ def test_parallel_moe_block_w8a8_per_token_per_channel_dyn(
                     }
                 },
                 "skip_preprocess": False,
+                "debug": {"disable_inter_op_auto_tune": False},
             }
         ),
         need_ensure=False,
@@ -1900,10 +1913,15 @@ def test_parallel_moe_block_blockint4(
         OmegaConf.create(
             {
                 "skip_preprocess": False,
-                "infer": {"op_impl": "torch", "npu_fusion_fp4": False},
+                "infer": {
+                    "op_impl": "torch",
+                    "npu_fusion_fp4": False,
+                    "process_group_timeout_seconds": None,
+                },
                 "models": {
                     "weight_act_quant": {"rules": [{"regex": "", "type": "blockint4"}]}
                 },
+                "debug": {"disable_inter_op_auto_tune": False},
             }
         ),
         need_ensure=False,

@@ -4,6 +4,9 @@
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
+
+from chitu.global_vars import set_global_args
 import chitu.task as task_module
 from chitu.finish_reason import FinishReason
 from chitu.task import Task, TaskStatus, TaskType, UserRequest
@@ -47,10 +50,10 @@ def make_task(req, monkeypatch, mtp_size=3):
     task.prompt_len = 0
     task._prefix_tokens_base_len = 0
     task.task_type = TaskType.Decode
-    monkeypatch.setattr(
-        task_module,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(max_seq_len=65536)),
+    set_global_args(
+        OmegaConf.create({"infer": {"max_seq_len": 65536}}),
+        need_ensure=False,
+        need_preprocess=False,
     )
     return task
 

@@ -367,6 +367,10 @@ infer:
   etp_size: null
 
   #: Number of Tensor Parallel ranks for embed_tokens and lm_head.
+  #:
+  #: Acceptable values:
+  #: - "auto": Same as `infer.tp_size`.
+  #: - An integer written without quotes, e.g. `2`.
   embed_tokens_lm_head_tp_size: auto
 
   #: Random seed
@@ -816,6 +820,8 @@ multi_inst:
       decode_prealloc_reserved_tokens: 0
       decode_max_running_tasks_per_dp: null
       prepare_backpressure_log_interval_s: 5.0
+      #: Minimum interval between two log lines about the Decode queue statistics, in seconds.
+      queue_log_interval_s: 1.0
 
   #: Per-instance config overrides keyed by instance ID.
   #:
@@ -918,6 +924,11 @@ multi_inst:
     # Release a router-local load reservation if its completion signal does not arrive.
     # Set to 0 to disable expiration.
     router_local_reservation_timeout_s: 600
+
+    #: Prefill-token equivalents charged for one request that is past its first token when the
+    #: router estimates an instance's load. A decoding request only steals decode step time
+    #: from a new prefill, so it counts as this many pending prefill tokens.
+    router_decode_token_equiv: 16.0
 
 #: Configs how chitu is monitored and logged.
 metrics:

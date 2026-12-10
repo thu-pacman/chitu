@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from chitu.global_vars import get_global_args
 
 import chitu.task as task_module
 import chitu.async_stream as stream_module
@@ -192,15 +193,9 @@ def test_chat_chunk_envelope_and_usage(monkeypatch, include_usage, empty):
 def test_chat_http_creation_time_and_model(monkeypatch):
     client = create_client(monkeypatch)
     req = request()
-    monkeypatch.setattr(
-        chat,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            models=SimpleNamespace(name="test-model"),
-            serve=SimpleNamespace(model_alias=None),
-            infer=SimpleNamespace(max_concurrent_requests=None),
-        ),
-    )
+    args = get_global_args()
+    args.models.name = "test-model"
+    args.serve.model_alias = None
     monkeypatch.setattr(chat, "build_user_request", AsyncMock(return_value=req))
     monkeypatch.setattr(chat, "set_min_batch_size", lambda *args: None)
     clock = SimpleNamespace(time=lambda: 100, monotonic=lambda: 100)
@@ -334,14 +329,7 @@ def test_messages_usage_json_and_sse(monkeypatch, cached):
     monkeypatch.setattr(
         anthropic, "resolve_requested_model_or_error", lambda model: "test-model"
     )
-    monkeypatch.setattr(
-        anthropic,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            infer=SimpleNamespace(max_seq_len=100),
-            debug=SimpleNamespace(save_trace_dir=None),
-        ),
-    )
+    get_global_args().infer.max_seq_len = 100
     monkeypatch.setattr(
         anthropic.UserRequest, "from_request_params", lambda *args, **kwargs: req
     )

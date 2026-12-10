@@ -785,7 +785,7 @@ torchrun <torchrun_arguments> test/single_req_test.py infer.tp_size=2 models.ckp
 TORCH_CUDA_ARCH_LIST=9.0 CHITU_SETUP_JOBS=4 MAX_JOBS=4 pip install --no-build-isolation ".[cpu,flash_mla]"
 ```
 
-参考下面的启动脚本，其中`+cpu_layer_num=58`表示将其中58层的MoE部分放在CPU上进行运算，可根据GPU显存的容量适当设定层数。
+参考下面的启动脚本。哪些层的 MoE 部分在 CPU 上运行由模型的 `backend_config` 决定（见 `chitu/config/models/backend_config/`），`DeepSeek-R1-Q4_K_M` 默认使用 `cpu-mlp`。
 
 ```bash
 torchrun --nproc_per_node 1 \
@@ -796,7 +796,6 @@ torchrun --nproc_per_node 1 \
     models.tokenizer_path=<tokenizer路径> \
     infer.use_cuda_graph=True \
     quant=gguf \
-    +cpu_layer_num=58\
     infer.tp_size=1 \
     infer.pp_size=1 \
     infer.cache_type=paged \

@@ -38,14 +38,14 @@ class DSAIndexer:
     @staticmethod
     def start_auto_deciding_chunk_size():
         args = get_global_args()
-        if getattr(args.infer, "indexer_logits_chunk_bytes", None) == "auto":
+        if args.infer.indexer_logits_chunk_bytes == "auto":
             logger.debug("Start auto deciding indexer_logits_chunk_bytes")
             DSAIndexer._auto_deciding_chunk_size = True
 
     @staticmethod
     def stop_auto_deciding_chunk_size():
         args = get_global_args()
-        if getattr(args.infer, "indexer_logits_chunk_bytes", None) == "auto":
+        if args.infer.indexer_logits_chunk_bytes == "auto":
             DSAIndexer._auto_deciding_chunk_size = False
             DSAIndexer._indexer_logits_chunk_bytes = allreduce_min_int(
                 DSAIndexer._chunk_size_candidate
@@ -92,10 +92,10 @@ class DSAIndexer:
         # 可被寻址的最大长度（含 MTP draft / ghost token，见 chitu/utils.max_alloc_seq_len）
         self.static_max_n = max_alloc_seq_len(args.infer.max_seq_len)
         self.index_topk = args.models.get("index_topk", 2048) or 2048
-        chunk_bytes = getattr(args.infer, "indexer_logits_chunk_bytes", None)
+        chunk_bytes = args.infer.indexer_logits_chunk_bytes
         if isinstance(chunk_bytes, int):
             DSAIndexer._indexer_logits_chunk_bytes = chunk_bytes
-        self.mtp_size = getattr(args.infer, "mtp_size", 1)
+        self.mtp_size = args.infer.mtp_size
         self._init_backend(args)
         logger.info(f"Indexer Backend is initialized with impl={self.impl}")
 

@@ -161,7 +161,7 @@ class TritonAttnBackend(RefAttnBackend):
         super().__init__(qk_nope_head_dim=qk_nope_head_dim)
         args = self.args
         assert args is not None  # "not initialized yet" is the only `None` case
-        self.mtp_size = getattr(args.infer, "mtp_size", 1)
+        self.mtp_size = args.infer.mtp_size
 
     @override
     def decode_op_supports_mtp(self) -> bool:

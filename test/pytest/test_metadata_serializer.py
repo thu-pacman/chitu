@@ -66,6 +66,7 @@ def ensure_global_args():
         OmegaConf.create(
             {
                 "infer": {
+                    "max_top_k_samples": 50,
                     "op_impl": "cuda",
                     "tp_size": 1,
                     "pp_size": 1,
@@ -74,7 +75,12 @@ def ensure_global_args():
                     "max_batch_size": 32,
                     "mtp_size": 1,
                     "schedule_overlap": False,
-                }
+                },
+                "multi_inst": {
+                    "n_insts": 1,
+                    "inst_id": 0,
+                    "role": "prefill_and_decode",
+                },
             }
         ),
         need_ensure=False,

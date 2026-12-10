@@ -21,9 +21,7 @@ _torch_group_dedup_dict_host: dict[tuple[tuple[int, ...], ...], list[Any]] = {}
 
 
 def _get_pg_timeout() -> Optional[timedelta]:
-    if (
-        timeout := get_global_args().infer.get("process_group_timeout_seconds", None)
-    ) is not None:
+    if (timeout := get_global_args().infer.process_group_timeout_seconds) is not None:
         return timedelta(seconds=timeout)
     else:
         return None

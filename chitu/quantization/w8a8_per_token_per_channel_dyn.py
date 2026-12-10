@@ -75,7 +75,7 @@ def _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe(
     if not (is_hygon() and hygon_deepgemm):
         return False
     try:
-        ep_size = int(getattr(get_global_args().infer, "ep_size", 1))
+        ep_size = int(get_global_args().infer.ep_size)
     except (TypeError, ValueError):
         ep_size = 1
     return ep_size > 1
@@ -98,7 +98,7 @@ def _use_deepgemm_legacy_marlin_layout(_: dict[str, Any]) -> bool:
             # layout (Marlin2); chaining another layout would silently
             # misinterpret them.
             return False
-        role = getattr(args.multi_inst, "role", "prefill_and_decode")
+        role = args.multi_inst.role
     except Exception:
         return False
     return role == "prefill"
@@ -1555,8 +1555,7 @@ class HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(
         infer_args = get_global_args().infer
         expected_m_per_group = min(
             M,
-            int(infer_args.max_batch_size)
-            * max(1, int(getattr(infer_args, "mtp_size", 1) or 1)),
+            int(infer_args.max_batch_size) * max(1, int(infer_args.mtp_size or 1)),
         )
         # Hygon DeepGEMM W8A8 requires fp32 scale tensors.
         gate_up_scale = self.gate_up_proj_weight_scale

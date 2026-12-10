@@ -110,9 +110,9 @@ def should_use_hopper_mixed_backend(args) -> bool:
     """
     if (
         getattr(args.models, "type", None) != ModelType.DEEPSEEK_V3
-        or getattr(args.infer, "mla_absorb", "none") == "none"
+        or args.infer.mla_absorb == "none"
         or not getattr(args.models, "index_topk", None)
-        or getattr(args.infer, "mtp_size", 1) > 1
+        or args.infer.mtp_size > 1
     ):
         return False
     kv_quant = getattr(args.models, "kv_quant", None)
@@ -127,7 +127,7 @@ def can_use_hunyuan_attn(args) -> bool:
 
     models = getattr(args, "models", args)
     infer = getattr(args, "infer", args)
-    fp16_variant = getattr(args, "float_16bit_variant", None)
+    fp16_variant = args.float_16bit_variant
     kv_quant = getattr(models, "kv_quant", None)
     k_quant_type = kv_cache_quant_type_for_key(kv_quant, "k")
     v_quant_type = kv_cache_quant_type_for_key(kv_quant, "v")
@@ -145,7 +145,7 @@ def can_use_hunyuan_attn(args) -> bool:
         return False
     if k_quant_type is None and fp16_variant != "bfloat16":
         return False
-    cache_type = getattr(infer, "cache_type", None)
+    cache_type = infer.cache_type
     if cache_type != "paged":
         return False
     n_heads = int(models.n_heads)
@@ -156,7 +156,7 @@ def can_use_hunyuan_attn(args) -> bool:
 
 
 def default_paged_block_size_policy(args) -> int:
-    attn_type = getattr(args.infer, "attn_type", None)
+    attn_type = args.infer.attn_type
 
     if attn_type == "npu":
         return 128
@@ -172,7 +172,7 @@ def default_paged_block_size_policy(args) -> int:
     ):
         return 1
 
-    mla_absorb = getattr(args.infer, "mla_absorb", "none")
+    mla_absorb = args.infer.mla_absorb
     if (
         getattr(args.models, "type", None)
         in [ModelType.DEEPSEEK_V3, ModelType.KIMI_K2_5]

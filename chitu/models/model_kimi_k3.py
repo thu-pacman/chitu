@@ -533,9 +533,7 @@ class AttentionKimiK3(AttentionDeepSeekV3):
             raise NotImplementedError(
                 "K3 PCP absorb-kv-only currently supports contiguous PCP layout only"
             )
-        mla_layout = getattr(
-            get_global_args().infer, "dense_mla_cp_layout", "contiguous"
-        )
+        mla_layout = get_global_args().infer.dense_mla_cp_layout
         if mla_layout not in ("contiguous", "zigzag"):
             raise NotImplementedError(
                 "K3 PCP absorb-kv-only requires dense_mla_cp_layout=contiguous or zigzag"
@@ -1431,9 +1429,8 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
                     f"mla_absorb=absorb-kv-only, got {mla_absorb!r}"
                 )
             if (
-                getattr(infer, "pcp_layout", "interleaved") != "contiguous"
-                or getattr(infer, "dense_mla_cp_layout", "contiguous")
-                not in ("contiguous", "zigzag")
+                infer.pcp_layout != "contiguous"
+                or infer.dense_mla_cp_layout not in ("contiguous", "zigzag")
                 or infer.attn_type != "flash_attn"
             ):
                 raise NotImplementedError(

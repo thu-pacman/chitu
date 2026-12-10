@@ -3021,7 +3021,7 @@ class TransformerDeepSeekV4(Transformer):
         op_impl: str,
         **kwargs,
     ):
-        mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+        mtp_size = int(get_global_args().infer.mtp_size)
         if mtp_size > 1:
             if int(getattr(params, "n_mtp_layers", 1)) != 1:
                 raise NotImplementedError("DeepSeek-V4 supports one MTP layer")

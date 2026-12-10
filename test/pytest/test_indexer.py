@@ -7,10 +7,20 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+
+class AttrNamespace(SimpleNamespace):
+    """A model-config stand-in with the `dict.get` interface of `StaticConfig`."""
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from chitu.batched_seq_len import BatchedSeqLenDelta, BatchedSeqLenDeltaView
+from chitu.global_vars import set_global_args
 import chitu.dsa_indexer_backend as dsa_indexer_module
 from chitu.dsa_indexer_backend import DSAIndexer, get_indexer_class
 import chitu.dsa_indexer_backend.base as base_backend
@@ -31,11 +41,6 @@ from chitu.kv_cache.providers.deepseek_v3 import (
 from chitu.ops.quant.blockfp8.index_score import (
     blockfp8_index_score_ragged_q_dense_k_dsv32_torch,
 )
-
-
-class AttrNamespace(SimpleNamespace):
-    def get(self, key, default=None):
-        return getattr(self, key, default)
 
 
 def _indexer_without_runtime_init(impl: str) -> DSAIndexer:
@@ -100,16 +105,18 @@ def test_chunk_size_none_when_budget_unset():
 
 @pytest.mark.parametrize("budget", [1, 8192])
 def test_constructor_applies_explicit_chunk_budget(monkeypatch, budget):
-    args = AttrNamespace(
-        infer=AttrNamespace(
-            indexer_type="torch_bf16",
-            max_seq_len=2049,
-            mtp_size=1,
-            indexer_logits_chunk_bytes=budget,
-        ),
-        models=AttrNamespace(index_topk=2048),
+    args = OmegaConf.create(
+        {
+            "infer": {
+                "indexer_type": "torch_bf16",
+                "max_seq_len": 2049,
+                "mtp_size": 1,
+                "indexer_logits_chunk_bytes": budget,
+            },
+            "models": {"index_topk": 2048},
+        }
     )
-    monkeypatch.setattr(base_backend, "get_global_args", lambda: args)
+    set_global_args(args, need_ensure=False, need_preprocess=False)
     monkeypatch.setattr(DSAIndexer, "_indexer_logits_chunk_bytes", None)
     monkeypatch.setattr(DSAIndexer, "_auto_deciding_chunk_size", False)
     monkeypatch.setattr(
@@ -641,13 +648,19 @@ def test_torch_ragged_index_score_is_query_sliceable():
 def test_backend_factory_preserves_constructor_and_base_type(
     monkeypatch, impl, expected_class, construction
 ):
-    args = AttrNamespace(
-        infer=AttrNamespace(
-            indexer_type=impl, max_seq_len=1 << 20, max_batch_size=8, mtp_size=1
-        ),
-        models=AttrNamespace(index_topk=2048),
+    args = OmegaConf.create(
+        {
+            "infer": {
+                "indexer_logits_chunk_bytes": None,
+                "indexer_type": impl,
+                "max_seq_len": 1 << 20,
+                "max_batch_size": 8,
+                "mtp_size": 1,
+            },
+            "models": {"index_topk": 2048},
+        }
     )
-    monkeypatch.setattr(base_backend, "get_global_args", lambda: args)
+    set_global_args(args, need_ensure=False, need_preprocess=False)
     validated = []
     monkeypatch.setattr(
         dsa_indexer_module,

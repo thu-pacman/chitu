@@ -44,7 +44,7 @@ def build_layer_id_map(
 ) -> GlobalLocalMap:
     pp_size = int(args.infer.pp_size)
 
-    mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+    mtp_size = int(get_global_args().infer.mtp_size)
     total_n_layers = int(args.models.n_layers) + (1 if mtp_size > 1 else 0)
 
     if pp_size > 1:
@@ -122,7 +122,7 @@ def is_reallocable_kv_cache(cache) -> bool:
 def build_layer_id_map_lastlayer(args):
     layer_ids = []
     if get_pp_group().is_last_rank:
-        mtp_size = int(getattr(get_global_args().infer, "mtp_size", 1))
+        mtp_size = int(get_global_args().infer.mtp_size)
         total_n_layers = int(args.models.n_layers) + (1 if mtp_size > 1 else 0)
         layer_ids = [total_n_layers - 1]
     return GlobalLocalMap.from_list(layer_ids)

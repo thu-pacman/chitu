@@ -158,7 +158,12 @@ def set_default_global_args():
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"enable_prefix_caching": True},
+                "infer": {
+                    "max_seq_len": 8192,
+                    "enable_prefix_caching": True,
+                    "mtp_size": 1,
+                    "max_top_k_samples": 50,
+                },
                 "multi_inst": {
                     "n_insts": 3,
                     "inst_id": None,

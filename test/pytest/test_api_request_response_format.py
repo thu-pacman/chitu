@@ -11,6 +11,7 @@ import json
 import msgpack
 import pytest
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 from xgrammar import (
     GrammarCompiler,
@@ -19,12 +20,12 @@ from xgrammar import (
     VocabType,
 )
 
+from chitu.global_vars import set_global_args
 import chitu.output_parser.utils as output_parser_utils
 import chitu.sampling.utils as sampling_utils
 import chitu.serve.api_app as api_app
 import chitu.serve.api_server as api_server
 import chitu.serve.common as serve_common
-import chitu.serve.middleware as serve_middleware
 import chitu.serve.openai_api as openai_api
 import chitu.serve.responses_api as responses_api
 import chitu.task as task
@@ -332,8 +333,19 @@ class DummyTokenizer:
 
 @pytest.fixture
 def mocked_backend(monkeypatch):
-    args = SimpleNamespace(infer=SimpleNamespace(max_seq_len=4096))
-    monkeypatch.setattr(task, "get_global_args", lambda: args)
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {
+                    "max_seq_len": 4096,
+                    "max_top_k_samples": 50,
+                    "op_impl": "torch",
+                }
+            }
+        ),
+        need_ensure=False,
+        need_preprocess=False,
+    )
     monkeypatch.setattr(task.Backend, "formatter", DummyFormatter())
     monkeypatch.setattr(task.Backend, "tokenizer", DummyTokenizer())
     monkeypatch.setattr(
@@ -569,25 +581,31 @@ class StaticStream:
 
 
 def create_chat_client(monkeypatch, captured):
-    args = SimpleNamespace(
-        infer=SimpleNamespace(max_seq_len=4096, max_concurrent_requests=None),
-        debug=SimpleNamespace(save_trace_dir=None),
-        models=SimpleNamespace(name="test-model"),
-        serve=SimpleNamespace(
-            api_keys=[],
-            validate_api_key=False,
-            default_max_new_tokens=1024,
-            # the example body asks for GLM-5.3-FP8-kv; expose it as an alias
-            # so the real resolve_model_name logic stays in play
-            model_alias="GLM-5.3-FP8-kv",
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {
+                    "max_seq_len": 4096,
+                    "max_concurrent_requests": None,
+                    "max_top_k_samples": 50,
+                },
+                "debug": {"save_trace_dir": None},
+                "models": {"name": "test-model"},
+                "serve": {
+                    "api_keys": [],
+                    "validate_api_key": False,
+                    "default_max_new_tokens": 1024,
+                    # the example body asks for GLM-5.3-FP8-kv; expose it as an alias
+                    # so the real resolve_model_name logic stays in play
+                    "model_alias": "GLM-5.3-FP8-kv",
+                },
+            }
         ),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(task.Backend, "formatter", DummyFormatter())
     monkeypatch.setattr(task.Backend, "tokenizer", DummyTokenizer())
-    monkeypatch.setattr(task, "get_global_args", lambda: args)
-    monkeypatch.setattr(openai_api, "get_global_args", lambda: args)
-    monkeypatch.setattr(serve_common, "get_global_args", lambda: args)
-    monkeypatch.setattr(serve_middleware, "get_global_args", lambda: args)
     monkeypatch.setattr(api_app, "get_server_status", lambda: True)
     monkeypatch.setattr(
         task,
@@ -781,29 +799,26 @@ def test_chat_completions_invalid_response_format_is_unprocessable(
 
 
 def create_responses_client(monkeypatch, captured):
-    monkeypatch.setattr(
-        serve_middleware,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(max_concurrent_requests=None)),
-    )
-    monkeypatch.setattr(
-        serve_common,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            serve=SimpleNamespace(api_keys=[], validate_api_key=False),
-            models=SimpleNamespace(name="Qwen3-32B"),
+    set_global_args(
+        OmegaConf.create(
+            {
+                "infer": {
+                    "max_seq_len": 4096,
+                    "max_concurrent_requests": None,
+                    "max_top_k_samples": 50,
+                },
+                "multi_inst": {"n_insts": 1},
+                "debug": {"save_trace_dir": None},
+                "models": {"name": "Qwen3-32B"},
+                "serve": {
+                    "api_keys": [],
+                    "validate_api_key": False,
+                    "default_max_new_tokens": 1024,
+                },
+            }
         ),
-    )
-    monkeypatch.setattr(
-        responses_api,
-        "get_global_args",
-        lambda: SimpleNamespace(
-            multi_inst=SimpleNamespace(n_insts=1),
-            infer=SimpleNamespace(max_seq_len=4096),
-            debug=SimpleNamespace(save_trace_dir=None),
-            models=SimpleNamespace(name="Qwen3-32B"),
-            serve=SimpleNamespace(default_max_new_tokens=1024),
-        ),
+        need_ensure=False,
+        need_preprocess=False,
     )
     monkeypatch.setattr(
         responses_api,
@@ -812,11 +827,6 @@ def create_responses_client(monkeypatch, captured):
     )
     monkeypatch.setattr(task.Backend, "formatter", DummyFormatter())
     monkeypatch.setattr(task.Backend, "tokenizer", DummyTokenizer())
-    monkeypatch.setattr(
-        task,
-        "get_global_args",
-        lambda: SimpleNamespace(infer=SimpleNamespace(max_seq_len=4096)),
-    )
     monkeypatch.setattr(
         task,
         "update_chat_template_kwargs_reasoning",

@@ -77,10 +77,7 @@ class TorchIndexer(DSAIndexer):
         cache_accessor: KVCacheAccessor,
         is_causal: bool = True,
     ):
-        softfp8 = (
-            getattr(get_global_args().infer, "raise_lower_bit_float_to", None)
-            == "bfloat16"
-        )
+        softfp8 = get_global_args().infer.raise_lower_bit_float_to == "bfloat16"
 
         if isinstance(cache_accessor, PagedKVCacheAccessor):
             return blockfp8_index_score_ragged_q_paged_k_dsv32(

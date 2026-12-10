@@ -362,6 +362,9 @@ def test_dsa_indexer_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": max(4, bs),
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -561,6 +564,9 @@ def test_dsa_indexer_paged_kv_bf16(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 4,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -736,6 +742,9 @@ def _triton_bf16_indexer_common_args(max_seq_len, mtp_size, n_heads, head_dim):
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 8,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -1036,6 +1045,10 @@ def test_mla_prefill_ragged_qkvo(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 4,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -1185,6 +1198,10 @@ def test_mla_prefill_ragged_qo_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 4,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -1326,6 +1343,9 @@ def test_flash_mla_fp8_kvcache_dequant_bf16_prefill(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -1588,6 +1608,10 @@ def test_mla_decode_dense_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -1785,6 +1809,10 @@ def test_mla_decode_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -2254,6 +2282,9 @@ def test_csa_hca_prefill_ragged_qkvo(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 1,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -2339,6 +2370,9 @@ def _run_csa_hca_prefill_cache_wrapper(cache_kind, impl, record_benchmark):
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": 2,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -2567,6 +2601,9 @@ def test_csa_hca_prefill_paged_kv_dispatch(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "op_impl": "torch",
                     "use_cuda_graph": False,
@@ -2754,6 +2791,9 @@ def test_csa_hca_decode_dense_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -2903,6 +2943,9 @@ def test_csa_hca_decode_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -3128,6 +3171,9 @@ def test_csa_hca_decode_mtp_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": bs,
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -3345,6 +3391,10 @@ def test_hopper_mixed_decode_paged_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_batch_size": max(bs, 1),
                     "use_cuda_graph": False,
                     "tp_size": 1,
@@ -3484,6 +3534,10 @@ def test_prefill_ragged_qkvo(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "mla_absorb": "none",
                     "max_batch_size": 4,
                     "op_impl": "torch",
@@ -3607,6 +3661,10 @@ def test_decode_dense_kv(
         OmegaConf.create(
             {
                 "infer": {
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "mla_absorb": "none",
                     "op_impl": "torch",
                     "max_batch_size": 4,
@@ -3771,6 +3829,10 @@ def test_decode_paged_kv(
     torch.set_default_dtype(torch.float16)
     global_args = {
         "infer": {
+            "mtp_size": 1,
+            "indexer_logits_chunk_bytes": None,
+            "raise_lower_bit_float_to": "float8_e4m3fn",
+            "process_group_timeout_seconds": None,
             "mla_absorb": "none",
             "op_impl": "torch",
             "max_batch_size": 4,
@@ -3932,6 +3994,10 @@ def test_prefill_ragged_qo_paged_kv(
     torch.set_default_dtype(torch.float16)
     global_args = {
         "infer": {
+            "mtp_size": 1,
+            "indexer_logits_chunk_bytes": None,
+            "raise_lower_bit_float_to": "float8_e4m3fn",
+            "process_group_timeout_seconds": None,
             "mla_absorb": "none",
             "max_batch_size": 4,
             "op_impl": "torch",
@@ -4076,6 +4142,9 @@ def test_reconstruct_prefill_matches_full_kv_attention(chunk_lens):
         OmegaConf.create(
             {
                 "infer": {
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
                     "max_reqs": 1,
                     "max_batch_size": 1,
                     "op_impl": "torch",
@@ -4481,7 +4550,14 @@ def _make_qk_indexer(
     set_global_args(
         OmegaConf.create(
             {
-                "infer": {"max_seq_len": 4096, "op_impl": "torch"},
+                "infer": {
+                    "max_seq_len": 4096,
+                    "op_impl": "torch",
+                    "mtp_size": 1,
+                    "indexer_logits_chunk_bytes": None,
+                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    "process_group_timeout_seconds": None,
+                },
                 "models": {
                     "index_n_heads": n_heads,
                     "index_head_dim": head_dim,
