@@ -173,7 +173,13 @@ def test_warmup_engine_emits_impl_summary_after_auto_set(monkeypatch):
             router=SimpleNamespace(is_router=False),
         ),
         scheduler=SimpleNamespace(type="default"),
-        infer=SimpleNamespace(full_warmup=False, prefill_chunk_size=100),
+        infer=SimpleNamespace(
+            full_warmup=False,
+            prefill_chunk_size=100,
+            max_batch_size=1,
+            dp_size=1,
+            pp_size=1,
+        ),
     )
 
     chitu_main.warmup_engine(args)

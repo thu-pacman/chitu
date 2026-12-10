@@ -501,11 +501,17 @@ infer:
 
   #: Device memory utilization rate for automatic page allocation for paged KV cache.
   #:
-  #: Chitu will try to allocate as many pages as possible, satisfying that
-  #: `kv_cache_mem + weight_mem + estimated_activation_mem <= memory_utilization * total_gpu_mem`,
-  #: where `estimated_activation_mem` is estimated during engine warmup. Since the
-  #: esitimation may not be accurate enough, `memory_utilization` may be needed to be
-  #: tuned.
+  #: Chitu will try to allocate as many pages as possible, satisfying that:
+  #:
+  #: ```
+  #:    kv_cache_mem + weight_mem + estimated_activation_mem + cuda_graph_mem + non_torch_mem
+  #: <= memory_utilization * total_gpu_mem
+  #: ```
+  #:
+  #: `estimated_activation_mem` is the activation memory observed during engine warmup, and
+  #: `cuda_graph_mem` is the memory reserved by CUDA graph private pools captured during engine
+  #: warmup. Since the estimation may not be accurate enough, `memory_utilization` may be needed
+  #: to be tuned.
   #:
   #: Acceptable values: 0.0 to 1.0, e.g., 0.98 means 98% of GPU memory will be used.
   memory_utilization: 0.98 # pls decrease memory_utilization when enable prefix cache

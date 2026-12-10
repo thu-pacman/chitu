@@ -577,7 +577,8 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
         "DeepSeek-V4 KV solve: live=%.2fGB target_budget=%.2fGB "
         "baseline=%.2fGB allowed_group=%.2fGB effective_max_seq_len=%d "
         "batch_effective_max_seq_len=%d num_hot_req=%d targets=%s "
-        "min_targets=%s caps=%s bytes_per_block=%s reserved_peak_gap=%.2fGB",
+        "min_targets=%s caps=%s bytes_per_block=%s graph_pool=%.2fGB "
+        "reserved_peak_gap=%.2fGB",
         float(live_bytes) / 1e9,
         float(target_budget_bytes) / 1e9,
         float(baseline_bytes) / 1e9,
@@ -589,6 +590,7 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
         min_targets,
         {name: info["cap"] for name, info in group_infos.items()},
         {name: info["bytes_per_block"] for name, info in group_infos.items()},
+        float(allocator_debug_bytes["graph_pool_bytes"]) / 1e9,
         float(allocator_debug_bytes["reserved_peak_gap_bytes"]) / 1e9,
     )
 
@@ -729,8 +731,9 @@ def _auto_set_num_blocks_after_warmup(args):
                 scheduler.reset_kvcache_block_threshold()
         logger.warning(
             "skip auto set num blocks after warmup for PD decode role without "
-            "full_warmup; direct warmup only exercises batch_size=1 and seq_len=1, "
-            "so keeping current KV blocks=%s",
+            "full_warmup; direct warmup captures only the largest batch size, and "
+            "CUDA graphs for other batch sizes are captured while serving and may "
+            "grow their private pools, so keeping current KV blocks=%s",
             current_targets,
         )
         return
@@ -1272,6 +1275,26 @@ def _warmup_direct_prefill_token_buckets(args):
         )
 
 
+def _decode_warmup_local_max_bs(args) -> int:
+    """Largest decode batch size a rank runs during warm-up.
+
+    Decode CUDA graphs are captured per batch size, and the largest batch size needs
+    the most activation memory and CUDA graph private pool memory, so warm-up must
+    exercise it.
+    """
+    max_reqs_per_dp = ceil_div(args.infer.max_batch_size, args.infer.dp_size)
+    if args.infer.pp_size > 1:
+        if (
+            args.scheduler.pp_config.pp_micro_batch_size_decode in {"auto", "max"}
+            or get_slot_handle()
+        ):
+            return ceil_div(max_reqs_per_dp, args.infer.pp_size)
+        else:
+            return int(args.scheduler.pp_config.pp_micro_batch_size_decode)
+    else:
+        return max_reqs_per_dp
+
+
 def warmup_engine(args):
     """Three-phase engine warmup: light run → KV resize → full CUDA graph capture.
 
@@ -1344,12 +1367,22 @@ def warmup_engine(args):
                 "[warmup][direct] decode role detected, skipping model.prefill in warmup"
             )
 
+    # Largest decode batch size of the warm-up. Full warm-up runs every batch size
+    # down from it.
+    local_max_bs = _decode_warmup_local_max_bs(args)
+
     if runner == "taskpool":
         _warmup_via_taskpool(args)
     elif runner == "direct":
         _log_skip_prefill()
+        # Warm up the decode role with the largest decode batch size, so that the KV
+        # cache sizing below observes the decode activation and the CUDA graph private
+        # pool of that batch size, and so that the largest decode CUDA graph is
+        # captured before serving. The prefill role keeps batch size 1: its warm-up is
+        # sized by `prefill_seq_len` below instead.
         _warmup_backend_direct(
             args,
+            local_max_bs=local_max_bs if role == "decode" else 1,
             decode_steps=2,
             skip_model_prefill=bool(skip_model_prefill),
             skip_model_decode=bool(skip_model_decode),
@@ -1379,20 +1412,8 @@ def warmup_engine(args):
     #######################################################################################
     # If full_warmup is enabled, run for all possible batch sizes, to ensure the operators
     # are tuned, and to re-capture all CUDA graphs.
-    local_max_bs = 1
     if full_warmup:
         _log_skip_prefill()
-        max_reqs_per_dp = ceil_div(args.infer.max_batch_size, args.infer.dp_size)
-        if args.infer.pp_size > 1:
-            if (
-                args.scheduler.pp_config.pp_micro_batch_size_decode in {"auto", "max"}
-                or get_slot_handle()
-            ):
-                local_max_bs = ceil_div(max_reqs_per_dp, args.infer.pp_size)
-            else:
-                local_max_bs = int(args.scheduler.pp_config.pp_micro_batch_size_decode)
-        else:
-            local_max_bs = max_reqs_per_dp
         _warmup_backend_direct(
             args,
             local_max_bs=local_max_bs,
