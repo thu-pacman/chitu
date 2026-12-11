@@ -251,10 +251,6 @@ class RouterConfig:
     router_balance_rel_threshold: float = MISSING
     router_evict_buffer_size: int = MISSING
     router_local_reservation_timeout_s: float = MISSING
-    # Prefill-token equivalents charged for one request that is past its first token when the
-    # router estimates an instance's load. A decoding request only steals decode step time from
-    # a new prefill, so it counts as this many pending prefill tokens.
-    router_decode_token_equiv: float = 16.0
     launch_timeout: float = MISSING
     # Crash-protocol window: once a process decides it must crash, it has this
     # many seconds to notify the Router / terminate in-flight requests before a

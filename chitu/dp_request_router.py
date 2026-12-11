@@ -257,9 +257,6 @@ class LoadBalancer(RoutePolicy):
         self.round_robin_counters: dict[tuple[int, ...], int] = {}
         self.last_selected_scheduler_id: Optional[int] = None
         self.w_pending_tokens = float(PENDING_TOKENS_WEIGHT)
-        # Prefill-token equivalents charged for one request that is past its first
-        # token, used by the token-denominated queue estimate below.
-        self.decode_token_equiv = float(config.router_decode_token_equiv)
 
         # router maintains its own state to comupte load score
         self.router_reservations: OrderedDict[str, RouterLoadReservation] = (
@@ -404,29 +401,6 @@ class LoadBalancer(RoutePolicy):
             local_instance_id
         ) * self.w_pending_tokens + self._running_requests_for_routing(
             local_instance_id
-        )
-
-    def prefill_queue_tokens(self, local_instance_id: int) -> float:
-        """Prefill work queued ahead of a new request, in prompt tokens.
-
-        ``_load_score`` answers the same question in request units, which is all
-        the pure load-balancing algorithms need. Weighing queueing against cached
-        tokens needs it denominated in tokens instead, because the same queue
-        depth is cheap when it holds short prompts and ruinous when it holds long
-        ones.
-
-        Router-local pending tokens already cover every request that still owes a
-        prefill. Under unified DP a request that has produced its first token
-        keeps its slot in ``router_running_requests`` while its pending tokens
-        drop to zero, so it only steals decode step time from a new prefill, which
-        ``decode_token_equiv`` prices in. Requests still owing a prefill are
-        counted by both terms; at a few tokens each that overlap is noise next to
-        a prompt, and it usefully breaks ties on equal pending tokens.
-        """
-        return (
-            self._pending_tokens_for_routing(local_instance_id)
-            + self._running_requests_for_routing(local_instance_id)
-            * self.decode_token_equiv
         )
 
     def select_scheduler(
