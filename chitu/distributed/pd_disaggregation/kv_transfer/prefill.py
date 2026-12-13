@@ -184,15 +184,15 @@ class KVManagerPrefill(KVManagerBase):
             self.endpoints.decode_allocated.init_remote()
         self.endpoints.rank_transfer_done.init_remote()
 
+        self.register_cache()
+        self._build_static_transfer_plans()
+
         self.endpoints.decode_allocated.launch_recv_thread(self.handle_decode_allocated)
 
         if self.is_ctrl_rank:
             self.endpoints.rank_transfer_done.launch_recv_thread(
                 self.handle_rank_transfer_done
             )
-
-        self.register_cache()
-        self._build_static_transfer_plans()
 
     def get_send_buffers(
         self, req_id: str, info: TaskInfo | None
