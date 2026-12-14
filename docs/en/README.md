@@ -32,7 +32,7 @@ Positioned as an "enterprise-grade large model inference engine", Chitu thorough
 The project team appreciates valuable feedback from users and the open-source community and will continue improving the Chitu inference engine. However, limited by team capacity, we cannot guarantee timely resolution of all issues encountered by users. For professional technical services, please email solution@chitu.ai.
 
 ## Benchmark Data
-Please refer to our self-tested [performance data](/docs/en/PERFORMANCE.md). Results may vary based on your hardware configuration, software versions, and test workloads, with possible fluctuations across multiple tests. Welcome to [share your test results](https://github.com/thu-pacman/chitu/discussions/104).
+Welcome to [share your test results](https://github.com/thu-pacman/chitu/discussions/104). Results may vary based on your hardware configuration, software versions, and test workloads, with possible fluctuations across multiple tests.
 
 ## Installation & Usage
 We recommend using chitu.run for deployment. Please download from the Assets section in [Releases](https://github.com/thu-pacman/chitu/releases).
@@ -43,7 +43,14 @@ Refer to the [Developer Manual](DEVELOPMENT.md) for complete installation instru
 
 Please refer to [Supported Models](/docs/en/SUPPORTED_MODELS.md).
 
+## Roadmap
+
+- [Extremely Low-Latency Inference on Ascend 950DT](./LOW_LATENCY_INFER_ON_950.md).
+- [High-throughput Inference on scaleX40 Supernode Clusters](https://mp.weixin.qq.com/s/NNrm4Jc6ybDdV_o5Lst2lw).
+- [Cost-effective Inference on Hybrid Clusters](https://mp.weixin.qq.com/s/0EYaYTapomicdG_f0jQDJg).
+
 ## Contribution Guidelines
+
 Chitu welcomes all forms of contributions! See [CONTRIBUTING](/docs/en/CONTRIBUTING.md).
 
 ## Discussion
@@ -55,9 +62,6 @@ Apache License v2.0 - see [LICENSE](/LICENSE).
 This repository contains code snippets from other open-source projects, and their license information is annotated in the code with the SPDX format. The associated license information can be found in the `LICENSES/` directory.
 
 This repository contains third-party submodules under other open-source licenses found in `third_party/` with their respective license files.
-
-## FAQ
-[中文](/docs/zh/FAQ.md) | [English](/docs/en/FAQ.md)
 
 ## Acknowledgments
 Special thanks to Huawei, Muxi, Hygon, Enflame, Zhipu AI, China Telecom, and Paratera for their support.

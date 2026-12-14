@@ -34,9 +34,7 @@ Chitu「赤兔」是一个专注于效率、灵活性和可用性的高性能大
 
 ## 测试数据
 
-请参阅赤兔开发团队测试的[性能数据](docs/zh/PERFORMANCE.md)，也欢迎分享您的[自测数据](https://github.com/thu-pacman/chitu/discussions/104)。
-
-性能数据与您的硬件配置、软件版本、测试负载相关，多次测试结果可能存在波动。
+欢迎分享您的[自测数据](https://github.com/thu-pacman/chitu/discussions/104)。性能数据与您的硬件配置、软件版本、测试负载相关，多次测试结果可能存在波动。
 
 ## 安装使用
 
@@ -47,6 +45,12 @@ Chitu「赤兔」是一个专注于效率、灵活性和可用性的高性能大
 ### 查看支持的模型
 
 更多模型请参见 [支持的模型](/docs/zh/SUPPORTED_MODELS.md)。
+
+## 开发路线图
+
+- [昇腾 950DT 上的极低延迟推理](./docs/zh/LOW_LATENCY_INFER_ON_950.md)。
+- [scaleX40 超节点上的高吞吐推理](https://mp.weixin.qq.com/s/NNrm4Jc6ybDdV_o5Lst2lw)。
+- [异构集群上的高性价比推理](https://mp.weixin.qq.com/s/0EYaYTapomicdG_f0jQDJg)。
 
 ## 参与开发
 
@@ -67,10 +71,6 @@ Chitu「赤兔」是一个专注于效率、灵活性和可用性的高性能大
 本代码仓库还引用了一些来自其他开源项目的代码片段，相关版权信息已在代码中以 SPDX 格式标注。这些代码片段的许可证信息可以在 `LICENSES/` 目录下找到。
 
 本代码仓库还包含遵循其他开源许可证的第三方子模块。您可以在 `third_party/` 目录下找到这些子模块，该目录中包含了它们各自的许可证文件。
-
-## 常见问题
-
-[中文](/docs/zh/FAQ.md) | [English](/docs/en/FAQ.md)
 
 ## 致谢
 
