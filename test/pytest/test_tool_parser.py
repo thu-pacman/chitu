@@ -1434,3 +1434,18 @@ def test_generated_input_keeps_content_in_order(name, family, data):
     # whose stray marker is dropped on purpose.
     if not tools and family != "dup_tag":
         assert content == data, f"{name} / {family} / input {data!r}"
+
+
+@pytest.mark.parametrize("name,family,data", CORPUS_GENERATED, ids=CORPUS_GENERATED_IDS)
+def test_generated_input_never_yields_a_nameless_call(name, family, data):
+    # An input cut after the trigger and before the tool name (e.g. by `max_tokens`) has no
+    # call in it: it must not produce a call with an empty name, in either path.
+    parser = corpus_parser(name)
+    _, tools = parser.parse_string(data)
+    assert all(
+        t.function.name for t in tools
+    ), f"{name} / {family} / whole / input {data!r}"
+    _, streamed = aggregate(asyncio.run(collect_deltas(parser, chunked(data, size=1))))
+    assert all(
+        call_name for call_name, _ in streamed
+    ), f"{name} / {family} / streamed / input {data!r}"
