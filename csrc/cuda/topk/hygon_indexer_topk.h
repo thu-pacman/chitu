@@ -12,10 +12,14 @@
 
 namespace chitu {
 
+// When indices_sorted is true, each row's valid indices are strictly increasing
+// and invalid entries are placed at the tail. Sorting is exact and does not
+// change the selected score set.
 void hygon_indexer_topk(
     const at::Tensor &scores, at::Tensor &output,
     const std::optional<at::Tensor> &lengths = std::nullopt,
-    const std::optional<at::Tensor> &row_starts = std::nullopt);
+    const std::optional<at::Tensor> &row_starts = std::nullopt,
+    bool indices_sorted = false);
 
 // Low-level ABI for the Hygon FP32 K=2048 multi-CTA path. Decode keeps
 // candidates and plan_parts persistent; completion is temporary, as in eager
@@ -49,11 +53,13 @@ void hygon_indexer_topk(
 // Zero-initialization, scalar contents, address lifetime, stream ordering and
 // non-concurrent ownership are caller-side contracts because synchronously
 // reading those device values would make the graph ABI unusable.
+// indices_sorted has the same output contract as hygon_indexer_topk.
 void hygon_indexer_topk_with_workspace(
     const at::Tensor &scores, at::Tensor &output, const at::Tensor &candidates,
     const at::Tensor &completion, const at::Tensor &plan_parts,
     const std::optional<at::Tensor> &lengths = std::nullopt,
-    const std::optional<at::Tensor> &row_starts = std::nullopt);
+    const std::optional<at::Tensor> &row_starts = std::nullopt,
+    bool indices_sorted = false);
 
 int32_t hygon_indexer_topk_plan_parts(const std::vector<int32_t> &old_lengths,
                                       const std::vector<int32_t> &new_lengths,

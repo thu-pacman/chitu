@@ -85,11 +85,14 @@ void init_compute(py::module &m) {
 #if defined(CHITU_HYGON_BUILD) && CHITU_HYGON_BUILD == 1
     m.def("hygon_indexer_topk", &hygon_indexer_topk, "scores"_a, "output"_a,
           "lengths"_a = std::nullopt, "row_starts"_a = std::nullopt,
+          "indices_sorted"_a = false,
           "Hygon indexer TopK for bfloat16 and float32 scores.");
+    m.attr("hygon_indexer_topk_supports_sorted") = true;
     m.def("hygon_indexer_topk_with_workspace",
           &hygon_indexer_topk_with_workspace, "scores"_a, "output"_a,
           "candidates"_a, "completion"_a, "plan_parts"_a,
           "lengths"_a = std::nullopt, "row_starts"_a = std::nullopt,
+          "indices_sorted"_a = false,
           "Hygon FP32 K=2048 multi-CTA TopK with stream-exclusive workspace "
           "and a required device plan scalar.");
     m.def("hygon_indexer_topk_plan_parts", &hygon_indexer_topk_plan_parts,

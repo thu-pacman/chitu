@@ -925,11 +925,6 @@ multi_inst:
     # Set to 0 to disable expiration.
     router_local_reservation_timeout_s: 600
 
-    #: Prefill-token equivalents charged for one request that is past its first token when the
-    #: router estimates an instance's load. A decoding request only steals decode step time
-    #: from a new prefill, so it counts as this many pending prefill tokens.
-    router_decode_token_equiv: 16.0
-
 #: Configs how chitu is monitored and logged.
 metrics:
   #: Access prometheus server at this address

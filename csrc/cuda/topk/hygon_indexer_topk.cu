@@ -20,6 +20,21 @@ constexpr int kTopK = 2048;
 constexpr int kThreads = 1024;
 constexpr int kWriteThreads = 1024;
 constexpr int kRadix = 256;
+// The threshold-bin candidate buffer covers the target long-row distributions.
+// An overflow rescans the row instead of increasing shared-memory pressure.
+constexpr int kCandidateCapacity = 4096;
+// Candidate selection wins for the long-row prefill shapes. Medium widths use
+// the regular selection path followed by bitset compaction.
+constexpr int kOrderedCandidateMinRows = 256;
+constexpr int kOrderedCandidateMinWidth = 98304;
+// Ordered output supports score widths through 131072. The bitset is sparse in
+// selected indices but dense in score columns, so it stays in shared memory.
+constexpr int kOrderedBitsetBits = 1 << 17;
+constexpr int kOrderedBitsetWords = kOrderedBitsetBits / 32;
+constexpr int kOrderedScratchInts = kOrderedBitsetWords;
+constexpr int kOrderedScratchBytes = kOrderedScratchInts * sizeof(int);
+constexpr int kOrderedSortThreads = 256;
+constexpr int kOrderedBitonicThreads = 1024;
 constexpr int kFloatCoarseBits = 12;
 constexpr int kFloatLocalCandidateCapacity = 1536;
 constexpr int kFloatMergeCandidateCapacity = 3072;
@@ -665,6 +680,167 @@ __launch_bounds__(kThreads) void hygon_indexer_topk(TopKParams params) {
                                  output, &greater_output_count,
                                  &equal_output_count, strict_greater_count,
                                  equal_needed);
+        }
+    }
+}
+
+// Select the BF16 TopK set while retaining only the threshold-bin candidates.
+// The common case then refines those candidates without rescanning the row.
+template <int HistogramShards>
+__global__ __launch_bounds__(kThreads) void hygon_indexer_topk_candidate_bf16(
+    TopKParams params) {
+    static_assert(HistogramShards == 1 || HistogramShards == 2 ||
+                  HistogramShards == 4 || HistogramShards == 8 ||
+                  HistogramShards == 16 || HistogramShards == 32);
+    constexpr int kHistogramStride = kRadix + 1;
+    const auto row = static_cast<int64_t>(blockIdx.x);
+    const auto length =
+        params.lengths == nullptr ? params.max_length : params.lengths[row];
+    auto *__restrict__ output = params.output + row * kTopK;
+    if (length <= kTopK) {
+        write_padded_indices(output);
+        return;
+    }
+    const auto row_start =
+        params.row_starts == nullptr ? 0 : params.row_starts[row];
+    const auto *__restrict__ scores =
+        params.scores + row * params.input_stride + row_start;
+    const auto tid = threadIdx.x;
+
+    alignas(128) __shared__ int histogram[HistogramShards][kHistogramStride];
+    __shared__ int threshold_high;
+    __shared__ int threshold_low;
+    __shared__ int remaining_in_high_bin;
+    __shared__ int high_strict_count;
+    __shared__ int low_strict_count;
+    __shared__ int candidate_count;
+    __shared__ int greater_output_count;
+    __shared__ int equal_output_count;
+    __shared__ int wave_totals[8];
+    __shared__ int wave_offsets[8];
+    extern __shared__ __align__(128) int candidates[];
+
+    auto *__restrict__ histogram_shard = histogram[tid & (HistogramShards - 1)];
+    for (int counter = tid; counter < HistogramShards * kHistogramStride;
+         counter += blockDim.x) {
+        histogram[counter / kHistogramStride][counter % kHistogramStride] = 0;
+    }
+    __syncthreads();
+
+    const auto *__restrict__ packed_scores =
+        reinterpret_cast<const PackedEight *>(scores);
+    const auto octet_count = length / 8;
+    for (int octet = tid; octet < octet_count; octet += blockDim.x) {
+        const auto packed = packed_scores[octet];
+#pragma unroll
+        for (int word = 0; word < 8; ++word) {
+            atomicAdd(
+                &histogram_shard[sortable_key(packed_word(packed, word)) >> 8],
+                1);
+        }
+    }
+    for (int index = octet_count * 8 + tid; index < length;
+         index += blockDim.x) {
+        atomicAdd(&histogram_shard[sortable_key(scores[index]) >> 8], 1);
+    }
+    __syncthreads();
+
+    if (tid < kRadix) {
+        int total = histogram[0][tid];
+#pragma unroll
+        for (int shard = 1; shard < HistogramShards; ++shard) {
+            total += histogram[shard][tid];
+        }
+        histogram[0][tid] = total;
+    }
+    __syncthreads();
+    select_histogram_threshold(histogram[0], kTopK, &threshold_high,
+                               &high_strict_count, wave_totals, wave_offsets);
+    if (tid == 0) {
+        remaining_in_high_bin = kTopK - high_strict_count;
+        candidate_count = 0;
+        greater_output_count = 0;
+        equal_output_count = 0;
+    }
+    __syncthreads();
+
+    if (tid < kRadix) {
+        histogram[0][tid] = 0;
+    }
+    __syncthreads();
+    const auto high = threshold_high;
+    for (int octet = tid; octet < octet_count; octet += blockDim.x) {
+        const auto packed = packed_scores[octet];
+#pragma unroll
+        for (int word = 0; word < 8; ++word) {
+            const auto index = octet * 8 + word;
+            const auto key = sortable_key(packed_word(packed, word));
+            const auto key_high = static_cast<int>(key >> 8);
+            if (key_high > high) {
+                const auto position = atomicAdd(&greater_output_count, 1);
+                output[position] = index;
+            } else if (key_high == high) {
+                const auto position = atomicAdd(&candidate_count, 1);
+                if (position < kCandidateCapacity) {
+                    candidates[position] = index;
+                }
+                atomicAdd(&histogram[0][key & 0xffu], 1);
+            }
+        }
+    }
+    for (int index = octet_count * 8 + tid; index < length;
+         index += blockDim.x) {
+        const auto key = sortable_key(scores[index]);
+        const auto key_high = static_cast<int>(key >> 8);
+        if (key_high > high) {
+            const auto position = atomicAdd(&greater_output_count, 1);
+            output[position] = index;
+        } else if (key_high == high) {
+            const auto position = atomicAdd(&candidate_count, 1);
+            if (position < kCandidateCapacity) {
+                candidates[position] = index;
+            }
+            atomicAdd(&histogram[0][key & 0xffu], 1);
+        }
+    }
+    __syncthreads();
+
+    select_histogram_threshold(histogram[0], remaining_in_high_bin,
+                               &threshold_low, &low_strict_count, wave_totals,
+                               wave_offsets);
+    if (tid == 0) {
+        high_strict_count += low_strict_count;
+        remaining_in_high_bin -= low_strict_count;
+        greater_output_count = 0;
+        equal_output_count = 0;
+    }
+    __syncthreads();
+
+    const auto threshold = static_cast<uint16_t>(
+        (static_cast<uint16_t>(threshold_high) << 8) | threshold_low);
+    if (candidate_count <= kCandidateCapacity) {
+        if (tid == 0) {
+            greater_output_count = high_strict_count - low_strict_count;
+        }
+        __syncthreads();
+        for (int item = tid; item < candidate_count; item += blockDim.x) {
+            const auto index = candidates[item];
+            emit_threshold_index(sortable_key(scores[index]), index, threshold,
+                                 output, &greater_output_count,
+                                 &equal_output_count, high_strict_count,
+                                 remaining_in_high_bin);
+        }
+    } else {
+        if (tid == 0) {
+            greater_output_count = 0;
+            equal_output_count = 0;
+        }
+        __syncthreads();
+        for (int index = tid; index < length; index += blockDim.x) {
+            emit_threshold_index(sortable_key(scores[index]), index, threshold,
+                                 output, &greater_output_count,
+                                 &equal_output_count, high_strict_count,
+                                 remaining_in_high_bin);
         }
     }
 }
@@ -2063,9 +2239,172 @@ hygon_indexer_topk_workspace_candidate_elements_for_shape(int64_t rows,
            kTopK;
 }
 
+// Emit ascending indices by marking the selected set in a per-row bitset and
+// scanning its words in index order.
+__global__
+__launch_bounds__(kOrderedSortThreads) void hygon_indexer_topk_sort_indices(
+    int32_t *__restrict__ output, const int32_t *__restrict__ lengths,
+    int32_t max_length) {
+    const auto row = static_cast<int64_t>(blockIdx.x);
+    const auto length = lengths == nullptr ? max_length : lengths[row];
+    if (length <= kTopK) {
+        return;
+    }
+    auto *__restrict__ row_output = output + row * kTopK;
+    extern __shared__ __align__(128) unsigned char bitset_bytes[];
+    auto *const bitset = reinterpret_cast<uint32_t *>(bitset_bytes);
+    __shared__ int warp_totals[32];
+    __shared__ int warp_offsets[32];
+
+    const auto tid = threadIdx.x;
+    const auto lane = tid % warpSize;
+    const auto wave = tid / warpSize;
+    const auto num_warps = kOrderedSortThreads / warpSize;
+    const auto bitset_words = (length + 31) >> 5;
+
+    for (int word = tid; word < bitset_words; word += blockDim.x) {
+        bitset[word] = 0;
+    }
+    __syncthreads();
+    for (int item = tid; item < kTopK; item += blockDim.x) {
+        const auto index = row_output[item];
+        if (index >= 0 && index < length) {
+            atomicOr(&bitset[index >> 5], 1u << (index & 31));
+        }
+    }
+    __syncthreads();
+
+    const auto words_per_thread = (bitset_words + blockDim.x - 1) / blockDim.x;
+    const auto begin_word = tid * words_per_thread;
+    const auto end_word = min(begin_word + words_per_thread, bitset_words);
+    int selected = 0;
+    for (int word = begin_word; word < end_word; ++word) {
+        selected += __popc(bitset[word]);
+    }
+    auto selected_inclusive = selected;
+#pragma unroll
+    for (int offset = 1; offset < warpSize; offset <<= 1) {
+        const auto previous = __shfl_up(selected_inclusive, offset, warpSize);
+        if (lane >= offset) {
+            selected_inclusive += previous;
+        }
+    }
+    if (lane == warpSize - 1) {
+        warp_totals[wave] = selected_inclusive;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        auto warp_total = lane < num_warps ? warp_totals[lane] : 0;
+        auto warp_inclusive = warp_total;
+#pragma unroll
+        for (int offset = 1; offset < warpSize; offset <<= 1) {
+            const auto previous = __shfl_up(warp_inclusive, offset, warpSize);
+            if (lane >= offset) {
+                warp_inclusive += previous;
+            }
+        }
+        if (lane < num_warps) {
+            warp_offsets[lane] = warp_inclusive - warp_total;
+        }
+    }
+    __syncthreads();
+
+    auto output_index = warp_offsets[wave] + selected_inclusive - selected;
+    for (int word = begin_word; word < end_word; ++word) {
+        auto mask = bitset[word];
+        while (mask != 0) {
+            const auto bit = __ffs(mask) - 1;
+            row_output[output_index++] = word * 32 + bit;
+            mask &= mask - 1;
+        }
+    }
+}
+
+__global__
+__launch_bounds__(kOrderedBitonicThreads) void hygon_indexer_topk_sort_indices_bitonic(
+    int32_t *__restrict__ output, const int32_t *__restrict__ lengths,
+    int32_t max_length) {
+    const auto row = static_cast<int64_t>(blockIdx.x);
+    const auto length = lengths == nullptr ? max_length : lengths[row];
+    if (length <= kTopK) {
+        return;
+    }
+    auto *__restrict__ row_output = output + row * kTopK;
+    __shared__ uint32_t keys[kTopK];
+    const auto tid = threadIdx.x;
+    for (int item = tid; item < kTopK; item += blockDim.x) {
+        const auto index = row_output[item];
+        keys[item] = index < 0 ? UINT32_MAX : static_cast<uint32_t>(index);
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= kTopK; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int item = tid; item < kTopK; item += blockDim.x) {
+                const auto partner = item ^ stride;
+                if (partner <= item) {
+                    continue;
+                }
+                const auto ascending = (item & size) == 0;
+                const auto left = keys[item];
+                const auto right = keys[partner];
+                if ((left > right) == ascending) {
+                    keys[item] = right;
+                    keys[partner] = left;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int item = tid; item < kTopK; item += blockDim.x) {
+        const auto key = keys[item];
+        row_output[item] = key == UINT32_MAX ? -1 : static_cast<int32_t>(key);
+    }
+}
+
+void launch_hygon_indexer_topk_sort_indices(int32_t *__restrict__ output,
+                                            const int32_t *__restrict__ lengths,
+                                            int32_t max_length,
+                                            cudaStream_t stream,
+                                            unsigned int blocks) {
+    if (max_length <= kOrderedBitsetBits) {
+        hygon_indexer_topk_sort_indices<<<blocks, kOrderedSortThreads,
+                                          kOrderedScratchBytes, stream>>>(
+            output, lengths, max_length);
+    } else {
+        hygon_indexer_topk_sort_indices_bitonic<<<
+            blocks, kOrderedBitonicThreads, 0, stream>>>(output, lengths,
+                                                         max_length);
+    }
+}
+
+void launch_hygon_indexer_topk_ordered_bf16(const TopKParams &params,
+                                            cudaStream_t stream,
+                                            unsigned int blocks) {
+    const auto candidate_bytes =
+        kCandidateCapacity * static_cast<int>(sizeof(int));
+    hygon_indexer_topk_candidate_bf16<8>
+        <<<blocks, kThreads, candidate_bytes, stream>>>(params);
+    const auto select_result = cudaGetLastError();
+    TORCH_CHECK(select_result == cudaSuccess,
+                "ordered hygon_indexer_topk selection failed: ",
+                cudaGetErrorString(select_result));
+
+    hygon_indexer_topk_sort_indices<<<blocks, kOrderedSortThreads,
+                                      kOrderedScratchBytes, stream>>>(
+        params.output, params.lengths, params.max_length);
+    const auto sort_result = cudaGetLastError();
+    TORCH_CHECK(sort_result == cudaSuccess,
+                "ordered hygon_indexer_topk sort failed: ",
+                cudaGetErrorString(sort_result));
+}
+
 void hygon_indexer_topk(const at::Tensor &scores, at::Tensor &output,
                         const std::optional<at::Tensor> &lengths,
-                        const std::optional<at::Tensor> &row_starts) {
+                        const std::optional<at::Tensor> &row_starts,
+                        bool indices_sorted) {
     TORCH_CHECK(scores.is_cuda(), "scores must be on a GPU");
     TORCH_CHECK(scores.dim() == 2, "scores must be two-dimensional");
     TORCH_CHECK(scores.stride(1) == 1,
@@ -2118,6 +2457,22 @@ void hygon_indexer_topk(const at::Tensor &scores, at::Tensor &output,
     const at::cuda::CUDAGuard device_guard(scores.device());
     const auto stream =
         c10::cuda::getCurrentCUDAStream(scores.get_device()).stream();
+    const auto blocks = static_cast<unsigned int>(scores.size(0));
+    if (indices_sorted && scores.scalar_type() == at::ScalarType::BFloat16 &&
+        scores.size(0) >= kOrderedCandidateMinRows &&
+        scores.size(1) >= kOrderedCandidateMinWidth &&
+        scores.size(1) <= kOrderedBitsetBits) {
+        const TopKParams params{
+            reinterpret_cast<const uint16_t *>(scores.data_ptr()),
+            output.data_ptr<int32_t>(),
+            lengths.has_value() ? lengths->data_ptr<int32_t>() : nullptr,
+            row_starts.has_value() ? row_starts->data_ptr<int32_t>() : nullptr,
+            static_cast<int32_t>(scores.size(1)),
+            scores.stride(0),
+        };
+        launch_hygon_indexer_topk_ordered_bf16(params, stream, blocks);
+        return;
+    }
     if (scores.size(1) <= kTopK) {
         write_all_indices<<<static_cast<unsigned int>(scores.size(0)),
                             kWriteThreads, 0, stream>>>(
@@ -2147,9 +2502,18 @@ void hygon_indexer_topk(const at::Tensor &scores, at::Tensor &output,
                 <<<static_cast<unsigned int>(scores.size(0)), kThreads, 0,
                    stream>>>(params);
         }
-        const auto result = cudaGetLastError();
+        auto result = cudaGetLastError();
         TORCH_CHECK(result == cudaSuccess, "hygon_indexer_topk_float failed: ",
                     cudaGetErrorString(result));
+        if (indices_sorted) {
+            launch_hygon_indexer_topk_sort_indices(
+                output.data_ptr<int32_t>(), params.lengths, params.max_length,
+                stream, blocks);
+            result = cudaGetLastError();
+            TORCH_CHECK(result == cudaSuccess,
+                        "hygon_indexer_topk_float sort failed: ",
+                        cudaGetErrorString(result));
+        }
         return;
     }
     const TopKParams params{
@@ -2186,16 +2550,24 @@ void hygon_indexer_topk(const at::Tensor &scores, at::Tensor &output,
                stream>>>(params);
     }
 
-    const auto result = cudaGetLastError();
+    auto result = cudaGetLastError();
     TORCH_CHECK(result == cudaSuccess,
                 "hygon_indexer_topk failed: ", cudaGetErrorString(result));
+    if (indices_sorted) {
+        launch_hygon_indexer_topk_sort_indices(
+            output.data_ptr<int32_t>(), params.lengths, params.max_length,
+            stream, blocks);
+        result = cudaGetLastError();
+        TORCH_CHECK(result == cudaSuccess, "hygon_indexer_topk sort failed: ",
+                    cudaGetErrorString(result));
+    }
 }
 
 void hygon_indexer_topk_with_workspace(
     const at::Tensor &scores, at::Tensor &output, const at::Tensor &candidates,
     const at::Tensor &completion, const at::Tensor &plan_parts,
     const std::optional<at::Tensor> &lengths,
-    const std::optional<at::Tensor> &row_starts) {
+    const std::optional<at::Tensor> &row_starts, bool indices_sorted) {
     TORCH_CHECK(scores.is_cuda(), "scores must be on a GPU");
     TORCH_CHECK(scores.dim() == 2, "scores must be two-dimensional");
     TORCH_CHECK(scores.stride(1) == 1,
@@ -2324,10 +2696,19 @@ void hygon_indexer_topk_with_workspace(
             plan_parts.data_ptr<int32_t>(),
             static_cast<int32_t>(scores.size(0)), max_parts, stream);
     }
-    const auto result = cudaGetLastError();
+    auto result = cudaGetLastError();
     TORCH_CHECK(result == cudaSuccess,
                 "hygon_indexer_topk_float_uniform_device_plan failed: ",
                 cudaGetErrorString(result));
+    if (indices_sorted) {
+        launch_hygon_indexer_topk_sort_indices(
+            output.data_ptr<int32_t>(), params.lengths, params.max_length,
+            stream, static_cast<unsigned int>(scores.size(0)));
+        result = cudaGetLastError();
+        TORCH_CHECK(result == cudaSuccess,
+                    "hygon_indexer_topk_workspace sort failed: ",
+                    cudaGetErrorString(result));
+    }
 }
 
 } // namespace chitu

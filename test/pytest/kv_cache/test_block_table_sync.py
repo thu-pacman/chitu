@@ -53,6 +53,7 @@ def setup_global_args():
                     "dp_size": 1,
                     "use_cuda_graph": False,
                     "enable_prefix_caching": False,
+                    "sync_free_decode": False,
                 }
             }
         ),

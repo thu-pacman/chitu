@@ -1158,14 +1158,6 @@ compatible buckets have no alive instance below max_inflight_per_instance.
 
 *Default: `False`.*
 
-#### Argument `multi_inst.router.router_decode_token_equiv`
-
-Prefill-token equivalents charged for one request that is past its first token when the
-router estimates an instance's load. A decoding request only steals decode step time
-from a new prefill, so it counts as this many pending prefill tokens.
-
-*Default: `16.0`.*
-
 ## `metrics`
 
 Configs how chitu is monitored and logged.
