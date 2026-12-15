@@ -21,7 +21,9 @@ work and no polling.
 
 The request id is parked on the connection object itself: uvicorn hands the
 request cycle's bound methods to the application, so ``request._receive.__self__``
-is that cycle.
+is that cycle. Middleware and frameworks may put a wrapper around ``receive``
+first, and then the cycle is one step down that wrapper; the lookup follows it
+(see :func:`_connection_cycle`).
 
 Streaming responses get no help from the ASGI stack here: uvicorn advertises ASGI
 ``spec_version`` 2.4, where ``StreamingResponse`` only reacts to ``send()`` raising
@@ -80,18 +82,71 @@ def _track_task(task: "asyncio.Task") -> None:
     task.add_done_callback(_finished)
 
 
+# How many wrappers around ``receive`` the lookup follows. Real wrappers sit at
+# one or two levels (a framework's telemetry, an HTTP middleware); the cap only
+# stops a pathological chain from walking forever.
+_MAX_RECEIVE_WRAPPER_DEPTH = 8
+
+
 def _connection_cycle(http_request: Any) -> Optional[Any]:
     """The ASGI server's connection object for this request, when reachable.
 
-    uvicorn hands the request cycle's bound methods to the application, so
-    ``request._receive.__self__`` is that cycle. Anything else - a different
-    server, or a ``receive`` that something wrapped - returns None.
+    uvicorn hands the request cycle's bound methods to the application, so in
+    the plain case ``request._receive.__self__`` is that cycle. When something
+    wraps ``receive`` first (FastAPI's telemetry wraps it in a closure even
+    without any telemetry provider, and Starlette's ``BaseHTTPMiddleware``
+    hands the application a bound method of its cached request), the cycle is
+    one or more steps down that wrapper: see :func:`_cycle_from_receive`.
     """
-    receive = getattr(http_request, "_receive", None)
-    cycle = getattr(receive, "__self__", None)
-    if cycle is None or not hasattr(cycle, "message_event"):
+    return _cycle_from_receive(getattr(http_request, "_receive", None), set(), 0)
+
+
+def _cycle_from_receive(receive: Any, seen: set, depth: int) -> Optional[Any]:
+    """Follow wrappers around ``receive`` down to the connection that owns it.
+
+    The connection is recognized by ``message_event``, which only the ASGI
+    server's request cycle has. Each wrapper shape that is known to hold the
+    inner ``receive`` is followed:
+
+    * a bound method: its ``__self__`` is either the cycle itself or an object
+      that keeps the inner ``receive`` under ``_receive`` (Starlette's
+      ``BaseHTTPMiddleware`` does the latter);
+    * a plain function: its ``__closure__`` holds the ``receive`` it forwards
+      to (FastAPI's telemetry does this), or the cycle itself;
+    * a ``functools.wraps``-style wrapper: ``__wrapped__`` points at the target.
+
+    A wrapper that does not keep the inner ``receive`` cannot be followed, so
+    the lookup returns None and the caller treats the deployment as having no
+    disconnect detection instead of guessing.
+    """
+    if receive is None or depth > _MAX_RECEIVE_WRAPPER_DEPTH:
         return None
-    return cycle
+    # A wrapper may point back at something already visited.
+    if id(receive) in seen:
+        return None
+    seen.add(id(receive))
+
+    owner = getattr(receive, "__self__", None)
+    if owner is not None:
+        if hasattr(owner, "message_event"):
+            return owner
+        found = _cycle_from_receive(getattr(owner, "_receive", None), seen, depth + 1)
+        if found is not None:
+            return found
+
+    for cell in getattr(receive, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:  # a cell that is not filled in yet
+            continue
+        if hasattr(value, "message_event"):
+            return value
+        if callable(value):
+            found = _cycle_from_receive(value, seen, depth + 1)
+            if found is not None:
+                return found
+
+    return _cycle_from_receive(getattr(receive, "__wrapped__", None), seen, depth + 1)
 
 
 def _abort_cycle_request(cycle: Any) -> None:
