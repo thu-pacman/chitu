@@ -225,10 +225,11 @@ class FunctionParser(AbstractParser):
     def parse(self, ctx: ParseContext) -> Iterator[object]:
         ctx.begin_function()
         yield from self.parser.parse(ctx)
-        if ctx.name_rejected:
-            # The name is not a tool provided by this request. Emitting a call the client
-            # cannot execute is worse than dropping it; the region parser gives the text
-            # back as content.
+        if ctx.name_rejected or not ctx.name:
+            # The name is not a tool provided by this request, or the input ended before
+            # the name was read (e.g. `max_tokens` cut the text between the trigger and the
+            # name). Emitting a call the client cannot execute is worse than dropping it;
+            # the region parser gives the text back as content.
             logger.debug("dropping a tool call named %r", ctx.name)
             return
         delta = ctx.end_function()
