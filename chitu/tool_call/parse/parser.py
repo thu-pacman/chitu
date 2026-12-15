@@ -5,9 +5,11 @@
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import Callable, Iterator
+from typing import Callable, Iterator, cast
 
 from .context import ParseContext, escape_json_content
+from .json_value import iter_json_value
+from .reader import READ_MORE
 
 logger = logging.getLogger(__name__)
 
@@ -364,11 +366,19 @@ class JsonArgValueParser(AbstractParser):
     """A non-string argument value: read it whole, then normalize it.
 
     Unlike a string value this cannot be streamed, because whether the text is valid JSON
-    is only known after reading it all.
+    is only known after reading it all. The closing tag may also appear inside a string
+    literal, where it is content rather than the end of the value; ``iter_json_value``
+    tracks the string state so the tag inside the string does not end the value.
     """
 
     def parse(self, ctx: ParseContext) -> Iterator[object]:
-        value = yield from ctx.read_text()
+        parts: list[str] = []
+        for piece in iter_json_value(ctx):
+            if piece is READ_MORE:
+                yield piece
+            else:
+                parts.append(cast(str, piece))
+        value = "".join(parts)
         delta = ctx.as_arg_value(normalize_json_arg_value(value), True)
         if delta is not None:
             yield delta
@@ -378,4 +388,10 @@ class JsonArgumentsParser(AbstractParser):
     """A format whose arguments are already one JSON object (DeepSeek, Qwen3)."""
 
     def parse(self, ctx: ParseContext) -> Iterator[object]:
-        yield from ctx.read_chunks(ctx.as_arguments)
+        for piece in iter_json_value(ctx):
+            if piece is READ_MORE:
+                yield piece
+                continue
+            delta = ctx.as_arguments(cast(str, piece))
+            if delta is not None:
+                yield delta

@@ -598,6 +598,7 @@ class FlashMLABackend(TritonAttnBackend):
         topk_indices: torch.Tensor = None,
         attn_sink: Optional[torch.Tensor] = None,
         topk_length: Optional[torch.Tensor] = None,
+        return_lse: bool = False,
     ):
         assert (
             topk_indices is not None
@@ -613,7 +614,7 @@ class FlashMLABackend(TritonAttnBackend):
         assert topk_indices.is_cuda, f"indices is on {topk_indices.device}"
         topk_indices = topk_indices.unsqueeze(1)  # add h_kv dim
 
-        output, _, _ = flash_mla.flash_mla_sparse_fwd(
+        output, _, lse = flash_mla.flash_mla_sparse_fwd(
             q,
             kv.view(
                 -1, 1, kv.shape[-1]
@@ -624,7 +625,8 @@ class FlashMLABackend(TritonAttnBackend):
             topk_length=topk_length,
         )
 
-        return output[:, :local_h_q, :]
+        output = output[:, :local_h_q, :]
+        return (output, lse[:, :local_h_q]) if return_lse else output
 
     def flashmla_sparse_fwd_split_q_bf16(
         self,
@@ -677,6 +679,10 @@ class FlashMLABackend(TritonAttnBackend):
                 q_nope.new_empty(q_nope.shape[:2], dtype=torch.float32),
             )
 
+        # `index_topk` is clamped to `max_alloc_seq_len(max_seq_len)`, which can
+        # produce a non-128-aligned width (e.g. 2047 at max_seq_len=2048).
+        flash_indices = self.pad_indices(flash_indices)
+
         if softmax_scale is None:
             softmax_scale = (self.qk_nope_head_dim + q_pe.shape[-1]) ** -0.5
 
@@ -701,7 +707,13 @@ class FlashMLABackend(TritonAttnBackend):
                 softmax_scale=softmax_scale,
             )
             output, lse = output.squeeze(1), lse.squeeze(-1)
-        else:
+        elif (
+            hasattr(flash_mla, "flash_mla_sparse_fwd_split_q")
+            and q_nope.shape[1] == 64
+            and q_nope.shape[-1] == 512
+            and q_pe.shape[-1] == 64
+            and flash_indices.shape[-1] == 2048
+        ):
             output, lse = self.flashmla_sparse_fwd_split_q_bf16(
                 q_nope,
                 q_pe,
@@ -711,8 +723,20 @@ class FlashMLABackend(TritonAttnBackend):
                 topk_length=topk_length,
                 return_lse=True,
             )
+        else:
+            # NVIDIA FlashMLA has no split-Q entry point. Its sparse prefill
+            # kernel accepts the concatenated 576-wide Q and the same topk_length,
+            # so the DCP partial result is unchanged.
+            output, lse = self.flashmla_sparse_fwd_bf16(
+                torch.cat((q_nope, q_pe), dim=-1),
+                kv_cache,
+                softmax_scale,
+                flash_indices,
+                topk_length=topk_length,
+                return_lse=True,
+            )
 
-        # An Token with zero local KV contributes zero weight to distributed softmax.
+        # A token with zero local KV contributes zero weight to distributed softmax.
         lse.masked_fill_(topk_length[:, None] == 0, -torch.inf)
 
         return output, lse

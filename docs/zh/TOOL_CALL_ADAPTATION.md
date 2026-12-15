@@ -150,7 +150,7 @@ class MyModelToolParser(AbstractToolParser):
 - `ToolGrammar`、`ArgumentsGrammar`、`TriggeredMultipleToolsGrammar`：描述工具调用整体格式。
 - `SequenceParser`、`TriggeredParser`、`FunctionParser`、`JsonArgumentsParser`：解析模型输出。
 - `ToolGrammar` / `ArgumentGrammar` 提供 `escape` 钩子，`NameParser` / `ArgNameParser` 提供对应的 `unescape` 钩子，用于名字和 key 内特殊字符需要转义的格式（参考 `kimi_k3_parser.py` 的 XTML 属性转义）。
-- `PlainTextArgValueGrammar(excludes=[...])` 防止原始字符串值吞掉标签关闭符；`IgnoreParser` 用于跳过 parser 不需要的片段。
+- `ArgumentGrammar` 会把模板里的结束符去掉首尾空白，再作为一条 `excludes` 传给参数值 grammar。模板把换行放进结束符、parser 却在关闭标签处停的格式（GLM45、DeepSeekV32/V4）需要这次去空白；Qwen3Coder、GLM47、Kimi K3 也在这个规则下。`PlainTextArgValueGrammar` 把它和自己的额外 `excludes` 合并，所以原始字符串值不会吞掉标签关闭符。JSON 值 grammar 会忽略这条，因为 JSON 字符串里允许出现结束标签。`IgnoreParser` 用于跳过 parser 不需要的片段。
 
 如果模型的 HF chat template 本身缺少工具说明，可以实现 `PatchTemplateToolParserMixin.patch_chat_template()`。如果 chat template 中历史 `assistant.tool_calls` 需要 JSON 对象而不是 JSON 字符串，可以使用 `JsonMessageToolParserMixin`。
 

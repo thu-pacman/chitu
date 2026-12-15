@@ -150,7 +150,7 @@ In practice, avoid building everything from raw string operations. Reuse the exi
 - `ToolGrammar`, `ArgumentsGrammar`, `TriggeredMultipleToolsGrammar`: describe the overall tool-call format.
 - `SequenceParser`, `TriggeredParser`, `FunctionParser`, `JsonArgumentsParser`: parse model output.
 - `ToolGrammar` / `ArgumentGrammar` take an `escape` hook, and `NameParser` / `ArgNameParser` the inverse `unescape` hook, for formats that escape special characters inside names and keys (see XTML attribute escaping in `kimi_k3_parser.py`).
-- `PlainTextArgValueGrammar(excludes=[...])` keeps a raw string value from swallowing a tag close; `IgnoreParser` skips a segment the parser does not need.
+- `ArgumentGrammar` strips surrounding whitespace from its closing literal and passes it to the value grammar as an `excludes` entry. The strip matters when a grammar template puts newlines in the closing literal while the parser stops at the close tag (GLM45, DeepSeekV32/V4); it also covers Qwen3Coder, GLM47 and Kimi K3. `PlainTextArgValueGrammar` merges it with its own extra `excludes`, so a raw string value cannot swallow the tag close. A JSON value grammar ignores the entry because the closing tag may be valid string content. `IgnoreParser` skips a segment the parser does not need.
 
 If the model's HF chat template lacks tool instructions, implement `PatchTemplateToolParserMixin.patch_chat_template()`. If previous `assistant.tool_calls` must be rendered as JSON objects instead of JSON strings in the chat template, use `JsonMessageToolParserMixin`.
 

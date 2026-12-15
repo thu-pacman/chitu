@@ -250,6 +250,11 @@ class AttnBackend(abc.ABC):
 
     # SPDX-SnippetEnd
 
+    @staticmethod
+    def _should_use_dcp(kv_cache: KVCacheAccessor) -> bool:
+        """Whether MLA must use the DCP owner-partial path for this cache."""
+        return isinstance(kv_cache, PagedKVCacheAccessor) and kv_cache.dcp_size > 1
+
     def route_to_decode(
         self, seq_len_delta: BatchedSeqLenDelta | BatchedSeqLenDeltaView
     ) -> bool:
@@ -344,7 +349,7 @@ class AttnBackend(abc.ABC):
         """Return local mla result (partial_o, partial_lse)."""
 
         raise NotImplementedError(
-            f"{type(self).__name__} does not implement local MLA for decode cp"
+            f"{type(self).__name__} does not implement local MLA for DCP"
         )
 
     def mla(
@@ -376,6 +381,25 @@ class AttnBackend(abc.ABC):
             raise NotImplementedError(f"Unsupported type {type(q_pe)} for q_pe")
         if not isinstance(kv, torch.Tensor):
             raise NotImplementedError(f"Unsupported type {type(kv)} for kv")
+
+        if self._should_use_dcp(kv_cache):
+            # DCP partitions KV pages by owner, so every owner must compute all
+            # query heads and merge partial results across ranks. This applies to
+            # both prefill and decode; the indexer top-k already carries causality.
+            if get_cp_context().step_active:
+                raise NotImplementedError("DCP cannot be combined with PCP")
+            if not causal:
+                raise NotImplementedError("DCP only supports causal attention")
+            return self.mla_dcp(
+                q_nope,
+                q_pe,
+                kv_cache,
+                kv,
+                seq_len_delta=seq_len_delta,
+                softmax_scale=softmax_scale,
+                topk_indices=topk_indices,
+                topk_page_table=topk_page_table,
+            )
 
         if self.route_to_decode(seq_len_delta):
             return self.mla_decode(
@@ -1538,22 +1562,41 @@ class AttnBackend(abc.ABC):
         q_nope: torch.Tensor,  # [T, heads//tp_size, 512]
         q_pe: torch.Tensor,  # [T, heads//tp_size, 64]
         kv_cache: PagedKVCacheAccessor,
-        kv: torch.Tensor,  # [T,1,576] current decode token's kv_latent
+        kv: torch.Tensor,  # [T,1,576] current step's kv_latent per query row
         seq_len_delta: BatchedSeqLenDelta,
         softmax_scale=None,
         topk_indices: Optional[torch.Tensor] = None,
         topk_page_table: Optional[torch.Tensor] = None,
     ):
+        """Compute MLA over DCP owner-local KV and merge partials across owners.
+
+        Classic decode and prefill query rows use the same path. Causality comes
+        from the indexer's global top-k selection, so no extra mask is applied.
+        """
 
         comm_group = get_dcp_group()
 
         # Input Check
         if topk_page_table is not None:
-            raise NotImplementedError("MLA does not support topk_page_table")
+            raise NotImplementedError("DCP does not support topk_page_table")
         if topk_indices is None:
-            raise NotImplementedError("Decode-CP MLA requires global top-k token IDs")
+            raise NotImplementedError("DCP requires global top-k token IDs")
         if comm_group.group_size != kv_cache.dcp_size:
-            raise ValueError("Decode CP group size must match dcp_size")
+            raise ValueError("DCP group size must match dcp_size")
+        if "kv_lora_k_pe" not in kv_cache.kv:
+            raise NotImplementedError(
+                "DCP requires the packed kv_lora_k_pe cache layout"
+            )
+        if not seq_len_delta.is_decode_stage and (
+            getattr(self, "use_fp8_cache", False)
+            or getattr(self, "use_e5m2_cache", False)
+        ):
+            # The FP8 decode path needs prepare_metadata_for_decode(), which is
+            # not prepared for prefill steps. Keep prefill on the BF16 path until
+            # the FP8 sparse prefill path is validated.
+            raise NotImplementedError(
+                "DCP prefill currently supports BF16 KV cache only"
+            )
 
         # Append kv_latent/kv_cache which is assigned to this rank
         self._update_local_paged_mla_kv(kv_cache, kv, seq_len_delta)

@@ -447,6 +447,9 @@ Token layout used by Prefill Context Parallel: "interleaved" or "contiguous".
 ### Argument `infer.dcp_size`
 
 Number of Decode Context Parallel ranks used to shard historical KV pages.
+DCP reuses the TP group, so this is 1 or `tp_size`. It can be enabled on
+`multi_inst.role=decode` (PD) or `prefill_and_decode` (mixed, for debugging
+only; keep `prefill_chunk_size` small). Pure Prefill instances require 1.
 See `docs/en/DEVELOPMENT.md#parallelism` for details.
 
 *Default: `1`.*
