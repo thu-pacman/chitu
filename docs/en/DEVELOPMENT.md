@@ -540,12 +540,16 @@ torchrun --nnodes 1 \
 `infer.dcp_size=1` disables Decode Context Parallelism (DCP). To shard
 historical KV pages across Decode ranks, set `infer.dcp_size` equal to
 `infer.tp_size`; DCP currently reuses the TP group. Enabling DCP requires
-`multi_inst.role=decode`, `infer.cache_type=paged`, and a
-GLM-5.2 model. In a disaggregated deployment, keep `infer.dcp_size=1`
-on Prefill instances and set it to the TP size on Decode instances. Prefill
-instances can continue to use PP with DCP disabled. With Decode PP enabled,
-each stage shards only its own layers' KV across its TP/DCP group; DCP
-collectives stay within that stage.
+`infer.cache_type=paged` and a GLM-5.2 model, and either
+`multi_inst.role=decode` (PD disaggregation) or
+`multi_inst.role=prefill_and_decode` (mixed instance). In a disaggregated
+deployment, keep `infer.dcp_size=1` on Prefill instances and set it to the TP
+size on Decode instances. Prefill instances can continue to use PP with DCP
+disabled. With Decode PP enabled, each stage shards only its own layers' KV
+across its TP/DCP group; DCP collectives stay within that stage.
+
+In a mixed instance, prefill also uses DCP; this mode is intended for
+debugging only. Pure Prefill instances still require `infer.dcp_size=1`.
 
 `PagedKVCache` reserves one physical `S`-token page per rank for each logical
 `S * DCP`-token group. All ranks share the block IDs. Sequence page `p` belongs

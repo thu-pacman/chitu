@@ -42,28 +42,54 @@ logger = getLogger(__name__)
 
 
 def _dcp_size(args) -> int:
-    """Read Decode-CP size while keeping old configs equivalent to size 1."""
+    """Read DCP size while keeping old configs equivalent to size 1."""
 
     return int(args.infer.dcp_size)
 
 
 def _validate_dcp_config(args) -> int:
-    """Check supported Decode-CP layouts; size 1 keeps the ordinary path."""
+    """Check supported DCP layouts; size 1 keeps the ordinary path."""
 
     dcp_size = _dcp_size(args)
     if dcp_size < 1:
         raise ValueError(f"infer.dcp_size must be positive, got {dcp_size}")
     if dcp_size == 1:
         return dcp_size
-    if args.multi_inst.role != "decode":
-        raise ValueError("Decode CP requires multi_inst.role=decode (PD)")
+    if args.multi_inst.role not in ("decode", "prefill_and_decode"):
+        raise ValueError(
+            "DCP requires multi_inst.role=decode (PD) or prefill_and_decode (mixed)"
+        )
     if dcp_size != int(args.infer.tp_size):
         raise ValueError(
-            "Decode CP currently reuses the TP group, so infer.dcp_size "
+            "DCP currently reuses the TP group, so infer.dcp_size "
             f"must be 1 or infer.tp_size ({args.infer.tp_size}), got {dcp_size}"
         )
     if args.infer.cache_type != "paged":
-        raise ValueError("Decode CP requires infer.cache_type=paged")
+        raise ValueError("DCP requires infer.cache_type=paged")
+    if args.multi_inst.role == "prefill_and_decode":
+        # `absorb-kv-only` prefill goes through the reconstruct path, and
+        # `none` does not enter AttnBackend.mla(), so neither can use the DCP
+        # owner-partial attention.
+        if args.infer.mla_absorb not in ("absorb-without-precomp", "absorb"):
+            raise ValueError(
+                "DCP in a prefill_and_decode instance requires "
+                "infer.mla_absorb=absorb-without-precomp or absorb"
+            )
+        if int(args.infer.pcp_size) > 1:
+            raise ValueError("DCP cannot be combined with infer.pcp_size > 1")
+        logger.warning_once(
+            "DCP prefill is enabled in a prefill_and_decode instance; this path "
+            "is intended for debugging. Keep infer.prefill_chunk_size small "
+            f"(current: {args.infer.prefill_chunk_size}); the metadata gather is "
+            "O(dcp_size * chunk_tokens * index_topk)."
+        )
+        if bool(args.infer.use_cuda_graph):
+            logger.warning_once(
+                "Mixed DCP prefill/decode captures the DCP all-gather/all-to-all "
+                "in decode CUDA graphs while prefill issues them eagerly on the "
+                "same communicator. If graph replay hangs, retry with "
+                "infer.use_cuda_graph=False."
+            )
     return dcp_size
 
 

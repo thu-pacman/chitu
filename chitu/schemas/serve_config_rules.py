@@ -40,7 +40,10 @@ class ServeConfigRules(Callback):
                 f"num_blocks must be positive or -1 (got {num_blocks})"
             )
 
-        # 目前decode cp需要和TP复用同一组rank（要么开启cp CP = TP > 1；要么不开启cp CP = 1）
+        # DCP 复用 TP group。纯 decode 实例走 PD 分离；prefill_and_decode 混部
+        # 实例同时跑 prefill 和 decode，prefill 复用 DCP 的 sparse partial attention。
+        # 纯 prefill 实例（PD 分离）仍要求 dcp_size=1，因为 P→D 传输假设 prefill
+        # 持有完整 KV 页。
         dcp_config = (
             apply_multi_inst_override(config)
             if config.multi_inst.inst_id is not None
@@ -50,13 +53,19 @@ class ServeConfigRules(Callback):
         tp_size = int(dcp_config.infer.tp_size)
         if dcp_size < 1 or dcp_size not in {1, tp_size}:
             self._exit_with_error(
-                "dcp_size must be 1 or equal tp_size while Decode CP "
+                "dcp_size must be 1 or equal tp_size while DCP "
                 f"reuses the TP group (got dcp_size={dcp_size}, "
                 f"tp_size={tp_size})"
             )
 
-        if dcp_size > 1 and dcp_config.multi_inst.role != "decode":
-            self._exit_with_error("Decode CP requires multi_inst.role=decode (PD)")
+        if dcp_size > 1 and dcp_config.multi_inst.role not in {
+            "decode",
+            "prefill_and_decode",
+        }:
+            self._exit_with_error(
+                "DCP requires multi_inst.role=decode (PD) or "
+                "prefill_and_decode (mixed)"
+            )
 
         attn_type = config.infer.attn_type
         if attn_type == "npu":
