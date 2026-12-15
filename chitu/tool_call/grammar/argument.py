@@ -6,7 +6,10 @@ from typing import Callable
 
 from xgrammar.structural_tag import TagFormat
 
-from chitu.tool_call.grammar.arg_value import AbstractArgValueGrammar
+from chitu.tool_call.grammar.arg_value import (
+    AbstractArgValueGrammar,
+    argument_value_excludes,
+)
 
 
 class AbstractArgumentGrammar:
@@ -36,9 +39,14 @@ class ArgumentGrammar(AbstractArgumentGrammar):
         self.begin, self.sep, self.end = template.split(mark)
 
     def build(self, arg_name: str, arg_schema: dict) -> TagFormat:
+        # Pass the close tag down as an exclude; a raw text value must not contain it,
+        # or the grammar could not tell content from the value's end. The value grammar
+        # decides whether it applies (raw text) or ignores it (JSON).
         return TagFormat(
             begin=f"{self.begin}{self.escape(arg_name)}{self.sep}",
-            content=self.arg_value.build(arg_schema),
+            content=self.arg_value.build(
+                arg_schema, excludes=argument_value_excludes(self.end)
+            ),
             end=self.end,
         )
 

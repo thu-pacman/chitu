@@ -317,6 +317,41 @@ def test_glm47():
     run_parse(parser, data, "begin--mid--end", std_tools)
 
 
+def test_glm47_json_value_may_contain_region_end_tag():
+    # The value is JSON: the tag inside the string is content, and the grammar must
+    # accept it so constrained decoding can produce it at all.
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "test_type",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ka": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["ka"],
+                },
+            },
+        }
+    ]
+    data = (
+        "<tool_call>test_type<arg_key>ka</arg_key>"
+        '<arg_value>["</arg_value>"]</arg_value></tool_call>'
+    )
+    run_match("GLM47ToolParser", data, True, tools=tools)
+
+
+def test_glm47_string_value_cannot_contain_region_end_tag():
+    # A raw string value has no escape syntax for the tag, so the grammar keeps it out
+    # of the value; the parser can then end the value at the first occurrence.
+    data = (
+        "<tool_call>test_type<arg_key>ks</arg_key>"
+        "<arg_value>a</arg_value>b</arg_value></tool_call>"
+    )
+    run_match("GLM47ToolParser", data, False)
+
+
 def test_glm45():
     parser = "GLM45ToolParser"
     data = (
@@ -1018,6 +1053,35 @@ def test_argument_value_may_contain_the_region_end_tag():
     assert tools == [("Bash", '{"command": "echo \'</tool_call>\'"}')]
 
 
+def test_json_arguments_stream_is_not_aligned_to_tokens():
+    # Chunks are cut at token boundaries, not at JSON syntax: the opening quote can be
+    # the last character of a chunk, and the stop tag can be split across two. The
+    # string-state scanner keeps its state between pieces, so neither boundary changes
+    # the parsed arguments.
+    chunks = [
+        '<tool_call>\n{"name": "test_type", "arguments": {"ks": "',
+        "a</tool_",
+        'call>b"}}\n</tool_',
+        "call>",
+    ]
+
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    deltas = asyncio.run(
+        collect_deltas(_registere_parsers["Qwen3ToolParser"](TOOLS), stream())
+    )
+    assert aggregate(deltas) == ("", [("test_type", '{"ks": "a</tool_call>b"}')])
+    # The blob parser streams: the arguments must not arrive as one final delta.
+    arg_deltas = [
+        delta
+        for delta in deltas
+        if delta.tool_calls and delta.tool_calls[0].function.arguments
+    ]
+    assert len(arg_deltas) > 1
+
+
 def test_argument_value_may_contain_the_trigger_tag():
     data = glm_call("Bash", ("command", "echo '<tool_call>'"))
     content, tools = parse_both(data)
@@ -1289,9 +1353,8 @@ def corpus_text_and_call(content, name, arguments):
     return corpus_outcome(content, [(name, arguments)])
 
 
-# (parser, family, input, expected outcome). `hand-known-limit-*` marks a documented
-# tradeoff rather than "correct": a value containing its own end tag is cut there, as it
-# always was.
+# (parser, family, input, expected outcome). These rows lock the exact outcome; the
+# generated layer below checks invariants that must hold for every input.
 CORPUS_HAND = [
     (
         "GLM47ToolParser",
@@ -1355,9 +1418,69 @@ CORPUS_HAND = [
     ),
     (
         "Qwen3ToolParser",
-        "hand-known-limit-value-has-region-end",
+        "hand-value-has-region-end",
         '<tool_call>\n{"name": "test_type", "arguments": {"ks": "a</tool_call>b"}}\n</tool_call>',
-        corpus_text_and_call('b"}}\n</tool_call>', "test_type", '{"ks": "a'),
+        corpus_call("test_type", '{"ks": "a</tool_call>b"}'),
+    ),
+    # A JSON argument value may contain the argument's own closing tag inside a string
+    # literal. The tag is content there, so the value must not end at it; the value only
+    # ends at the first occurrence outside a string.
+    (
+        "GLM47ToolParser",
+        "hand-json-value-has-close-tag-glm47",
+        "<tool_call>test_type<arg_key>ka</arg_key>"
+        '<arg_value>["</arg_value>"]</arg_value></tool_call>',
+        corpus_call("test_type", '{"ka": ["</arg_value>"]}'),
+    ),
+    (
+        "GLM45ToolParser",
+        "hand-json-value-has-close-tag-glm45",
+        "<tool_call>test_type\n<arg_key>ka</arg_key>\n"
+        '<arg_value>["</arg_value>"]</arg_value>\n</tool_call>',
+        corpus_call("test_type", '{"ka": ["</arg_value>"]}'),
+    ),
+    (
+        "DeepSeekV32ToolParser",
+        "hand-json-value-has-close-tag-dsv32",
+        '<｜DSML｜function_calls>\n<｜DSML｜invoke name="test_type">\n'
+        '<｜DSML｜parameter name="ka" string="false">["</｜DSML｜parameter>"]'
+        "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+        corpus_call("test_type", '{"ka": ["</｜DSML｜parameter>"]}'),
+    ),
+    (
+        "DeepSeekV4ToolParser",
+        "hand-json-value-has-close-tag-dsv4",
+        '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="test_type">\n'
+        '<｜DSML｜parameter name="ka" string="false">["</｜DSML｜parameter>"]'
+        "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+        corpus_call("test_type", '{"ka": ["</｜DSML｜parameter>"]}'),
+    ),
+    (
+        "KimiK3ToolParser",
+        "hand-json-value-has-close-tag-k3",
+        '<|open|>call tool="test_type" index="1"<|sep|>'
+        '<|open|>argument key="ka" type="array"<|sep|>'
+        '["<|close|>argument<|sep|>"]<|close|>argument<|sep|><|close|>call<|sep|>',
+        corpus_call("test_type", '{"ka": ["<|close|>argument<|sep|>"]}'),
+    ),
+    # The quote before the tag is escaped, so the tag is still inside the string. A state
+    # machine that ignored the backslash would end the value one character too early.
+    (
+        "GLM47ToolParser",
+        "hand-json-value-escaped-quote-around-close-tag",
+        "<tool_call>test_type<arg_key>ka</arg_key>"
+        '<arg_value>["a\\"</arg_value>\\"b"]</arg_value></tool_call>',
+        corpus_call("test_type", '{"ka": ["a\\"</arg_value>\\"b"]}'),
+    ),
+    # Continuing past the tag must not eat the argument separator: the next argument
+    # still has to parse normally.
+    (
+        "GLM47ToolParser",
+        "hand-json-value-has-close-tag-then-next-arg",
+        "<tool_call>test_type<arg_key>ka</arg_key>"
+        '<arg_value>["</arg_value>"]</arg_value>'
+        "<arg_key>ks</arg_key><arg_value>x</arg_value></tool_call>",
+        corpus_call("test_type", '{"ka": ["</arg_value>"], "ks": "x"}'),
     ),
 ]
 

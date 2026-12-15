@@ -33,7 +33,6 @@ unknown/union/missing declared types.
 """
 
 from xgrammar.structural_tag import (
-    AnyTextFormat,
     ConstStringFormat,
     Format,
     RegexFormat,
@@ -52,6 +51,7 @@ from .grammar import (
     GrammarImplBase,
     JsonArgValueGrammar,
     PlainTextArgValueGrammar,
+    argument_value_excludes,
     ArgumentsGrammar,
     ToolGrammar,
     TypeDispatchArgumentGrammar,
@@ -143,17 +143,21 @@ class KimiK3PermissiveArgumentGrammar(AbstractArgumentGrammar):
     """
 
     def build(self, arg_name: str, arg_schema: dict) -> TagFormat:
+        end = ARGUMENT_CLOSE
         return TagFormat(
             begin=f'{ARGUMENT_OPEN}key="{_escape_attr_value(arg_name)}" type="',
             content=SequenceFormat(
                 elements=[
                     RegexFormat(pattern="|".join(_XTML_TYPES)),
                     ConstStringFormat(value='"<|sep|>'),
-                    # The value must not swallow the tag close.
-                    AnyTextFormat(excludes=["<|close|>"]),
+                    # Reuse the raw-text value grammar so the tag close is merged into
+                    # its excludes in one place, together with the close-tag token.
+                    PlainTextArgValueGrammar(excludes=["<|close|>"]).build(
+                        arg_schema, excludes=argument_value_excludes(end)
+                    ),
                 ]
             ),
-            end=ARGUMENT_CLOSE,
+            end=end,
         )
 
 
