@@ -1642,16 +1642,8 @@ def _update_tasks_preferred_dp_rank(
             # --- Layer 2: prefix-cache gate ---
             best_cached_rate = -1.0
             best_dp_rank = min_load_rank
-            for dp_rank in range(dp_size):
-                cache_managers = list(Backend.cache_managers[dp_rank].values())
-                cached_tokens = task.prefix_tokens_len
-                for cache_manager in cache_managers:
-                    manager_cached_tokens = (
-                        cache_manager.num_cached_blocks(task)
-                        * cache_manager.block_size
-                        * cache_manager.dcp_size
-                    )
-                    cached_tokens = min(cached_tokens, manager_cached_tokens)
+            for dp_rank, scheduler in enumerate(Backend.schedulers):
+                cached_tokens = scheduler._num_prefill_cached_tokens(task)
                 if task.prefix_tokens_len > 0:
                     cached_rate = cached_tokens / task.prefix_tokens_len
                 else:
