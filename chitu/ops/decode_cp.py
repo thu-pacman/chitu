@@ -8,6 +8,11 @@ from chitu.ops.utils import make_op_dispatcher
 
 
 from chitu.optdep import triton
+from chitu.distributed.dcp_exchange import (
+    can_use_fused_dcp_exchange,
+    dcp_fused_exchange,
+    prepare_dcp_fused_exchange,
+)
 
 if triton:
     from chitu.ops.triton_ops import merge_dcp_attention_partials_triton
@@ -326,3 +331,85 @@ def merge_dcp_attention_partials_torch(
 merge_dcp_attention_partials.register_candidate("triton")
 if triton:
     merge_dcp_attention_partials.register("triton")(merge_dcp_attention_partials_triton)
+
+
+@make_op_dispatcher(op_name="dcp_exchange_and_combine_partials")
+def _dcp_exchange_and_combine_partials(
+    partial_o: torch.Tensor,
+    partial_lse: torch.Tensor,
+    comm_group,
+    impl: str = "auto",
+) -> torch.Tensor:
+    """Exchange DCP head shards and combine partial attention using LSE.
+
+    ``partial_o`` is BF16 ``[T, group_size * local_heads, head_dim]`` and
+    ``partial_lse`` is FP32 ``[T, group_size * local_heads]``; destination rank
+    ``c`` owns global heads ``[c * local_heads, (c + 1) * local_heads)``.
+
+    ``impl="auto"`` uses the CUDA-IPC fused exchange when supported (same-node
+    DCP group, BF16 partial, head_dim divisible by 4, T <= max decode tokens)
+    and falls back to pack + NCCL all-to-all + merge otherwise. The symmetric
+    buffer is prepared before dispatch; the resolver itself is side-effect-free.
+    """
+    raise NotImplementedError
+
+
+@_dcp_exchange_and_combine_partials.register_auto
+def _auto_dcp_exchange_and_combine_partials(
+    partial_o: torch.Tensor,
+    partial_lse: torch.Tensor,
+    comm_group,
+):
+    if can_use_fused_dcp_exchange(partial_o, partial_lse, comm_group):
+        return "fused"
+    return "nccl"
+
+
+def _dcp_exchange_and_combine_partials_fused(
+    partial_o: torch.Tensor,
+    partial_lse: torch.Tensor,
+    comm_group,
+) -> torch.Tensor:
+    return dcp_fused_exchange(partial_o, partial_lse, comm_group)
+
+
+_dcp_exchange_and_combine_partials.register_candidate("fused")
+if triton:
+    _dcp_exchange_and_combine_partials.register("fused")(
+        _dcp_exchange_and_combine_partials_fused
+    )
+
+
+@_dcp_exchange_and_combine_partials.register("nccl")
+def _dcp_exchange_and_combine_partials_nccl(
+    partial_o: torch.Tensor,
+    partial_lse: torch.Tensor,
+    comm_group,
+) -> torch.Tensor:
+    group_size = comm_group.group_size
+    send = pack_dcp_partials(partial_o, partial_lse, group_size)
+    if group_size == 1:
+        received = send
+    else:
+        received = torch.empty_like(send)
+        comm_group.all_to_all_single(received, send)
+    return merge_dcp_attention_partials(received)
+
+
+def dcp_exchange_and_combine_partials(
+    partial_o: torch.Tensor,
+    partial_lse: torch.Tensor,
+    comm_group,
+    *,
+    impl: str = "auto",
+) -> torch.Tensor:
+    """Exchange DCP head shards and combine partial attention using LSE."""
+    if partial_o.shape[0] == 0:
+        return partial_o.new_empty(
+            (0, partial_o.shape[1] // comm_group.group_size, partial_o.shape[2])
+        )
+    if impl != "nccl":
+        prepare_dcp_fused_exchange(partial_o, partial_lse, comm_group)
+    return _dcp_exchange_and_combine_partials(
+        partial_o, partial_lse, comm_group, impl=impl
+    )

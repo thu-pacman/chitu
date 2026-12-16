@@ -104,4 +104,7 @@ from chitu.ops.indexer_score_bf16 import (
     bf16_index_score_paged_kv,
     bf16_index_score_ragged_qk_dsv32,
 )
-from chitu.ops.decode_cp import merge_dcp_attention_partials
+from chitu.ops.decode_cp import (
+    merge_dcp_attention_partials,
+    dcp_exchange_and_combine_partials,
+)

@@ -463,3 +463,229 @@ def merge_dcp_attention_partials_triton(
         num_warps=4,
     )
     return output
+
+
+@triton.jit
+def dcp_exchange_partials_kernel(
+    o_ptr,  # BF16 [T, C*H, D]
+    lse_ptr,  # FP32 [T, C*H]
+    out_ptr,  # BF16 [T, H, D]
+    own_base,  # INT64, byte address of this rank's symmetric buffer
+    peer_ptrs,  # INT64 [C], byte addresses of each rank's symmetric buffer
+    seq_ptr,  # INT32 [ROWS_MAX]
+    rows,  # T * H
+    rank,  # rank in the DCP group
+    D: tl.constexpr,
+    H: tl.constexpr,
+    C: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    ROWS_MAX: tl.constexpr,
+    VALUES_OFF: tl.constexpr,
+    LSE_OFF: tl.constexpr,
+    FLAGS_OFF: tl.constexpr,
+    THREADS: tl.constexpr,
+):
+    """Fused all-to-all + LSE merge over a persistent grid.
+
+    Every block handles the same row subset on all ranks. The grid is capped to
+    the number of concurrently resident blocks, so all peer blocks for a row are
+    resident and waiting for that row's flags cannot deadlock.
+
+    A block first sends all rows in its subset and publishes their flags after a
+    single system-scope fence. It then waits for the peers' flags row by row and
+    merges its own buffer locally. The per-row epoch is kept in device memory and
+    the buffer has two slots selected by epoch parity, so a rank can be one call
+    ahead without overwriting data another rank is still merging. The merge is
+    kept separate from merge_dcp_attention_partials_kernel because the fused path
+    reads separate BF16 values and FP32 LSE fields from the symmetric buffer
+    instead of unpacking the NCCL wire format.
+
+    Dimensions: C is the DCP group size (sender count / peer count), H is the
+    number of local heads per rank, D is the per-head value width, BLOCK_D is D
+    rounded up to a power of two for the symmetric buffer rows, and rows is
+    T * H. Values are packed as int64 words of four consecutive BF16 lanes.
+    Source and output rows are tightly packed with D // 4 words per head row,
+    while symmetric-buffer rows are padded to BLOCK_D // 4 words.
+    """
+
+    pid = tl.program_id(0)
+    num_blocks = tl.num_programs(0)
+    own_base = tl.multiple_of(own_base, 256)
+    num_words: tl.constexpr = BLOCK_D // 4
+    offs = tl.arange(0, num_words)
+    word_mask = offs * 4 < D
+    o64 = o_ptr.to(tl.pointer_type(tl.int64))
+    out64 = out_ptr.to(tl.pointer_type(tl.int64))
+    owners = tl.arange(0, C)
+
+    # Phase 1: send all rows assigned to this block.
+    row = pid
+    while row < rows:
+        # A Triton scalar load/store executes per thread; use one scalar atomic
+        # so all threads observe the same per-row epoch.
+        seq = tl.atomic_add(seq_ptr + row, 1, sem="acq_rel", scope="gpu") + 1
+        slot = seq & 1
+        t = row // H
+        h = row % H
+        send_base = (slot * ROWS_MAX + row) * C + rank
+        for dest in tl.static_range(C):
+            head = dest * H + h
+            src_row = (t * (C * H) + head) * (D // 4)
+            peer = tl.multiple_of(tl.load(peer_ptrs + dest), 256)
+            lse = tl.load(lse_ptr + t * (C * H) + head)
+            tl.store(
+                (peer + LSE_OFF + 4 * send_base).to(tl.pointer_type(tl.float32)),
+                lse,
+            )
+            vals = tl.load(o64 + src_row + offs, mask=word_mask, other=0)
+            val_byte = VALUES_OFF + 8 * (send_base * num_words + offs)
+            tl.store(
+                (peer + val_byte).to(tl.pointer_type(tl.int64)),
+                vals,
+                mask=word_mask,
+            )
+        row += num_blocks
+
+    # One system-scope fence covers all rows sent by this block. The barriers
+    # order every thread's fence completion before the flag stores are issued.
+    tl.debug_barrier()
+    fence_tok = tl.arange(0, THREADS)
+    tl.inline_asm_elementwise(
+        "fence.acq_rel.sys; mov.u32 $0, $1;",
+        "=r,r",
+        [fence_tok],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+    tl.debug_barrier()
+
+    # Publish flags for all rows assigned to this block.
+    row = pid
+    while row < rows:
+        # Reload the local epoch from L2: the send loop only kept it inside the
+        # atomic broadcast and other threads must observe the same value.
+        seq = tl.load(seq_ptr + row, cache_modifier=".cg")
+        slot = seq & 1
+        send_base = (slot * ROWS_MAX + row) * C + rank
+        for dest in tl.static_range(C):
+            peer = tl.multiple_of(tl.load(peer_ptrs + dest), 256)
+            tl.store(
+                (peer + FLAGS_OFF + 4 * send_base).to(tl.pointer_type(tl.int32)),
+                seq,
+            )
+        row += num_blocks
+    tl.debug_barrier()
+
+    # Phase 2: wait for peers' flags row by row and merge locally.
+    row = pid
+    while row < rows:
+        seq = tl.load(seq_ptr + row, cache_modifier=".cg")
+        slot = seq & 1
+        recv_base = (slot * ROWS_MAX + row) * C + owners
+        fptr = (own_base + FLAGS_OFF + 4 * recv_base).to(tl.pointer_type(tl.int32))
+        # Volatile loads bypass the L1 cache and poll the peer-written flags.
+        seen = tl.load(fptr, volatile=True)
+        pending = tl.sum((seen != seq).to(tl.int32), axis=0)
+        while pending > 0:
+            seen = tl.load(fptr, volatile=True)
+            pending = tl.sum((seen != seq).to(tl.int32), axis=0)
+        tl.debug_barrier()
+        fence_tok = tl.arange(0, THREADS)
+        tl.inline_asm_elementwise(
+            "fence.acq_rel.sys; mov.u32 $0, $1;",
+            "=r,r",
+            [fence_tok],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+        row_base = (slot * ROWS_MAX + row) * C
+        # First pass: max LSE over owners for numerically stable softmax.
+        max_lse = -float("inf")
+        has_any = False
+        for owner in tl.static_range(C):
+            lse = tl.load(
+                (own_base + LSE_OFF + 4 * (row_base + owner)).to(
+                    tl.pointer_type(tl.float32)
+                ),
+                cache_modifier=".cg",
+            )
+            finite = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
+            max_lse = tl.maximum(max_lse, tl.where(finite, lse, -float("inf")))
+            has_any = has_any | finite
+        safe_max = tl.where(has_any, max_lse, 0.0)
+        acc0 = tl.zeros((num_words,), dtype=tl.float32)
+        acc1 = tl.zeros((num_words,), dtype=tl.float32)
+        acc2 = tl.zeros((num_words,), dtype=tl.float32)
+        acc3 = tl.zeros((num_words,), dtype=tl.float32)
+        denom = 0.0
+        for owner in tl.static_range(C):
+            lse = tl.load(
+                (own_base + LSE_OFF + 4 * (row_base + owner)).to(
+                    tl.pointer_type(tl.float32)
+                ),
+                cache_modifier=".cg",
+            )
+            finite = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
+            weight = tl.where(
+                finite, tl.exp(tl.where(finite, lse, 0.0) - safe_max), 0.0
+            )
+            denom = denom + weight
+            vaddr = own_base + VALUES_OFF + 8 * ((row_base + owner) * num_words + offs)
+            packed_vals = tl.load(
+                vaddr.to(tl.pointer_type(tl.int64)),
+                mask=word_mask,
+                other=0,
+                cache_modifier=".cg",
+            )
+            # Extract the four little-endian BF16 lanes from each int64 word.
+            u0 = (packed_vals & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            u1 = (
+                ((packed_vals >> 16) & 0xFFFF)
+                .to(tl.uint16)
+                .to(tl.bfloat16, bitcast=True)
+            )
+            u2 = (
+                ((packed_vals >> 32) & 0xFFFF)
+                .to(tl.uint16)
+                .to(tl.bfloat16, bitcast=True)
+            )
+            u3 = (
+                ((packed_vals >> 48) & 0xFFFF)
+                .to(tl.uint16)
+                .to(tl.bfloat16, bitcast=True)
+            )
+            acc0 = acc0 + u0.to(tl.float32) * weight
+            acc1 = acc1 + u1.to(tl.float32) * weight
+            acc2 = acc2 + u2.to(tl.float32) * weight
+            acc3 = acc3 + u3.to(tl.float32) * weight
+        # Repack the four merged BF16 lanes for one int64 output store.
+        m0 = (
+            tl.where(has_any, acc0 / denom, 0.0)
+            .to(tl.bfloat16)
+            .to(tl.uint16, bitcast=True)
+            .to(tl.int64)
+        )
+        m1 = (
+            tl.where(has_any, acc1 / denom, 0.0)
+            .to(tl.bfloat16)
+            .to(tl.uint16, bitcast=True)
+            .to(tl.int64)
+        )
+        m2 = (
+            tl.where(has_any, acc2 / denom, 0.0)
+            .to(tl.bfloat16)
+            .to(tl.uint16, bitcast=True)
+            .to(tl.int64)
+        )
+        m3 = (
+            tl.where(has_any, acc3 / denom, 0.0)
+            .to(tl.bfloat16)
+            .to(tl.uint16, bitcast=True)
+            .to(tl.int64)
+        )
+        packed = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
+        tl.store(out64 + row * (D // 4) + offs, packed, mask=word_mask)
+        row += num_blocks
