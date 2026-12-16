@@ -14,18 +14,24 @@ from chitu.optdep import triton
 @pytest.mark.parametrize("batch_size", [0, 1, 2])
 @pytest.mark.parametrize("n_heads,in_feats,out_feats", [(16, 128, 512), (16, 512, 128)])
 @pytest.mark.parametrize("compute_dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("soft_fp8", [False, True])
+@pytest.mark.parametrize("weight_only", [False, True])
 @pytest.mark.skipif(not triton, reason="triton is not available")
 def test_blockfp8_einsum_shc_hdc_shd(
-    n_heads, batch_size, in_feats, out_feats, compute_dtype, soft_fp8, record_benchmark
+    n_heads,
+    batch_size,
+    in_feats,
+    out_feats,
+    compute_dtype,
+    weight_only,
+    record_benchmark,
 ):
     set_global_args(
-        OmegaConf.create({"infer": {"soft_fp8": False}}),
+        OmegaConf.create({"infer": {"raise_lower_bit_float_to": "float8_e4m3fn"}}),
         need_ensure=False,
         need_preprocess=False,
     )
     torch.set_default_dtype(compute_dtype)
-    if not soft_fp8 and (
+    if not weight_only and (
         not is_nvidia() or not torch.cuda.get_device_capability() >= (9, 0)
     ):
         pytest.skip("This test requires NVIDIA GPU with compute capability >= 9.0")
@@ -42,20 +48,20 @@ def test_blockfp8_einsum_shc_hdc_shd(
     # In order to support PyTorch versions that does not support torch.float8_e4m3fn, soft
     # FP8 ops always use UINT8 to hold the bits of FP8. This is only applied to soft FP8
     # case rather than hard FP8. See Backend._handle_quantized_weights_casting for details.
-    if soft_fp8:
+    if weight_only:
         weight = weight.view(torch.uint8)
 
     scale = torch.randn(
         (n_heads, out_feats // 128, in_feats // 128), dtype=torch.float32, device="cuda"
     )
     torch_out = blockfp8_einsum_shc_hdc_shd(
-        q_nope, weight, scale, soft_fp8=soft_fp8, impl="torch"
+        q_nope, weight, scale, weight_only=weight_only, impl="torch"
     )
 
     # Method B: combine correctness test and benchmark
     triton_out = record_benchmark.run(
         lambda: blockfp8_einsum_shc_hdc_shd(
-            q_nope, weight, scale, soft_fp8=soft_fp8, impl="triton"
+            q_nope, weight, scale, weight_only=weight_only, impl="triton"
         ),
         in_feats=in_feats,
         impl="triton",

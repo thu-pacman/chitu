@@ -10,9 +10,9 @@ import functools
 import torch
 
 from chitu.lazy import eval_lazy
-from chitu.device_type import is_blackwell, is_hygon
+from chitu.device_type import is_hygon
 from chitu.global_vars import get_global_args
-from chitu.utils import parse_dtype, ceil_div
+from chitu.utils import ceil_div
 from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
 
 from chitu.distributed.comm_group import CommGroup
@@ -106,21 +106,21 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         dispatch_use_fp8 = False
         round_scale_to_pow2 = False
+        # `may_fuse_quant` is the act type the selected experts implementation
+        # computes with, so a "blockfp8" value already implies FP8 compute is
+        # available on this platform. Act type "blockfp4" (Blackwell experts)
+        # dispatches bf16: those experts quantize activations inside their kernels.
         if (
             may_fuse_quant == "blockfp8"
             and may_fuse_quant_kwargs.get(
                 "scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE
             )
             == DEFAULT_SCALE_BLOCK_SHAPE
-            and parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize
-            <= 1
         ):
             dispatch_use_fp8 = True
             round_scale_to_pow2 = may_fuse_quant_kwargs.get(
                 "round_scale_to_pow2", False
             )
-        if may_fuse_quant == "blockfp4" and not is_blackwell():
-            dispatch_use_fp8 = True
         if dispatch_use_fp8:
             from chitu.ops.quant.blockfp8 import blockfp8_act_quant
 

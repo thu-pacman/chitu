@@ -5,17 +5,18 @@
 # This file serves a demo of how to do a quantization on engine startup. Currently
 # no model config inherits from this config.
 #
-# A quantized source (`from: <quant>`) can additionally claim its detail arguments
-# with `from_kwargs`, e.g. `from_kwargs: {round_scale_to_pow2: false}` for a blockfp8
-# source. An unquantized source has no detail arguments.
+# A quantized source (`from_weight_type: <quant>`) can additionally claim its detail
+# arguments with `from_kwargs`, e.g. `from_kwargs: {round_scale_to_pow2: false}` for
+# a blockfp8 source. An unquantized source has no detail arguments.
 
 - model: '.'
   rules:
     - regex : 'mlp\.gate\.'
-      type : null
+      weight_type : null
     - regex : 'layers\.'
-      from : null  # <- this field sets the source quant: quant in checkpoint file
+      from_weight_type : null  # <- this field sets the source weight quant: quant in checkpoint file
       # If needed, set `from_kwargs` for detailed source quant arguments
-      type : blockfp8  # <- this field sets the target quant: quant to run
-      kwargs:  # <- this field sets detaild target quant argument
+      weight_type : blockfp8  # <- this field sets the target weight quant: quant to run
+      act_type    : blockfp8  # <- this field sets the target act quant: quant to run
+      kwargs:  # <- this field sets detailed target quant arguments
         round_scale_to_pow2: true

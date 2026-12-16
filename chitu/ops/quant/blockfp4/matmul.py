@@ -16,13 +16,13 @@ from chitu.optdep import triton, chitu_backend, hard_fp4_kernels, cinfer_ascendc
 
 if triton:
     from chitu.ops.triton_ops import (
-        soft_fp4_raise_to_fp8_blockfp4_gemm_triton,
-        soft_fp4_raise_to_bf16_blockfp4_gemm_triton,
+        fp4_raise_to_fp8_blockfp4_gemm_triton,
+        weight_only_blockfp4_gemm_triton,
     )
 
 
 @make_op_dispatcher
-def soft_fp4_raise_to_fp8_blockfp4_gemm(
+def fp4_raise_to_fp8_blockfp4_gemm(
     a: torch.Tensor,
     a_s: torch.Tensor,
     b: Packed4BitWeightAlongK,
@@ -48,20 +48,20 @@ def soft_fp4_raise_to_fp8_blockfp4_gemm(
     raise NotImplementedError
 
 
-@soft_fp4_raise_to_fp8_blockfp4_gemm.register_auto
-def _auto_soft_fp4_raise_to_fp8_blockfp4_gemm():
+@fp4_raise_to_fp8_blockfp4_gemm.register_auto
+def _auto_fp4_raise_to_fp8_blockfp4_gemm():
     return "triton"
 
 
-soft_fp4_raise_to_fp8_blockfp4_gemm.register_candidate("triton")
+fp4_raise_to_fp8_blockfp4_gemm.register_candidate("triton")
 if triton:
-    soft_fp4_raise_to_fp8_blockfp4_gemm.register("triton")(
-        soft_fp4_raise_to_fp8_blockfp4_gemm_triton
+    fp4_raise_to_fp8_blockfp4_gemm.register("triton")(
+        fp4_raise_to_fp8_blockfp4_gemm_triton
     )
 
 
 @make_op_dispatcher
-def soft_fp4_raise_to_bf16_blockfp4_gemm(
+def weight_only_blockfp4_gemm(
     a: torch.Tensor,
     b: Packed4BitWeightAlongK,
     b_s: torch.Tensor,
@@ -83,20 +83,18 @@ def soft_fp4_raise_to_bf16_blockfp4_gemm(
     raise NotImplementedError
 
 
-@soft_fp4_raise_to_bf16_blockfp4_gemm.register_auto
-def _auto_soft_fp4_raise_to_bf16_blockfp4_gemm():
+@weight_only_blockfp4_gemm.register_auto
+def _auto_weight_only_blockfp4_gemm():
     return "triton"
 
 
-soft_fp4_raise_to_bf16_blockfp4_gemm.register_candidate("triton")
+weight_only_blockfp4_gemm.register_candidate("triton")
 if triton:
-    soft_fp4_raise_to_bf16_blockfp4_gemm.register("triton")(
-        soft_fp4_raise_to_bf16_blockfp4_gemm_triton
-    )
+    weight_only_blockfp4_gemm.register("triton")(weight_only_blockfp4_gemm_triton)
 
 
 @make_op_dispatcher
-def soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+def weight_only_blockfp4_single_scale_gemm(
     x: torch.Tensor,
     weight: Packed4BitWeightNPUNative,
     weight_scale: torch.Tensor,
@@ -117,16 +115,14 @@ def soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
     raise NotImplementedError
 
 
-@soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm.register_auto
-def _auto_soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm():
+@weight_only_blockfp4_single_scale_gemm.register_auto
+def _auto_weight_only_blockfp4_single_scale_gemm():
     return "npu"
 
 
-@soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm.register(
-    "npu", available=bool(cinfer_ascendc)
-)
+@weight_only_blockfp4_single_scale_gemm.register("npu", available=bool(cinfer_ascendc))
 @single_dispatch_lazy_tensor
-def soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm_npu(
+def weight_only_blockfp4_single_scale_gemm_npu(
     x: torch.Tensor,
     weight: Packed4BitWeightNPUNative,
     weight_scale: torch.Tensor,

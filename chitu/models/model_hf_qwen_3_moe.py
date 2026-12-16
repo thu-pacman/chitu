@@ -14,8 +14,9 @@ from chitu.models.model import MoeGate, ParallelMoeBlock
 from chitu.models.model_hf_llama import TransformerBlockHFLlama, TransformerHFLlama
 from chitu.muxi_utils import NormalMoeExpertsMuxiLayout, Blockfp8MoeExpertsMuxiLayout
 from chitu.quantization import (
+    QuantTypes,
     QuantizationRegistry,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.distributed.parallel_state import get_etp_size
@@ -70,7 +71,7 @@ def Qwen3MoeExperts(
     experts_start_idx: int,
     experts_end_idx: int,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     *,
     checkpoint_prefix: str | CheckpointPrefix,
 ):
@@ -82,10 +83,12 @@ def Qwen3MoeExperts(
         experts_end_idx,
         ("gate_proj", "up_proj"),
     )
-    quant = get_quant_from_checkpoint_prefix(
+    weight_type, _ = get_quant_types_from_checkpoint_prefix(
         gate_up_quant_prefix, args.weight_act_quant.rules
     )
-    merge_gate_up = quant in QuantizationRegistry._allowed_quant_for_merge_gate_up
+    merge_gate_up = (
+        weight_type in QuantizationRegistry._allowed_weight_type_for_merge_gate_up
+    )
     if base_moe_experts_class is None:
         base_moe_experts_class = (
             QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
@@ -113,7 +116,7 @@ class ParallelMoeBlockQwen3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -124,14 +127,16 @@ class ParallelMoeBlockQwen3(ParallelMoeBlock):
             moe_impl = get_moe_impl()
 
         quant_kwargs = dict(quant_kwargs)
-        if "blockfp4" not in quant_kwargs:
-            quant_kwargs["blockfp4"] = {}
-        if "blockfp4_merged" not in quant_kwargs:
-            quant_kwargs["blockfp4_merged"] = {}
+        quant_kwargs.setdefault(("blockfp4", "blockfp4"), {})
+        quant_kwargs.setdefault(("blockfp4_merged", "blockfp4"), {})
         if hasattr(args, "no_input_scale"):
-            quant_kwargs["blockfp4"]["no_input_scale"] = args.no_input_scale
-            quant_kwargs["blockfp4_merged"]["no_input_scale"] = args.no_input_scale
-        quant_kwargs["blockfp4_merged"]["merged_global_scale"] = True
+            quant_kwargs[("blockfp4", "blockfp4")][
+                "no_input_scale"
+            ] = args.no_input_scale
+            quant_kwargs[("blockfp4_merged", "blockfp4")][
+                "no_input_scale"
+            ] = args.no_input_scale
+        quant_kwargs[("blockfp4_merged", "blockfp4")]["merged_global_scale"] = True
 
         if isinstance(moe_impl, MoEImplEP):
             num_local_slots = moe_impl.load_balancer[layer_id].get_num_local_slots()
@@ -173,13 +178,13 @@ class TransformerBlockHFQwen3Moe(TransformerBlockHFLlama):
     ):
         checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
         base_moe_experts_class = None
-        quant = get_quant_from_checkpoint_prefix(
+        weight_type, _ = get_quant_types_from_checkpoint_prefix(
             checkpoint_prefix / "mlp", args.weight_act_quant.rules
         )
         if op_impl == "muxi_custom_kernel":
-            if quant is None:
+            if weight_type is None:
                 base_moe_experts_class = NormalMoeExpertsMuxiLayout
-            elif quant == "blockfp8":
+            elif weight_type == "blockfp8":
                 base_moe_experts_class = Blockfp8MoeExpertsMuxiLayout
             else:
                 raise NotImplementedError(
@@ -245,7 +250,7 @@ class TransformerHFQwen3Moe(TransformerHFLlama):
         ]
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -260,10 +265,12 @@ class TransformerHFQwen3Moe(TransformerHFLlama):
                     f"{layer_id}.mlp.experts.{local_experts[layer_id][0]}.{w}.{part}"
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
-                for part in self._get_2d_out_x_in_tensor_names(quant, quant_kwargs)
-                + self._get_2d_in_x_out_tensor_names(quant)
-                + self._get_1d_in_tensor_names(quant)
-                + self._get_1d_out_tensor_names(quant, quant_kwargs)
+                for part in self._get_2d_out_x_in_tensor_names(
+                    weight_type, quant_kwargs
+                )
+                + self._get_2d_in_x_out_tensor_names(weight_type)
+                + self._get_1d_in_tensor_names(weight_type)
+                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."

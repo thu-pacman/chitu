@@ -357,7 +357,7 @@ def live_req(monkeypatch):
     req.collect_latency_metrics = False
     req.request_id = "req-live"
     req.prompt_len = 10
-    # add_data truncates at max_new_tokens; the fake request needs a budget
+    # add_tokens truncates at max_new_tokens; the fake request needs a budget
     req.max_new_tokens = 128
     req.num_hit_tokens = 0
     req.async_stream = stream
@@ -381,7 +381,7 @@ def test_prompt_cache_chunks_accumulate_and_freeze(monkeypatch):
     req.record_prompt_cache_hit(4, 6)
     req.record_prompt_cache_hit(8, 20)
     assert req.num_hit_tokens == 8
-    req.add_data(1)
+    req.add_tokens([1])
     req.record_prompt_cache_hit(0, 10)
     assert req.async_stream.input_cached_tokens == req.num_hit_tokens == 8
 
@@ -406,9 +406,9 @@ def test_latency_uses_batch_arrival_before_stream_parsing(monkeypatch):
 
     monkeypatch.setattr(req.async_stream.output_parser, "update", slow_parse)
     with metrics_runtime_context(MetricContext(is_frontend=True)):
-        req.add_data([1, 2])
+        req.add_tokens([1, 2])
         now = 12.0
-        req.add_data([3, 0])
+        req.add_tokens([3, 0])
         req.stop_stream(FinishReason.STOP)
         assert REGISTRY.get_sample_value("chitu_time_to_first_token_seconds_sum") == 1
         assert REGISTRY.get_sample_value("chitu_inter_token_latency_seconds_count") == 2
@@ -431,7 +431,7 @@ def test_messages_waits_for_input_stats_but_not_full_generation(monkeypatch, fin
         req.record_prompt_cache_hit(0, 6)
         if finish in {"token", "eos"}:
             # Run actual production methods from a background thread.
-            await asyncio.to_thread(req.add_data, 1 if finish == "token" else 0)
+            await asyncio.to_thread(req.add_tokens, [1 if finish == "token" else 0])
             event = events([await asyncio.wait_for(first, 1)])[0]
             assert event["message"]["usage"]["input_tokens"] == 4
             assert not req.finished
@@ -462,11 +462,11 @@ def test_pd_to_dp_input_stats_transport_and_latching(monkeypatch):
     status = manager._transfer_done_states[req.request_id]
     assert status.input_cached_tokens == 6
     req.num_hit_tokens = status.input_cached_tokens
-    req.add_data(status.first_token)
+    req.add_tokens([status.first_token])
     sender = DPTokenSender()
     frames = []
     sender._send_data = frames.append
-    sender.send_token(
+    sender.send_tokens(
         req.request_id, [1], input_cached_tokens=req.async_stream.input_cached_tokens
     )
     sender.send_finish(
@@ -530,7 +530,7 @@ def test_dp_stream_wrapper_sends_input_stats_or_error(monkeypatch, ending):
     req.async_stream = wrapped
     req.record_prompt_cache_hit(0, 6)
     if ending in {"token", "eos"}:
-        req.add_data(1 if ending == "token" else 0)
+        req.add_tokens([1 if ending == "token" else 0])
     req.stop_stream(
         FinishReason.ERROR if ending == "error" else FinishReason.STOP,
         error="failed" if ending == "error" else None,
@@ -590,7 +590,7 @@ def test_actual_evict_hook_resets_only_before_output(monkeypatch, output_started
     Task.set_inc_hit_tokens(task, 6)
     task.consumed_req_tokens = 6
     if output_started:
-        req.add_data(1)
+        req.add_tokens([1])
     NoopTaskEvictHook().on_evict_done(task)
     assert task.task_type == TaskType.Prefill
     assert task.consumed_req_tokens == 0

@@ -20,7 +20,7 @@ has_marlin = bool(chitu_backend) and hasattr(chitu_backend, "gptq_marlin_gemm")
 if triton:
     from chitu.ops.triton_ops import (
         blockfp8_gemm_triton,
-        soft_fp8_blockfp8_gemm_triton,
+        weight_only_blockfp8_gemm_triton,
     )
 if has_marlin:
     from chitu_backend import gptq_marlin_gemm
@@ -163,7 +163,7 @@ def _gcu_blockfp8_gemm(
 
 
 @make_op_dispatcher
-def soft_fp8_blockfp8_gemm(
+def weight_only_blockfp8_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -185,15 +185,15 @@ def soft_fp8_blockfp8_gemm(
     raise NotImplementedError
 
 
-@soft_fp8_blockfp8_gemm.register_auto
-def _auto_soft_fp8_blockfp8_gemm():
+@weight_only_blockfp8_gemm.register_auto
+def _auto_weight_only_blockfp8_gemm():
     if is_enflame():
         # Enflame GCU has no fused soft-FP8 GEMM kernel. Selecting the Triton
         # impl here would hang the Triton autotuner on the GCU synchronize
         # during `do_bench` (see the DSV4 warmup hang). Let the caller's
         # existing fallback engage: soft-fp8 weight dequant (torch) + linear.
         raise NotImplementedError(
-            "soft_fp8_blockfp8_gemm is not implemented on Enflame; "
+            "weight_only_blockfp8_gemm is not implemented on Enflame; "
             "fall back to soft-fp8 dequant + torch linear"
         )
     if triton:
@@ -203,14 +203,14 @@ def _auto_soft_fp8_blockfp8_gemm():
     raise NotImplementedError("No supported implementation found")
 
 
-soft_fp8_blockfp8_gemm.register_candidate("triton")
+weight_only_blockfp8_gemm.register_candidate("triton")
 if triton:
-    soft_fp8_blockfp8_gemm.register("triton")(soft_fp8_blockfp8_gemm_triton)
+    weight_only_blockfp8_gemm.register("triton")(weight_only_blockfp8_gemm_triton)
 
 
-@soft_fp8_blockfp8_gemm.register("npu", available=bool(torch_npu))
+@weight_only_blockfp8_gemm.register("npu", available=bool(torch_npu))
 @single_dispatch_lazy_tensor
-def soft_fp8_blockfp8_gemm_npu(
+def weight_only_blockfp8_gemm_npu(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -275,7 +275,7 @@ def get_marlin_workspace(
 
 
 @single_dispatch_lazy_tensor
-def soft_fp8_blockfp8_gemm_marlin(
+def weight_only_blockfp8_gemm_marlin(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,

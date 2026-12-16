@@ -31,7 +31,7 @@ def _patch_transformers_activations_for_awq() -> None:
         return
 
 
-@QuantizationRegistry.register_linear("autoawq")
+@QuantizationRegistry.register_linear("autoawq", None)
 class AutoAWQLinear(QuantizedLinearBase):
     """
     Auto awq 4-bit linear layer.

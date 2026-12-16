@@ -17,7 +17,9 @@ from chitu.native_layout import (
 )
 
 
-@QuantizationRegistry.register_linear("w4a8_per_token_per_channel_asymm")
+@QuantizationRegistry.register_linear(
+    "w4a8_per_token_per_channel_asymm", "w4a8_per_token_per_channel_asymm"
+)
 class W4A8PerTokenPerChannelAsymmLinear(NativeLayoutMixin, QuantizedLinearBase):
     def __init__(
         self,

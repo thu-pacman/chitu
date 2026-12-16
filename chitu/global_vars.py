@@ -79,11 +79,18 @@ def set_quant_variables(global_args=None):
 
     `models.weight_act_quant` and `models.kv_quant` come from the Hydra config groups of the same
     names (`chitu/config/models/weight_act_quant/` and `chitu/config/models/kv_quant/`). A config
-    file of either group is a list of entries `{model: <regex>, type?: ..., rules: [...]}`; the
-    first entry whose `model` matches the model name is the one selected for the model.
+    file of either group is a list of entries `{model: <regex>, rules: [...]}`; the first entry
+    whose `model` matches the model name is the one selected for the model.
 
-    On return, `models.weight_act_quant` is `{type, rules}` and `models.kv_quant` is `{rules}`,
-    with every rule carrying `type` and an expanded `layers`.
+    Every rule carries its own types; there is no entry-level default and no inheritance
+    between rules. In a `weight_act_quant` rule, `weight_type` is the weight quantization
+    format and `act_type` the activation quantization scheme; either is null/omitted when
+    that side is unquantized. KV-cache rules must explicitly set `type`.
+
+    On return, `models.weight_act_quant` is `{rules}` and `models.kv_quant` is `{rules}`.
+    The weight/activation rules are normalized: every rule carries `weight_type`,
+    `act_type` and an expanded `layers`. The KV-cache rules are used as written, with
+    only the presence of their `type` validated.
     """
     if global_args is None:
         return
@@ -110,25 +117,21 @@ def set_quant_variables(global_args=None):
         models[option_name] = value
         OmegaConf.set_struct(models, True)
 
-    def _normalize_rule(rule, default_type):
-        """Fill an absent `type` with `default_type`, and expand `layers` if present."""
+    def _normalize_weight_act_rule(rule):
+        """Fill absent `weight_type`/`act_type` with null, and expand `layers` if present."""
         OmegaConf.set_struct(rule, False)
-        rule.type = rule.get("type", default_type)
+        rule.weight_type = rule.get("weight_type", None)
+        rule.act_type = rule.get("act_type", None)
         if "layers" in rule:
             rule.layers = expand_layers(rule.get("layers", []))
         OmegaConf.set_struct(rule, True)
         return rule
 
-    def _rules_for_model(option_name: str, *, require_type: bool):
-        """
-        Return `(rules, type)` that `models.<option_name>` selects for the model.
-
-        A rule without `type` takes the entry's `type`, or else the first rule's `type`. A rule
-        with `type: null` is unquantized. KV-cache rules must declare `type`.
-        """
+    def _rules_for_model(option_name: str):
+        """Return the rules that `models.<option_name>` selects for the model."""
         entries = models.get(option_name, None)
         if entries is None:
-            return [], None
+            return []
 
         entry = next(
             (
@@ -144,30 +147,33 @@ def set_quant_variables(global_args=None):
                 f"{[e.get('model', '') for e in entries]}"
             )
 
-        quant_type = entry.get("type", None)
-        rules = entry.get("rules", [])
-        if rules and not quant_type:
-            quant_type = rules[0].get("type", None)
-        if require_type and any(rule.get("type", None) is None for rule in rules):
-            raise ValueError(
-                f"Rules in `models.{option_name}` must explicitly set `type`: {rules}"
-            )
-        return [_normalize_rule(rule, quant_type) for rule in rules], quant_type
+        return list(entry.get("rules", []))
 
     _check_is_list("weight_act_quant")
     _check_is_list("kv_quant")
 
     if models.get("weight_act_quant", None) is None:
-        _replace_option("weight_act_quant", {"type": None, "rules": []})
+        _replace_option("weight_act_quant", {"rules": []})
     else:
-        rules, quant_type = _rules_for_model("weight_act_quant", require_type=False)
-        _replace_option("weight_act_quant", {"type": quant_type, "rules": rules})
+        _replace_option(
+            "weight_act_quant",
+            {
+                "rules": [
+                    _normalize_weight_act_rule(rule)
+                    for rule in _rules_for_model("weight_act_quant")
+                ]
+            },
+        )
 
     if models.get("kv_quant", None) is None:
         _replace_option("kv_quant", {"rules": []})
     else:
-        rules, _ = _rules_for_model("kv_quant", require_type=True)
-        _replace_option("kv_quant", {"rules": rules})
+        kv_rules = _rules_for_model("kv_quant")
+        if any(rule.get("type", None) is None for rule in kv_rules):
+            raise ValueError(
+                f"Rules in `models.kv_quant` must explicitly set `type`: {kv_rules}"
+            )
+        _replace_option("kv_quant", {"rules": kv_rules})
 
 
 def set_backend_variables(global_args=None):

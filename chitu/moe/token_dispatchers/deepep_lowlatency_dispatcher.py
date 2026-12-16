@@ -11,7 +11,6 @@ import os
 import torch
 
 from chitu.distributed.comm_group import CommGroup
-from chitu.utils import parse_dtype
 
 from chitu.moe.token_dispatchers.base import MoETokenDispatcher
 from chitu.moe.batched_expert_result import (
@@ -26,7 +25,7 @@ from chitu.moe.batched_routed_activation import (
 )
 from chitu.moe.load_balancer import get_moe_load_planner
 from chitu.global_vars import get_global_args
-from chitu.device_type import is_blackwell, is_muxi, is_hygon
+from chitu.device_type import is_muxi, is_hygon
 from contextlib import nullcontext
 
 # replace the buffer setting with DeepEP to concurrently enbale ll mode and normal mode, need more test to verify.
@@ -177,19 +176,18 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         dispatch_use_fp8 = False
         dispatch_use_int8 = may_fuse_quant == "w8a8_per_token_per_channel_dyn"
         round_scale_to_pow2 = False
+        # `may_fuse_quant` is the act type the selected experts implementation
+        # computes with, so a "blockfp8" value already implies FP8 compute is
+        # available on this platform. Act type "blockfp4" (Blackwell experts)
+        # dispatches bf16: those experts quantize activations inside their kernels.
         if (
             may_fuse_quant == "blockfp8"
             and may_fuse_quant_kwargs.get("block_size", 128) == 128
-            and parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize
-            <= 1
         ):
             dispatch_use_fp8 = True
             round_scale_to_pow2 = may_fuse_quant_kwargs.get(
                 "round_scale_to_pow2", False
             )
-        if may_fuse_quant == "blockfp4" and not is_blackwell():
-            # FIXME: Add fp4 option to infer.raise_lower_bit_float_to and use it here
-            dispatch_use_fp8 = True
 
         ctx = nullcontext()
         if self.dispatch_stream is not None:

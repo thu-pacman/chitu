@@ -185,21 +185,26 @@ class TokenRouter:
                             break
                         # Malformed frame must not kill the Router: isolate unpack, skip bad frames.
                         try:
-                            token_data = msgpack.unpackb(data, raw=False)
+                            events = msgpack.unpackb(data, raw=False)
                         except Exception as e:
                             logger.error(
                                 f"Token Router: malformed token frame from receiver[{instance_id}]: {e}"
                             )
                             continue
-                        if not isinstance(token_data, dict):
+                        if not isinstance(events, list):
                             logger.error(
-                                f"Token Router: non-dict frame from receiver[{instance_id}]: "
-                                f"type={type(token_data).__name__}"
+                                f"Token Router: expected a list of events from receiver[{instance_id}]"
                             )
                             continue
-                        if instance_id is not None:
-                            token_data.setdefault("instance_id", instance_id)
-                        await self._process_token_data(token_data)
+                        for event in events:
+                            if not isinstance(event, dict):
+                                logger.error(
+                                    f"Token Router: non-dict event from receiver[{instance_id}]"
+                                )
+                                continue
+                            if instance_id is not None:
+                                event.setdefault("instance_id", instance_id)
+                            await self._process_token_data(event)
                         drained += 1
                 else:
                     await asyncio.sleep(0.001)
@@ -247,14 +252,13 @@ class TokenRouter:
 
         # Process based on token type
         if token_data.get("type") in {"token", "finish"}:
-            # Input statistics must precede add_data's consumer wakeup. An old
-            # sender without this field has unknown input usage, not zero hits.
+            # Publish input usage before add_tokens wakes the consumer.
+            # A missing field means unknown usage, not zero cache hits.
             if req.async_stream.input_cached_tokens is None:
                 req.num_hit_tokens = token_data.get("input_cached_tokens")
                 if req.num_hit_tokens is not None:
                     req.async_stream.set_input_cached_tokens(req.num_hit_tokens)
         if token_data.get("type") == "token":
-            # token contains decoded text
             tokens = token_data.get("tokens")
             top_logprobs = token_data.get("top_logprobs")
             top_token_idx = token_data.get("top_token_idx")
@@ -264,10 +268,9 @@ class TokenRouter:
             # request-isolated failure, not decode). A decode failure is a real
             # engine fault: let it propagate to _recv_loop's except ->
             # report_and_exit (crash protocol), not isolate per-request.
-            req.add_data(tokens, top_logprobs, top_token_idx)
+            req.add_tokens(tokens, top_logprobs, top_token_idx)
             delivered = req.async_stream.tokens_len - previous_tokens
             if not delivered:
-                # A finish frame may be preceded by an empty token frame.
                 return
             req.trace_data.debug(
                 {

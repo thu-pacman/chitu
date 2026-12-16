@@ -35,7 +35,7 @@ if has_accelerator():
         fused_moe_kernel,
         fused_moe_kernel_int8,
         fused_moe_kernel_block_fp8,
-        fused_moe_kernel_soft_fp4,
+        fused_moe_kernel_blockfp4,
     )
 
 logger = getLogger(__name__)
@@ -431,7 +431,7 @@ def fused_moe_kernel_wrapper_fp8(
     config: dict[str, Any],
     output_type: tl.dtype,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     per_channel_quant: bool = False,
 ):
     EM = sorted_token_ids.shape[0]
@@ -441,6 +441,10 @@ def fused_moe_kernel_wrapper_fp8(
         triton.cdiv(EM, META["BLOCK_SIZE_M"])
         * triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"]),
     )
+    if weight_only and B.dtype != torch.uint8:
+        # The weight-only kernel decodes the raw FP8 payload bits, so it reads
+        # the weights through a uint8 view regardless of their storage dtype.
+        B = B.view(torch.uint8)
     scale_is_ue8m0 = B_scale is not None and B_scale.dtype == torch.uint8
     fused_moe_kernel_block_fp8[grid](
         A,
@@ -472,7 +476,7 @@ def fused_moe_kernel_wrapper_fp8(
         0 if block_shape is None else block_shape[1],
         top_k=top_k,
         output_type=output_type,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
         SCALE_IS_UE8M0=scale_is_ue8m0,
         per_channel_quant=per_channel_quant,
         **config,
@@ -480,7 +484,7 @@ def fused_moe_kernel_wrapper_fp8(
 
 
 @single_dispatch_lazy_tensor
-def fused_moe_kernel_wrapper_soft_fp4(
+def fused_moe_kernel_wrapper_blockfp4(
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
@@ -495,7 +499,7 @@ def fused_moe_kernel_wrapper_soft_fp4(
     config: dict[str, Any],
     compute_type: tl.dtype,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     is_w1w3: bool = False,
 ):
     EM = sorted_token_ids.shape[0]
@@ -509,7 +513,7 @@ def fused_moe_kernel_wrapper_soft_fp4(
     if B_scale2 is not None:
         is_w1w3 = B_scale2.flatten().shape[0] >= 2 * B.shape[0]
 
-    fused_moe_kernel_soft_fp4[grid](
+    fused_moe_kernel_blockfp4[grid](
         A,
         B,
         C,
@@ -541,7 +545,7 @@ def fused_moe_kernel_wrapper_soft_fp4(
         0 if block_shape is None else block_shape[1],
         top_k=top_k,
         compute_type=compute_type,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
         is_w1w3=is_w1w3,
         **config,
     )
@@ -840,7 +844,7 @@ def fused_experts_fp8_key(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -853,7 +857,7 @@ def fused_experts_fp8_key(
     key_extra = (
         activation,
         _safe_block_shape_tuple(block_shape),
-        soft_fp8,
+        weight_only,
         round_scale_to_pow2,
     )
     return _build_moe_autotune_key(hidden_states, w1, w2, m_bucket, key_extra)
@@ -869,7 +873,7 @@ def fused_experts_fp8_config_candidates(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -897,7 +901,7 @@ def fused_experts_fp8(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -965,7 +969,7 @@ def fused_experts_fp8(
     if isinstance(hidden_states, ExpertBlockIndexedBatchedRoutedActivationWithScale):
         hidden_states_activation = hidden_states.activation
         a1_scale = hidden_states.activation_scale
-    elif not soft_fp8:
+    elif not weight_only:
         block_n, block_k = block_shape
         hidden_states_activation, a1_scale = blockfp8_act_quant(
             hidden_states.activation,
@@ -994,7 +998,7 @@ def fused_experts_fp8(
         config,
         output_type=output_type,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
     )
 
     assert activation in ["silu", "swigluoai_uninterleave"]
@@ -1005,7 +1009,7 @@ def fused_experts_fp8(
         swiglu_beta=swiglu_beta if activation == "swigluoai_uninterleave" else None,
     )
 
-    if not soft_fp8:
+    if not weight_only:
         block_n, block_k = block_shape
         intermediate_cache2, a2_scale = blockfp8_act_quant(
             intermediate_cache2,
@@ -1033,7 +1037,7 @@ def fused_experts_fp8(
         config,
         output_type=output_type,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
     )
 
     return PerTokenBatchedExpertResult(
@@ -1141,7 +1145,7 @@ def fused_experts_fp8_per_channel(
     )
 
 
-def fused_experts_soft_fp4_key(
+def fused_experts_blockfp4_key(
     hidden_states: ExpertBlockIndexedBatchedRoutedActivation,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1153,7 +1157,7 @@ def fused_experts_soft_fp4_key(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     experts_start_idx: int = 0,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
@@ -1163,13 +1167,13 @@ def fused_experts_soft_fp4_key(
     key_extra = (
         activation,
         _safe_block_shape_tuple(block_shape),
-        soft_fp8,
+        weight_only,
         round_scale_to_pow2,
     )
     return _build_moe_autotune_key(hidden_states, w1, w2, m_bucket, key_extra)
 
 
-def fused_experts_soft_fp4_config_candidates(
+def fused_experts_blockfp4_config_candidates(
     hidden_states: ExpertBlockIndexedBatchedRoutedActivation,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1181,7 +1185,7 @@ def fused_experts_soft_fp4_config_candidates(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     experts_start_idx: int = 0,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
@@ -1191,7 +1195,7 @@ def fused_experts_soft_fp4_config_candidates(
     return _moe_fp8_candidate_configs(M=M, E=E, block_shape=block_shape)
 
 
-def fused_experts_soft_fp4_default_config(
+def fused_experts_blockfp4_default_config(
     hidden_states: ExpertBlockIndexedBatchedRoutedActivation,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1203,7 +1207,7 @@ def fused_experts_soft_fp4_default_config(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     experts_start_idx: int = 0,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
@@ -1220,11 +1224,11 @@ def fused_experts_soft_fp4_default_config(
 
 
 @inter_op_auto_tune(
-    key_fn=fused_experts_soft_fp4_key,
-    config_candidates_fn=fused_experts_soft_fp4_config_candidates,
-    default_config_fn=fused_experts_soft_fp4_default_config,
+    key_fn=fused_experts_blockfp4_key,
+    config_candidates_fn=fused_experts_blockfp4_config_candidates,
+    default_config_fn=fused_experts_blockfp4_default_config,
 )
-def fused_experts_soft_fp4(
+def fused_experts_blockfp4(
     hidden_states: ExpertBlockIndexedBatchedRoutedActivation,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1236,7 +1240,7 @@ def fused_experts_soft_fp4(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     experts_start_idx: int = 0,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
@@ -1283,7 +1287,7 @@ def fused_experts_soft_fp4(
 
     compute_type = to_triton_dtype(hidden_states.activation.dtype)
 
-    if not soft_fp8:
+    if not weight_only:
         block_n, block_k = block_shape
         hidden_states_activation, a1_scale = blockfp8_act_quant(
             hidden_states.activation,
@@ -1297,7 +1301,7 @@ def fused_experts_soft_fp4(
     else:
         hidden_states_activation = hidden_states.activation
 
-    fused_moe_kernel_wrapper_soft_fp4(
+    fused_moe_kernel_wrapper_blockfp4(
         hidden_states_activation,
         w1,
         intermediate_cache1,
@@ -1312,7 +1316,7 @@ def fused_experts_soft_fp4(
         config,
         compute_type=compute_type,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
         is_w1w3=True,
     )
 
@@ -1323,7 +1327,7 @@ def fused_experts_soft_fp4(
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 
-    if not soft_fp8:
+    if not weight_only:
         block_n, block_k = block_shape
         intermediate_cache2, a2_scale = blockfp8_act_quant(
             intermediate_cache2,
@@ -1334,7 +1338,7 @@ def fused_experts_soft_fp4(
                 block_shape=block_shape,
             ),
         )
-    fused_moe_kernel_wrapper_soft_fp4(
+    fused_moe_kernel_wrapper_blockfp4(
         intermediate_cache2,
         w2,
         intermediate_cache3,
@@ -1349,7 +1353,7 @@ def fused_experts_soft_fp4(
         config,
         compute_type=compute_type,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
     )
 
     return PerTokenBatchedExpertResult(

@@ -5,4 +5,4 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : autoawq
+      weight_type : autoawq

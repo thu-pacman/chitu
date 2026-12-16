@@ -64,8 +64,9 @@ from chitu.ops import (
 )
 from chitu.dsa_indexer_backend import DSAIndexer
 from chitu.quantization import (
+    QuantTypes,
     QuantizationRegistry,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     get_layer_id_from_checkpoint_prefix,
 )
@@ -104,7 +105,7 @@ def ParallelAbsorbGemm(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the two group GeMMs in "absorb-without-precomp" mode, embarrassingly parallel among heads.
@@ -540,43 +541,43 @@ class AttentionDeepSeekV3(Attention):
         self._freqs_cis_real: torch.Tensor | None = None
         self._freqs_cis_imag: torch.Tensor | None = None
         checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
-        quant = get_quant_from_checkpoint_prefix(
+        weight_type = get_quant_types_from_checkpoint_prefix(
             checkpoint_prefix, args.weight_act_quant.rules
-        )
+        )[0]
         self.mla_prologue_int8_partial = (
-            get_quant_from_checkpoint_prefix(
+            get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "kv_b_proj", args.weight_act_quant.rules
-            )
+            )[0]
             is None
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "q_a_proj", args.weight_act_quant.rules
-            )
+            )[0]
             is None
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "kv_a_proj_with_mqa", args.weight_act_quant.rules
-            )
+            )[0]
             is None
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "q_b_proj", args.weight_act_quant.rules
-            )
+            )[0]
             == "w8a8_per_token_per_channel_dyn"
         )
         self.mla_prologue_int8_full = (
-            get_quant_from_checkpoint_prefix(
+            get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "kv_b_proj", args.weight_act_quant.rules
-            )
+            )[0]
             is None
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "q_a_proj", args.weight_act_quant.rules
-            )
+            )[0]
             == "w8a8_per_token_per_channel_dyn"
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "kv_a_proj_with_mqa", args.weight_act_quant.rules
-            )
+            )[0]
             == "w8a8_per_token_per_channel_dyn"
-            and get_quant_from_checkpoint_prefix(
+            and get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "q_b_proj", args.weight_act_quant.rules
-            )
+            )[0]
             == "w8a8_per_token_per_channel_dyn"
         )
         self.dim = args.dim
@@ -618,7 +619,7 @@ class AttentionDeepSeekV3(Attention):
             self.mla_prologue_int8_partial or self.mla_prologue_int8_full,
         )
 
-        block_size = 16 if quant == "blockfp4" else 128
+        block_size = 16 if weight_type == "blockfp4" else 128
 
         # This restriction is from
         # https://www.hiascend.com/document/detail/zh/Pytorch/710/apiref/torchnpuCustomsapi/context/torch_npu-npu_mla_prolog_v2.md
@@ -630,7 +631,7 @@ class AttentionDeepSeekV3(Attention):
             bool(torch_npu)
             and not is_ascend_950()
             and (
-                quant is None
+                weight_type is None
                 or self.mla_prologue_int8_partial
                 or self.mla_prologue_int8_full
             )
@@ -788,7 +789,7 @@ class AttentionDeepSeekV3(Attention):
             kv_b_proj_features_per_head = self.qk_nope_head_dim + self.v_head_dim
             absorb_block_size = block_size
             if (
-                quant == "blockfp8"
+                weight_type == "blockfp8"
                 and block_size == 128
                 and (
                     self.qk_nope_head_dim % block_size != 0
@@ -796,8 +797,8 @@ class AttentionDeepSeekV3(Attention):
                 )
             ):
                 absorb_block_size = 64
-            absorb_quant_kwargs = {
-                "blockfp8": {
+            absorb_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {
+                ("blockfp8", "blockfp8"): {
                     "scale_block_shape": [absorb_block_size, absorb_block_size]
                 }
             }
@@ -1552,7 +1553,7 @@ class MLPDeepSeekV3(nn.Module):
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
                     quant_kwargs={
-                        "blockfp4": {
+                        ("blockfp4", "blockfp4"): {
                             "block_shape_2": (args.dim, inter_dim // get_tp_size())
                         }
                     },
@@ -1719,7 +1720,7 @@ def MoeExpertsDeepSeekV3(
     experts_end_idx: int,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     expert_dim: Optional[int] = None,
 ):
     """Create the routed-experts (plus optionally the fused shared expert).
@@ -1770,7 +1771,7 @@ class ParallelMoeBlockDeepSeekV3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -1865,12 +1866,12 @@ class TransformerBlockDeepSeekV3(TransformerBlock):
         )
         base_moe_experts_class = None
         if op_impl == "muxi_custom_kernel":
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 checkpoint_prefix / "mlp", args.weight_act_quant.rules
             )
-            if quant is None:
+            if weight_type is None:
                 base_moe_experts_class = NormalMoeExpertsMuxiLayout
-            elif quant == "blockfp8":
+            elif weight_type == "blockfp8":
                 base_moe_experts_class = Blockfp8MoeExpertsMuxiLayout
             else:
                 raise NotImplementedError(
@@ -2119,7 +2120,7 @@ class TransformerDeepSeekV3(Transformer):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -2134,10 +2135,12 @@ class TransformerDeepSeekV3(Transformer):
                     f"{layer_id}.mlp.experts.{local_experts[layer_id - n_dense_layers][0]}.{w}.{part}"
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
-                for part in self._get_2d_out_x_in_tensor_names(quant, quant_kwargs)
-                + self._get_2d_in_x_out_tensor_names(quant)
-                + self._get_1d_in_tensor_names(quant)
-                + self._get_1d_out_tensor_names(quant, quant_kwargs)
+                for part in self._get_2d_out_x_in_tensor_names(
+                    weight_type, quant_kwargs
+                )
+                + self._get_2d_in_x_out_tensor_names(weight_type)
+                + self._get_1d_in_tensor_names(weight_type)
+                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."
@@ -2171,7 +2174,9 @@ class TransformerDeepSeekV3(Transformer):
             if not k.endswith(".kv_b_proj.weight"):
                 continue
             if (
-                get_quant_from_checkpoint_prefix(k, self.params.weight_act_quant.rules)
+                get_quant_types_from_checkpoint_prefix(
+                    k, self.params.weight_act_quant.rules
+                )[0]
                 is not None
             ):
                 continue
@@ -2193,7 +2198,7 @@ class TransformerDeepSeekV3(Transformer):
         n_local_heads = self.params.n_heads // tp_size
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -2202,7 +2207,7 @@ class TransformerDeepSeekV3(Transformer):
             if any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
                 for tensor_name in self._get_2d_out_x_in_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 )
             ):
                 tensor_name = k.split(".")[-1]
@@ -2210,10 +2215,10 @@ class TransformerDeepSeekV3(Transformer):
                 src_key = f"{prefix}.kv_b_proj.{tensor_name}"
                 if src_key not in checkpoint:
                     continue
-                block_size = 16 if quant in ["blockfp4"] else 128
+                block_size = 16 if weight_type in ["blockfp4"] else 128
                 absorbed_dim = self.params.qk_nope_head_dim + self.params.v_head_dim
                 use_blockfp8_absorb64 = (
-                    quant == "blockfp8"
+                    weight_type == "blockfp8"
                     and block_size == 128
                     and (
                         self.params.qk_nope_head_dim % block_size != 0
@@ -2346,7 +2351,7 @@ class TransformerDeepSeekV3(Transformer):
                     )
             elif any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
-                for tensor_name in self._get_2d_in_x_out_tensor_names(quant)
+                for tensor_name in self._get_2d_in_x_out_tensor_names(weight_type)
             ):
                 raise NotImplementedError(
                     f"infer.mla_absorb=absorb-without-precomp is not implemented for 2D (in, out) tensor {tensor_name}"
@@ -2354,7 +2359,7 @@ class TransformerDeepSeekV3(Transformer):
 
             elif any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
-                for tensor_name in self._get_1d_in_tensor_names(quant)
+                for tensor_name in self._get_1d_in_tensor_names(weight_type)
             ):
                 raise NotImplementedError(
                     f"infer.mla_absorb=absorb-without-precomp is not implemented for 1D (in,) tensor {tensor_name}"
@@ -2362,7 +2367,9 @@ class TransformerDeepSeekV3(Transformer):
 
             elif any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
-                for tensor_name in self._get_1d_out_tensor_names(quant, quant_kwargs)
+                for tensor_name in self._get_1d_out_tensor_names(
+                    weight_type, quant_kwargs
+                )
             ):
                 raise NotImplementedError(
                     f"infer.mla_absorb=absorb-without-precomp is not implemented for 1D (out,) tensor {tensor_name}"
@@ -2379,20 +2386,23 @@ class TransformerDeepSeekV3(Transformer):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            block_size = 16 if quant in ["blockfp4"] else 128
+            block_size = 16 if weight_type in ["blockfp4"] else 128
 
             if k.endswith(".kv_b_proj.weight"):
                 prefix = k[: -len("kv_b_proj.weight")]
-                q_b_proj_quant = get_quant_from_checkpoint_prefix(
+                q_b_proj_weight_type, _ = get_quant_types_from_checkpoint_prefix(
                     prefix + "q_b_proj.weight", self.params.weight_act_quant.rules
                 )
-                o_proj_quant = get_quant_from_checkpoint_prefix(
+                o_proj_weight_type, _ = get_quant_types_from_checkpoint_prefix(
                     prefix + "o_proj.weight", self.params.weight_act_quant.rules
                 )
-                if "w8a8_per_token_per_channel_dyn" in (q_b_proj_quant, o_proj_quant):
+                if "w8a8_per_token_per_channel_dyn" in (
+                    q_b_proj_weight_type,
+                    o_proj_weight_type,
+                ):
                     raise NotImplementedError(
                         "infer.mla_absorb=absorb is not implemented for "
                         "w8a8_per_token_per_channel_dyn q_b_proj/o_proj weights. Use "
@@ -2400,9 +2410,9 @@ class TransformerDeepSeekV3(Transformer):
                     )
                 assert prefix + "kv_b_proj.weight" in checkpoint
                 kv_b_proj_ckpt_weight = checkpoint.pop(k)
-                if quant in [None, "gguf"]:  # blockfp4 skips quantizing MLA
+                if weight_type in [None, "gguf"]:  # blockfp4 skips quantizing MLA
                     kv_b_proj_weight = kv_b_proj_ckpt_weight
-                elif quant in ["blockfp8", "q4km"]:
+                elif weight_type in ["blockfp8", "q4km"]:
                     assert prefix + "kv_b_proj.scale" in checkpoint
                     kv_b_proj_scale = checkpoint.pop(prefix + "kv_b_proj.scale")
                     old_device = kv_b_proj_ckpt_weight.device
@@ -2411,7 +2421,7 @@ class TransformerDeepSeekV3(Transformer):
                         kv_b_proj_scale.cuda(),
                         scale_block_shape=[block_size, block_size],
                     ).to(old_device)
-                elif quant in ["blockfp4"]:
+                elif weight_type in ["blockfp4"]:
                     assert prefix + "kv_b_proj.weight_scale" in checkpoint
                     assert prefix + "kv_b_proj.weight_scale_2" in checkpoint
                     up_kv_b_proj_weight = from_fp4_e2m1_in_uint8(
@@ -2441,9 +2451,9 @@ class TransformerDeepSeekV3(Transformer):
                     )
                 else:
                     raise NotImplementedError(
-                        f"infer.mla_absorb=absorb is not implemented for {quant} quantization"
+                        f"infer.mla_absorb=absorb is not implemented for {weight_type} quantization"
                     )
-                # kv_lora_rank = self.params.kv_lora_rank // 2 if quant == "blockfp4" else self.params.kv_lora_rank
+                # kv_lora_rank = self.params.kv_lora_rank // 2 if weight_type == "blockfp4" else self.params.kv_lora_rank
                 kv_lora_rank = self.params.kv_lora_rank
 
                 kv_b_proj_weight = kv_b_proj_weight.view(
@@ -2454,9 +2464,9 @@ class TransformerDeepSeekV3(Transformer):
 
                 # Absorb into q_b_proj
                 q_b_proj_ckpt_weight = checkpoint.pop(prefix + "q_b_proj.weight")
-                if quant in [None, "gguf"]:  # blockfp4 skips quantizing MLA
+                if weight_type in [None, "gguf"]:  # blockfp4 skips quantizing MLA
                     q_b_proj_weight = q_b_proj_ckpt_weight
-                elif quant in ["blockfp8", "q4km"]:
+                elif weight_type in ["blockfp8", "q4km"]:
                     assert prefix + "q_b_proj.scale" in checkpoint
                     q_b_proj_scale = checkpoint.pop(prefix + "q_b_proj.scale")
                     old_device = q_b_proj_ckpt_weight.device
@@ -2465,7 +2475,7 @@ class TransformerDeepSeekV3(Transformer):
                         q_b_proj_scale.cuda(),
                         scale_block_shape=[block_size, block_size],
                     ).to(old_device)
-                elif quant in ["blockfp4"]:
+                elif weight_type in ["blockfp4"]:
                     assert prefix + "q_b_proj.weight_scale" in checkpoint
                     assert prefix + "q_b_proj.weight_scale_2" in checkpoint
                     up_q_b_proj_weight = from_fp4_e2m1_in_uint8(
@@ -2495,7 +2505,7 @@ class TransformerDeepSeekV3(Transformer):
                     )
                 else:
                     raise NotImplementedError(
-                        f"infer.mla_absorb=absorb is not implemented for {quant} quantization"
+                        f"infer.mla_absorb=absorb is not implemented for {weight_type} quantization"
                     )
                 q_lora_rank = self.params.q_lora_rank
                 q_b_proj_weight_per_head = q_b_proj_weight.view(
@@ -2527,9 +2537,9 @@ class TransformerDeepSeekV3(Transformer):
                 new_q_b_proj = torch.cat(
                     [new_q_b_proj_nope, q_b_proj_rope], dim=1
                 ).view(-1, q_lora_rank)
-                if quant in [None, "gguf"]:  # blockfp4 skips quantizing MLA
+                if weight_type in [None, "gguf"]:  # blockfp4 skips quantizing MLA
                     checkpoint[prefix + "q_b_proj.weight"] = new_q_b_proj
-                elif quant in ["blockfp4"]:
+                elif weight_type in ["blockfp4"]:
                     new_q_b_proj, new_q_b_proj_scale, new_q_b_proj_scale_2 = (
                         fp4_fake_quant(
                             new_q_b_proj,
@@ -2548,7 +2558,7 @@ class TransformerDeepSeekV3(Transformer):
                     checkpoint[prefix + "q_b_proj.weight_scale_2"] = (
                         new_q_b_proj_scale_2.view(1, 1)
                     )
-                elif quant in ["blockfp8", "q4km"]:
+                elif weight_type in ["blockfp8", "q4km"]:
                     # `blockfp8_weight_quant` dispatches to its soft-FP8
                     # implementation on platforms that store FP8 payloads as raw
                     # uint8, so the quantized tensors are storable everywhere.
@@ -2559,14 +2569,14 @@ class TransformerDeepSeekV3(Transformer):
                     checkpoint[prefix + "q_b_proj.scale"] = new_q_b_proj_scale
                 else:
                     raise NotImplementedError(
-                        f"infer.mla_absorb=absorb is not implemented for {quant} quantization"
+                        f"infer.mla_absorb=absorb is not implemented for {weight_type} quantization"
                     )
 
                 # Absorb into o_proj
                 o_proj_ckpt_weight = checkpoint.pop(prefix + "o_proj.weight")
-                if quant in [None, "gguf"]:  # blockfp4 skips quantizing MLA
+                if weight_type in [None, "gguf"]:  # blockfp4 skips quantizing MLA
                     o_proj_weight = o_proj_ckpt_weight
-                elif quant in ["blockfp8", "q4km"]:
+                elif weight_type in ["blockfp8", "q4km"]:
                     assert prefix + "o_proj.scale" in checkpoint
                     o_proj_scale = checkpoint.pop(prefix + "o_proj.scale")
                     old_device = o_proj_ckpt_weight.device
@@ -2575,7 +2585,7 @@ class TransformerDeepSeekV3(Transformer):
                         o_proj_scale.cuda(),
                         scale_block_shape=[block_size, block_size],
                     ).to(old_device)
-                elif quant in ["blockfp4"]:
+                elif weight_type in ["blockfp4"]:
                     assert prefix + "o_proj.weight_scale" in checkpoint
                     assert prefix + "o_proj.weight_scale_2" in checkpoint
                     up_o_proj_weight = from_fp4_e2m1_in_uint8(
@@ -2604,7 +2614,7 @@ class TransformerDeepSeekV3(Transformer):
                     )
                 else:
                     raise NotImplementedError(
-                        f"infer.mla_absorb=absorb is not implemented for {quant} quantization"
+                        f"infer.mla_absorb=absorb is not implemented for {weight_type} quantization"
                     )
                 #   x @ per_head(kv_b_proj_weight[:, -params.v_head_dim :, :]^T) @ o_proj_weight^T
                 # = x @ (o_proj_weight @ per_head(kv_b_proj_weight[:, -params.v_head_dim :, :]))^T
@@ -2616,9 +2626,9 @@ class TransformerDeepSeekV3(Transformer):
                 )
                 kv_b_proj_for_o_proj = torch.block_diag(*kv_b_proj_for_o_proj)
                 new_o_proj = o_proj_weight @ kv_b_proj_for_o_proj
-                if quant in [None, "gguf"]:  # blockfp4 skips quantizing MLA
+                if weight_type in [None, "gguf"]:  # blockfp4 skips quantizing MLA
                     checkpoint[prefix + "o_proj.weight"] = new_o_proj
-                elif quant in ["blockfp8", "q4km"]:
+                elif weight_type in ["blockfp8", "q4km"]:
                     # `blockfp8_weight_quant` dispatches to its soft-FP8
                     # implementation on platforms that store FP8 payloads as raw
                     # uint8, so the quantized tensors are storable everywhere.
@@ -2627,9 +2637,12 @@ class TransformerDeepSeekV3(Transformer):
                     )
                     checkpoint[prefix + "o_proj.weight"] = new_o_proj
                     checkpoint[prefix + "o_proj.scale"] = new_o_proj_scale
-                elif quant in ["blockfp4"]:
+                elif weight_type in ["blockfp4"]:
                     new_o_proj, new_o_proj_scale, new_o_proj_scale_2 = fp4_fake_quant(
-                        new_o_proj, block_scale=None, global_scale=None, quant=True
+                        new_o_proj,
+                        block_scale=None,
+                        global_scale=None,
+                        quant=True,
                     )
                     new_o_proj = pack_every_two_fp4_e2m1_in_uint8_to_one_uint8(
                         to_fp4_e2m1_in_uint8(new_o_proj)
@@ -2643,7 +2656,7 @@ class TransformerDeepSeekV3(Transformer):
                     )
                 else:
                     raise NotImplementedError(
-                        f"infer.mla_absorb=absorb is not implemented for {quant} quantization"
+                        f"infer.mla_absorb=absorb is not implemented for {weight_type} quantization"
                     )
 
             elif k.endswith(".kv_b_proj.bias"):

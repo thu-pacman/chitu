@@ -14,10 +14,12 @@ from chitu.quantization.base import (
     QuantizedAbsorbGemmBase,
 )
 from chitu.quantization.utils import (
-    get_quant_from_checkpoint_prefix,
+    QuantTypes,
+    get_quant_types_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     get_layer_id_from_checkpoint_prefix,
+    get_on_load_source_weight_type_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.quantization.normal import (
@@ -64,13 +66,18 @@ from chitu.quantization.fp8_per_channel import (
 )
 from chitu.quantization.blockfp8 import (
     Blockfp8Linear,
+    Blockfp8LinearWeightOnly,
     Blockfp8MoeExpertsUnmerged,
+    Blockfp8MoeExpertsUnmergedWeightOnly,
     Blockfp8MoeExpertsMerged,
+    Blockfp8MoeExpertsMergedWeightOnly,
 )
 from chitu.quantization.blockfp4 import (
     Blockfp4LinearPackKStride64,
+    Blockfp4LinearPackKStride64WeightOnly,
     Blockfp4LinearPackNPUNative,
     Blockfp4MoeExpertsPackKStride64,
+    Blockfp4MoeExpertsPackKStride64WeightOnly,
     Blockfp4MoeExpertsUnmergedPackNPUNative,
     Blockfp4MoeExpertsMergedPackNPUNative,
 )

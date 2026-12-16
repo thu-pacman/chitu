@@ -5,14 +5,14 @@
 """Quantization-on-load: convert checkpoint tensors from a source quantization format
 to the target (runtime) quantization format while the checkpoint is being loaded.
 
-A quant rule with an explicit ``from`` field requests the conversion (see
+A quant rule with an explicit ``from_weight_type`` field requests the conversion (see
 ``chitu/config/models/weight_act_quant/*.yaml``). Both ends of the conversion are defined
-in config: ``from``/``from_kwargs`` describe the source (checkpoint) quantization and
-``type``/``kwargs`` the target (runtime) quantization, with omitted kwargs meaning the
-same defaults as in the quant module constructors. The source tensors are validated
-against the claimed config; a property is read from the tensors only when no config
-field expresses it (e.g. the scale storage dtype - blockfp8 checkpoints store pow2
-scales either as plain FP32 values or as UE8M0 exponent bytes).
+in config: ``from_weight_type``/``from_kwargs`` describe the source (checkpoint) weight
+quantization and ``weight_type``/``kwargs`` the target (runtime) quantization, with
+omitted kwargs meaning the same defaults as in the quant module constructors. The source
+tensors are validated against the claimed config; a property is read from the tensors
+only when no config field expresses it (e.g. the scale storage dtype - blockfp8
+checkpoints store pow2 scales either as plain FP32 values or as UE8M0 exponent bytes).
 
 The conversion is a state-dict transform: it rewrites the source-format tensors of one
 weight into exactly the tensor set of a native target-format checkpoint, so every
@@ -44,6 +44,7 @@ from chitu.ops.quant.blockfp8.convert import (
     blockfp8_weight_quant,
 )
 from chitu.quantization.utils import _match_rule_for_checkpoint_prefix
+from chitu.utils import fp8_hw_instructions_allowed, parse_dtype
 
 logger = getLogger(__name__)
 
@@ -109,19 +110,19 @@ def validate_quant_on_load_rules(rules: list | ListConfig) -> None:
     seconds of startup instead of after loading gigabytes.
     """
     for rule in rules:
-        # `from` is a Python keyword, so the rule field is accessed by key.
-        if "from_kwargs" in rule and rule.get("from") is None:
-            # An absent `from` means source == target (no conversion) and `from: null`
-            # an unquantized source; neither has source detail arguments to describe.
+        if "from_kwargs" in rule and rule.get("from_weight_type") is None:
+            # An absent `from_weight_type` means source == target (no conversion) and
+            # `from_weight_type: null` an unquantized source; neither has source detail
+            # arguments to describe.
             raise ValueError(
                 f"Quant rule (regex: {rule.get('regex')}) sets `from_kwargs`, but its "
                 f"source quantization is absent or unquantized: `from_kwargs` "
                 f"describes the detail arguments of a quantized source."
             )
-        if "from" not in rule:
+        if "from_weight_type" not in rule:
             continue
-        source = rule["from"]
-        target = rule.get("type")
+        source = rule["from_weight_type"]
+        target = rule.get("weight_type")
         if source == "blockfp8":
             unknown = set(_plain_rule_kwargs(rule, "from_kwargs")) - set(
                 _BLOCKFP8_FORMAT_KWARGS
@@ -148,7 +149,7 @@ def _collect_source_tensors(
     """Collect one source weight group under `prefix`, by canonical tensor name.
 
     A missing scale is left for the source validation to report, which names the
-    claimed `from` format and the tensor.
+    claimed `from_weight_type` format and the tensor.
     """
     tensors = {"weight": state_dict[prefix + "weight"]}
     for name in _SOURCE_SCALE_TENSOR_NAMES.get(source, ()):
@@ -171,16 +172,16 @@ def _validate_blockfp8_source_group(
     scale = group.get("scale")
     if scale is None:
         raise ValueError(
-            f"Quantization-on-load rule claims a blockfp8 (`from: blockfp8`) source, "
+            f"Quantization-on-load rule claims a blockfp8 (`from_weight_type: blockfp8`) source, "
             f"but checkpoint tensor {key} has no accompanying scale tensor. Check "
-            f"that `from` matches the actual checkpoint format."
+            f"that `from_weight_type` matches the actual checkpoint format."
         )
     weight = group["weight"]
     if weight.element_size() != 1:
         raise ValueError(
-            f"Quantization-on-load rule claims a blockfp8 (`from: blockfp8`) source, "
+            f"Quantization-on-load rule claims a blockfp8 (`from_weight_type: blockfp8`) source, "
             f"but checkpoint tensor {key} uses {weight.dtype} storage instead of "
-            f"one-byte FP8 storage. Check that `from` matches the actual checkpoint "
+            f"one-byte FP8 storage. Check that `from_weight_type` matches the actual checkpoint "
             f"format."
         )
     scale_block_shape = _resolved_blockfp8_kwargs(source_kwargs)["scale_block_shape"]
@@ -225,7 +226,7 @@ def _dequantize_blockfp8_source(
     # request the pure-torch implementation instead of "auto". It decodes both float8
     # and uint8-viewed storage, and is exact for every finite E4M3 payload.
     return blockfp8_weight_dequant(
-        weight, scale, scale_block_shape=scale_block_shape, impl="soft_torch"
+        weight, scale, scale_block_shape=scale_block_shape, impl="torch_emulated"
     )
 
 
@@ -239,9 +240,9 @@ def _dequantize_source(
         weight = group["weight"]
         if not weight.is_floating_point():
             raise ValueError(
-                f"Quantization-on-load rule claims an unquantized (`from: null`) "
+                f"Quantization-on-load rule claims an unquantized (`from_weight_type: null`) "
                 f"source, but checkpoint tensor {key} has non-floating dtype "
-                f"{weight.dtype}. Check that `from` matches the actual checkpoint "
+                f"{weight.dtype}. Check that `from_weight_type` matches the actual checkpoint "
                 f"format."
             )
         return weight
@@ -286,6 +287,23 @@ def _quantize_to_blockfp8(
     return {"weight": quantized, "scale": scale}
 
 
+def _quantize_to_fp8_per_channel(weight: torch.Tensor) -> dict[str, torch.Tensor]:
+    if not fp8_hw_instructions_allowed():
+        # FIXME: Ascend and other platforms without native FP8 need a weight-only
+        # fp8_per_channel runtime: a uint8 payload plus a BF16 fallback GEMM. Until
+        # that exists, converting here would produce a state dict that
+        # Fp8PerChannelLinear cannot load or execute.
+        raise NotImplementedError(
+            "fp8_per_channel does not support weight-only FP8; use blockfp8 or native FP8"
+        )
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    scale = weight.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-12) / fp8_max
+    quantized = (
+        (weight.float() / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    )
+    return {"weight": quantized, "weight_scale": scale}
+
+
 def _quantize_to_target(
     weight: torch.Tensor,
     target: Optional[str],
@@ -293,6 +311,8 @@ def _quantize_to_target(
 ) -> dict[str, torch.Tensor]:
     if target == "blockfp8":
         return _quantize_to_blockfp8(weight, target_kwargs)
+    if target == "fp8_per_channel":
+        return _quantize_to_fp8_per_channel(weight)
     raise NotImplementedError(
         f"Not implemented to convert to quantization {_display_quant_name(target)} "
         f"on load"
@@ -337,29 +357,30 @@ def convert_state_dict_quantization_on_load(
 ) -> dict[str, torch.Tensor]:
     """Rewrite source-format checkpoint tensors into target-format tensors, in place.
 
-    Only rules with an explicit `from` field convert anything; a state dict under rules
-    without `from` is returned untouched. See the module docstring for the mechanism.
+    Only rules with an explicit `from_weight_type` field convert anything; a state dict
+    under rules without `from_weight_type` is returned untouched. See the module
+    docstring for the mechanism.
 
     The rules are the sole authority on what gets converted. They are matched on the
     full tensor names, first match wins - the same resolution that initializes the
     model's modules - so the converted tensors match the model by construction. A
     converting rule must therefore scope precisely what it converts: a layer that
     stays unquantized (e.g. the MoE router) must be matched by an earlier rule
-    without `from`, or its converted tensors fail the strict load.
+    without `from_weight_type`, or its converted tensors fail the strict load.
     """
-    if not any("from" in rule or "from_kwargs" in rule for rule in rules):
+    if not any("from_weight_type" in rule or "from_kwargs" in rule for rule in rules):
         return state_dict
     validate_quant_on_load_rules(rules)
 
     converted_groups = 0
     for key in list(state_dict.keys()):
         rule = _match_rule_for_checkpoint_prefix(key, rules)
-        if rule is None or "from" not in rule:
+        if rule is None or "from_weight_type" not in rule:
             continue
 
-        source = rule["from"]
+        source = rule["from_weight_type"]
         source_kwargs = _plain_rule_kwargs(rule, "from_kwargs")
-        target = rule.get("type")
+        target = rule.get("weight_type")
         tensor_name = key.rsplit(".", 1)[-1]
         if tensor_name not in _SOURCE_WEIGHT_TENSOR_NAMES.get(source, ()):
             continue

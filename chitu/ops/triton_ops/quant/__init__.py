@@ -5,9 +5,9 @@
 from chitu.ops.triton_ops.quant.blockfp8 import (
     blockfp8_einsum_shc_hdc_shd_triton,
     blockfp8_gemm_triton,
-    soft_fp8_blockfp8_gemm_triton,
+    weight_only_blockfp8_gemm_triton,
     blockfp8_weight_dequant_triton,
-    soft_fp8_blockfp8_weight_dequant_triton,
+    blockfp8_weight_dequant_emulated_triton,
     blockfp8_act_quant_triton,
     silu_and_mul_and_blockfp8_act_quant_triton,
     blockfp8_index_score_dense_dsv32_triton,
@@ -18,8 +18,8 @@ from chitu.ops.triton_ops.quant.blockfp8 import (
     fp8_e4m3fn_quant_per_tensor_triton,
 )
 from chitu.ops.triton_ops.quant.blockfp4 import (
-    soft_fp4_raise_to_fp8_blockfp4_gemm_triton,
-    soft_fp4_raise_to_bf16_blockfp4_gemm_triton,
+    fp4_raise_to_fp8_blockfp4_gemm_triton,
+    weight_only_blockfp4_gemm_triton,
 )
 from chitu.ops.triton_ops.quant.w8a8_per_token_per_channel import (
     w8a8_gemm_per_token_per_channel_triton,

@@ -13,7 +13,7 @@ import torch
 from typing import Optional, Mapping, Any
 from logging import getLogger
 
-from chitu.quantization import QuantizationRegistry
+from chitu.quantization import QuantizationRegistry, QuantTypes
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.device_type import is_ascend
 from chitu.distributed.parallel_state import (
@@ -33,7 +33,7 @@ def get_local_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
@@ -51,7 +51,7 @@ def LocalLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for Linear layers running on a single device.
@@ -81,7 +81,7 @@ def get_column_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
@@ -111,7 +111,7 @@ def ColumnParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the ColumnParallelLinear class family.
@@ -144,7 +144,7 @@ def get_row_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
@@ -175,7 +175,7 @@ def RowParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the RowParallelLinear class family.
@@ -324,7 +324,7 @@ def get_lm_head_column_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
@@ -351,7 +351,7 @@ def LmHeadColumnParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """Factory function for LmHeadColumnParallelLinear, analogous to ColumnParallelLinear."""
     return get_lm_head_column_parallel_linear_class(

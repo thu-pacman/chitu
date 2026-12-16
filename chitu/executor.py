@@ -2367,7 +2367,7 @@ class Executor:
 
         Bypasses the BatchResult queue so all tokens in a block are delivered
         before req.finish() is called.  Using the queue would trigger finish()
-        on the very first add_data() call (because will_finish / stopped is
+        on the very first add_tokens() call (because will_finish / stopped is
         already set), silently dropping the remaining block tokens.
         """
         if torch.distributed.get_rank() > 0:
@@ -2395,7 +2395,7 @@ class Executor:
             task.update_response_sync(tokens)
             task.update_decode_status(tokens)
             if task.req is not None:
-                task.req.add_data(tokens, notify_server=False)
+                task.req.add_tokens(tokens, notify_server=False)
 
         # Step 2: now that ALL tokens have been added, finish stopped tasks
         #         (finish() sends the stop signal + notifies the server).

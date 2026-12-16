@@ -20,7 +20,8 @@ from chitu.quantization.base import (
     QuantizedAbsorbGemmBase,
 )
 from chitu.quantization.utils import (
-    get_quant_from_checkpoint_prefix,
+    QuantTypes,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
@@ -61,7 +62,8 @@ def is_lossless_dtype_upcast(src: torch.dtype, dst: torch.dtype) -> bool:
 class _ObservedModuleImplRequest:
     class_type: str
     backend_type: str
-    method: str | None
+    weight_type: str | None
+    act_type: str | None
     effective_kwargs: Mapping[str, Any]
 
 
@@ -79,6 +81,50 @@ _AbsorbGemmImplEntry = tuple[
 ]
 
 
+def _display_quant_type(quant_type: str | None) -> str:
+    return "none" if quant_type is None else quant_type
+
+
+# Fallback chains over act types, per weight type. When a rule requests an act type
+# that has no available implementation on the current platform, these act types are
+# tried in order and the first one with an available implementation wins. "none"
+# denotes no activation quantization. Weight types not listed here (legacy atomic
+# names, None) have no fallback: the requested act type must be served exactly.
+#
+# The mxfp4 chain tries an int8-act implementation before an fp8-act one when both
+# exist.
+_ACT_TYPE_FALLBACK_CHAINS: dict[str, list[str]] = {
+    "mxfp4": ["mxfp4", "int8_per_token", "blockfp8", "none"],
+    "blockfp4": ["blockfp4", "blockfp8", "none"],
+    "blockfp4_merged": ["blockfp4", "blockfp8", "none"],
+    "blockfp8": ["blockfp8", "none"],
+    "fp8_per_channel": ["fp8_per_token", "none"],
+}
+
+
+def _act_type_chain(weight_type: str | None, act_type: str | None) -> list[QuantTypes]:
+    """Resolve the (weight_type, act_type) pairs to try, starting at the request."""
+    if weight_type is None:
+        if act_type is not None:
+            raise ValueError(
+                f"act_type {act_type!r} is set but weight_type is null (unquantized)"
+            )
+        return [(None, None)]
+    chain = _ACT_TYPE_FALLBACK_CHAINS.get(weight_type)
+    if chain is None:
+        return [(weight_type, act_type)]
+    act_name = _display_quant_type(act_type)
+    if act_name not in chain:
+        raise ValueError(
+            f"act_type {act_name!r} is not in the fallback chain of weight_type "
+            f"{weight_type!r}: {chain}"
+        )
+    return [
+        (weight_type, None if act == "none" else act)
+        for act in chain[chain.index(act_name) :]
+    ]
+
+
 def _copy_observed_kwargs(kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
     try:
         return copy.deepcopy(kwargs)
@@ -91,41 +137,40 @@ class QuantizationRegistry:
     Registry of available quantization methods and their implementations.
     """
 
-    # NOTE: The inner dict's key can either be a `str` typed quantization method
-    # nane, or `None` for no quantization (a.k.a. "normal" quantization)
-    _linear_registry: dict[str, dict[str | None, list[_LinearImplEntry]]] = {}
+    # NOTE: The inner dict's key is the (weight_type, act_type) pair. `weight_type`
+    # is the weight quantization format (`None` = unquantized, a.k.a. "normal");
+    # `act_type` is the activation quantization scheme (`None` = none).
+    _linear_registry: dict[str, dict[QuantTypes, list[_LinearImplEntry]]] = {}
     _moe_experts_unmerged_registry: dict[
-        str, dict[str | None, list[_MoeExpertsUnmergedImplEntry]]
+        str, dict[QuantTypes, list[_MoeExpertsUnmergedImplEntry]]
     ] = {}
     _moe_experts_merged_registry: dict[
-        str, dict[str | None, list[_MoeExpertsMergedImplEntry]]
+        str, dict[QuantTypes, list[_MoeExpertsMergedImplEntry]]
     ] = {}
-    _absorb_gemm_registry: dict[str, dict[str | None, list[_AbsorbGemmImplEntry]]] = {}
+    _absorb_gemm_registry: dict[str, dict[QuantTypes, list[_AbsorbGemmImplEntry]]] = {}
 
     _observed_module_impl_requests: list[_ObservedModuleImplRequest] = []
     _observed_module_impl_summary_emitted = False
 
-    _allowed_quant_for_merge_gate_up: list = [
+    _allowed_weight_type_for_merge_gate_up: list = [
         "blockfp4_merged",
         "blockfp8",
         "fp8_per_channel",
         "autoawq",
         "w8a8_per_token_per_channel_dyn",
         "mixq",
-        "w8a8_per_token_per_channel_dyn",
         "w4_g128_symm_a8_symm",
         "blockint4",
         "hygon_w4a8",
         None,
     ]
-    _allowed_quant_for_merge_qkv: list = [
+    _allowed_weight_type_for_merge_qkv: list = [
         "blockfp4_merged",
         "blockfp8",
         "fp8_per_channel",
         "autoawq",
         "w8a8_per_token_per_channel_dyn",
         "mixq",
-        "w8a8_per_token_per_channel_dyn",
         "w4_g128_symm_a8_symm",
         "hygon_w4a8",
         None,
@@ -155,12 +200,67 @@ class QuantizationRegistry:
                 impl, priority = impl_, priority_
         return impl, availability
 
+    @classmethod
+    def _select_from_chain(
+        cls,
+        class_type: str,
+        backend_type: str,
+        weight_type: str | None,
+        act_type: str | None,
+        effective_kwargs: Mapping[str, Any],
+    ):
+        """Walk the act-type fallback chain and select an implementation.
+
+        Returns `(impl, selected_act_type, availability)`. `impl` is None when no
+        act type of the chain has an available implementation. `availability` maps
+        every impl seen along the chain to whether its `when` guard passed (for the
+        selection log).
+        """
+        registry = cls._get_module_registry(class_type)
+        backend_impls = registry.get(backend_type, {})
+        availability: dict[Type, bool] = {}
+        for pair in _act_type_chain(weight_type, act_type):
+            entries = backend_impls.get(pair)
+            if not entries:
+                continue
+            impl, pair_availability = cls._select_module_impl(entries, effective_kwargs)
+            availability.update(pair_availability)
+            if impl is not None:
+                return impl, pair[1], availability
+        return None, act_type, availability
+
+    @classmethod
+    def _chain_entries(
+        cls,
+        class_type: str,
+        backend_type: str,
+        weight_type: str | None,
+        act_type: str | None,
+    ) -> list[list]:
+        """All registry entries along the fallback chain, in chain order."""
+        registry = cls._get_module_registry(class_type)
+        backend_impls = registry.get(backend_type, {})
+        return [
+            entries
+            for entries in (
+                backend_impls.get(pair)
+                for pair in _act_type_chain(weight_type, act_type)
+            )
+            if entries
+        ]
+
     @staticmethod
     def _format_module_selection_key(
-        class_type: str, backend_type: str, method: str | None
+        class_type: str,
+        backend_type: str,
+        weight_type: str | None,
+        act_type: str | None,
     ) -> str:
-        quant = "none" if method is None else method
-        return f"{class_type}[backend={backend_type}, quant={quant}]"
+        return (
+            f"{class_type}[backend={backend_type}, "
+            f"weight={_display_quant_type(weight_type)}, "
+            f"act={_display_quant_type(act_type)}]"
+        )
 
     @classmethod
     def format_observed_quantized_module_impl_summary_lines(cls) -> list[str]:
@@ -168,32 +268,49 @@ class QuantizationRegistry:
         seen_selection_keys = set()
         for request in cls._observed_module_impl_requests:
             selection_key = cls._format_module_selection_key(
-                request.class_type, request.backend_type, request.method
+                request.class_type,
+                request.backend_type,
+                request.weight_type,
+                request.act_type,
             )
             if selection_key in seen_selection_keys:
                 continue
             seen_selection_keys.add(selection_key)
 
-            registry = cls._get_module_registry(request.class_type)
-            backend_impl = registry.get(request.backend_type, {}).get(request.method)
-            if not backend_impl:
-                continue
-
-            selected_impl, availability = cls._select_module_impl(
-                backend_impl, request.effective_kwargs
+            selected_impl, selected_act, availability = cls._select_from_chain(
+                request.class_type,
+                request.backend_type,
+                request.weight_type,
+                request.act_type,
+                request.effective_kwargs,
             )
             if selected_impl is None:
                 continue
 
-            row = [selection_key]
-            for impl_, _, _ in backend_impl:
-                if impl_ is selected_impl:
-                    marker = "✓"
-                elif availability.get(impl_, False):
-                    marker = "·"
-                else:
-                    marker = "×"
-                row.append(f"{impl_.__qualname__} {marker}")
+            # The act column shows the requested act type and, when the fallback
+            # chain selected another one, the selected act type.
+            act_column = _display_quant_type(request.act_type)
+            if selected_act != request.act_type:
+                act_column = f"{act_column} -> {_display_quant_type(selected_act)}"
+            row = [
+                f"{request.class_type}[backend={request.backend_type}, "
+                f"weight={_display_quant_type(request.weight_type)}, "
+                f"act={act_column}]"
+            ]
+            for pair_entries in cls._chain_entries(
+                request.class_type,
+                request.backend_type,
+                request.weight_type,
+                request.act_type,
+            ):
+                for impl_, _, _ in pair_entries:
+                    if impl_ is selected_impl:
+                        marker = "✓"
+                    elif availability.get(impl_, False):
+                        marker = "·"
+                    else:
+                        marker = "×"
+                    row.append(f"{impl_.__qualname__} {marker}")
             table.append(row)
 
         if not table:
@@ -228,11 +345,13 @@ class QuantizationRegistry:
 
     @classmethod
     def allowed_merge_gate_up(cls, checkpoint: str | CheckpointPrefix):
-        quant = get_quant_from_checkpoint_prefix(checkpoint)
+        weight_type, _ = get_quant_types_from_checkpoint_prefix(checkpoint)
         backend = get_backend_from_checkpoint_prefix(checkpoint)
         if backend == "cpuinfer":
             return False
-        return quant in QuantizationRegistry._allowed_quant_for_merge_gate_up
+        return (
+            weight_type in QuantizationRegistry._allowed_weight_type_for_merge_gate_up
+        )
 
     @classmethod
     def allowed_merge_qkv(
@@ -240,7 +359,7 @@ class QuantizationRegistry:
         checkpoint: str | CheckpointPrefix,
         can_use_mla_prologue_int8: bool = False,
     ):
-        quant = get_quant_from_checkpoint_prefix(checkpoint)
+        weight_type, _ = get_quant_types_from_checkpoint_prefix(checkpoint)
 
         backend = get_backend_from_checkpoint_prefix(checkpoint)
         if backend == "cpuinfer":
@@ -257,7 +376,7 @@ class QuantizationRegistry:
         args = get_global_args()
         if (
             torch_npu
-            and (quant is None or can_use_mla_prologue_int8)
+            and (weight_type is None or can_use_mla_prologue_int8)
             and args.models.type == ModelType.DEEPSEEK_V3
             and getattr(args.models, "index_topk", None) is None
             and args.infer.mla_absorb == "absorb-without-precomp"
@@ -271,51 +390,69 @@ class QuantizationRegistry:
         ):
             return False  # Not merging, so we can use mla_prologue(impl=torch_npu), which is even better
 
-        return quant in QuantizationRegistry._allowed_quant_for_merge_qkv
+        return weight_type in QuantizationRegistry._allowed_weight_type_for_merge_qkv
 
     @classmethod
     def _get_quantized_class(
         cls,
         class_type: str,
-        method: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str],
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         backend_type: str = "default",
     ) -> Type:
         registry = cls._get_module_registry(class_type)
 
         if backend_type not in registry:
             raise ValueError(f"Unknown backend impls: {backend_type}")
-        backend_impls = registry[backend_type]
-        if method not in backend_impls:
+
+        # Distinguish an unknown weight type name (typo) from a known type without
+        # an implementation on this platform: the former fails here for every
+        # backend, the latter only fails the chain walk below.
+        known_weight_types = {
+            pair[0] for backend_impls in registry.values() for pair in backend_impls
+        }
+        if weight_type not in known_weight_types:
             raise ValueError(
-                f"Unknown quantization: `method` {method}, `backend` {backend_type}"
+                f"Unknown weight_type: {weight_type!r}, backend: {backend_type}"
             )
-        backend_impl = backend_impls[method]
-        if method is not None:
-            effective_kwargs = quant_kwargs.get(method, {})
-        else:
-            effective_kwargs = {}
+
+        effective_kwargs = quant_kwargs.get((weight_type, act_type), {})
         cls._observed_module_impl_requests.append(
             _ObservedModuleImplRequest(
                 class_type=class_type,
                 backend_type=backend_type,
-                method=method,
+                weight_type=weight_type,
+                act_type=act_type,
                 effective_kwargs=_copy_observed_kwargs(effective_kwargs),
             )
         )
 
-        impl, _ = cls._select_module_impl(backend_impl, effective_kwargs)
+        impl, selected_act, _ = cls._select_from_chain(
+            class_type, backend_type, weight_type, act_type, effective_kwargs
+        )
         if impl is None:
+            chain = " -> ".join(
+                _display_quant_type(act)
+                for _, act in _act_type_chain(weight_type, act_type)
+            )
             raise ValueError(
-                f"No available implementation for quantization method: {method}, backend: {backend_type}"
+                f"No available implementation for weight_type {weight_type!r}, "
+                f"act_type {_display_quant_type(act_type)!r} "
+                f"(tried act types: {chain}), backend: {backend_type}"
             )
 
-        if method is not None and method in quant_kwargs:
+        if weight_type is not None:
 
             class QuantLayerImpl(impl):
                 def __init__(self, *args, **kwargs):
-                    super().__init__(*args, **quant_kwargs[method], **kwargs)
+                    super().__init__(*args, **effective_kwargs, **kwargs)
+                    # An explicit constructor argument with the same name as an
+                    # injected kwarg is a config conflict and raises above.
+                    cls._record_quantization(
+                        self, weight_type, selected_act, effective_kwargs
+                    )
 
             impl = QuantLayerImpl
 
@@ -324,74 +461,89 @@ class QuantizationRegistry:
     @classmethod
     def get_quantized_linear_class(
         cls,
-        method: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedLinearBase]:
         """
-        Get the quantized linear implementation for the specified method.
+        Get the quantized linear implementation for the specified types.
 
         Arguments:
-            method: Quantization method name, or None for no quantization
+            weight_type: Weight quantization format name, or None for unquantized
+            act_type: Activation quantization scheme name, or None for no
+                activation quantization
             quant_kwargs: Nested mapping for additional arguments for specific
-                quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+                requested type pairs. E.g.,
+                `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
         Returns:
-            The quantized linear class, or None if method is None or not found
+            The quantized linear class, or None if unquantized
         """
 
         return cls._get_quantized_class(
             "linear",
-            method,
+            weight_type,
+            act_type,
             quant_kwargs=quant_kwargs,
         )
 
     @classmethod
     def get_quantized_moe_experts_class(
         cls,
-        method: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         *,
         merge_gate_up: bool,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedMoeExpertsBase]:
         """
-        Get the quantized MoeExperts implementation for the specified method.
+        Get the quantized MoeExperts implementation for the specified types.
 
         Arguments:
-            method: Quantization method name, or None for no quantization
+            weight_type: Weight quantization format name, or None for unquantized
+            act_type: Activation quantization scheme name, or None for no
+                activation quantization
             quant_kwargs: Nested mapping for additional arguments for specific
-                quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+                requested type pairs. E.g.,
+                `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
             merge_gate_up: Whether to merge gate and up projection.
         Returns:
-            The quantized moe class, or None if method is None or not found
+            The quantized moe class, or None if unquantized
         """
 
         return cls._get_quantized_class(
             "moe_experts_merged" if merge_gate_up else "moe_experts_unmerged",
-            method,
+            weight_type,
+            act_type,
             quant_kwargs=quant_kwargs,
         )
 
     @classmethod
     def get_quantized_absorb_gemm_class(
         cls,
-        method: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedAbsorbGemmBase]:
         """
-        Get the quantized AbsorbGemm implementation for the specified method.
+        Get the quantized AbsorbGemm implementation for the specified types.
 
         Arguments:
-            method: Quantization method name, or None for no quantization
+            weight_type: Weight quantization format name, or None for unquantized
+            act_type: Activation quantization scheme name, or None for no
+                activation quantization
             quant_kwargs: Nested mapping for additional arguments for specific
-                quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+                requested type pairs. E.g.,
+                `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
         Returns:
-            The quantized AbsorbGemm class, or None if method is None or not found
+            The quantized AbsorbGemm class, or None if unquantized
         """
 
         return cls._get_quantized_class(
             "absorb_gemm",
-            method,
+            weight_type,
+            act_type,
             quant_kwargs=quant_kwargs,
         )
 
@@ -400,28 +552,32 @@ class QuantizationRegistry:
         cls,
         class_type: str,
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type:
-        method = get_quant_from_checkpoint_prefix(checkpoint_prefix)
-        if method is not None:
-            kwargs_of_method_from_user = quant_kwargs.get(method, {})
-        else:
-            kwargs_of_method_from_user = {}
-        kwargs_of_method_from_rules = get_quant_kwargs_from_checkpoint_prefix(
+        weight_type, act_type = get_quant_types_from_checkpoint_prefix(
             checkpoint_prefix
         )
-        joined_kwargs_of_method = {
-            **kwargs_of_method_from_rules,
-            **kwargs_of_method_from_user,
+        if weight_type is not None:
+            kwargs_of_pair_from_user = quant_kwargs.get((weight_type, act_type), {})
+        else:
+            kwargs_of_pair_from_user = {}
+        kwargs_of_pair_from_rules = get_quant_kwargs_from_checkpoint_prefix(
+            checkpoint_prefix
+        )
+        joined_kwargs_of_pair = {
+            **kwargs_of_pair_from_rules,
+            **kwargs_of_pair_from_user,
         }
-        if method is not None:
-            joined_quant_kwargs = {method: joined_kwargs_of_method}
+        joined_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
+        if weight_type is not None:
+            joined_quant_kwargs = {(weight_type, act_type): joined_kwargs_of_pair}
         else:
             joined_quant_kwargs = {}
         return cls._get_quantized_class(
             class_type,
-            method,
+            weight_type,
+            act_type,
             quant_kwargs=joined_quant_kwargs,
             backend_type=get_backend_from_checkpoint_prefix(checkpoint_prefix),
         )
@@ -430,7 +586,7 @@ class QuantizationRegistry:
     def get_quantized_linear_class_from_global_args(
         cls,
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedLinearBase]:
         return cls._get_quantized_class_from_global_args(
@@ -444,7 +600,7 @@ class QuantizationRegistry:
         cls,
         *,
         merge_gate_up: bool,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedMoeExpertsBase]:
         return cls._get_quantized_class_from_global_args(
@@ -457,7 +613,7 @@ class QuantizationRegistry:
     def get_quantized_absorb_gemm_class_from_global_args(
         cls,
         *,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedAbsorbGemmBase]:
         return cls._get_quantized_class_from_global_args(
@@ -469,7 +625,8 @@ class QuantizationRegistry:
     @classmethod
     def register_linear(
         cls,
-        name: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         implementation: Optional[Type[QuantizedLinearBase]] = None,
         *,
         backend_type: str = "default",
@@ -480,7 +637,10 @@ class QuantizationRegistry:
         Register a new quantization Linear layer.
 
         Arguments:
-            name: Name of the quant. None for non-quantized layer.
+            weight_type: Name of the weight quantization format. None for
+                non-quantized layer.
+            act_type: Name of the activation quantization scheme. None for no
+                activation quantization.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
             when: Only select this implementation if the `when` function returns True.
@@ -492,26 +652,24 @@ class QuantizationRegistry:
         if implementation is None:
             return functools.partial(
                 cls.register_linear,
-                name,
+                weight_type,
+                act_type,
                 backend_type=backend_type,
                 when=when,
                 priority=priority,
             )
-        if backend_type not in cls._linear_registry:
-            cls._linear_registry[backend_type] = {}
-
-        if name not in cls._linear_registry[backend_type]:
-            cls._linear_registry[backend_type][name] = []
-        cls._linear_registry[backend_type][name].append(
-            (implementation, when, priority)
-        )
+        cls._record_act_type(implementation, act_type)
+        cls._linear_registry.setdefault(backend_type, {}).setdefault(
+            (weight_type, act_type), []
+        ).append((implementation, when, priority))
 
         return implementation
 
     @classmethod
     def register_moe_experts(
         cls,
-        name: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         implementation: Optional[Type[QuantizedMoeExpertsBase]] = None,
         *,
         merge_gate_up: bool,
@@ -523,9 +681,13 @@ class QuantizationRegistry:
         Register a new MoeExperts layer.
 
         Arguments:
-            name: Name of the MoeExperts layer. None for non-quantized layer.
+            weight_type: Name of the weight quantization format. None for
+                non-quantized layer.
+            act_type: Name of the activation quantization scheme. None for no
+                activation quantization.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
+            merge_gate_up: Whether to merge gate and up projection.
             when: Only select this implementation if the `when` function returns True.
                 The `when` function accepts the kwargs passed to the model as its only
                 argument.
@@ -535,7 +697,8 @@ class QuantizationRegistry:
         if implementation is None:
             return functools.partial(
                 cls.register_moe_experts,
-                name,
+                weight_type,
+                act_type,
                 merge_gate_up=merge_gate_up,
                 backend_type=backend_type,
                 when=when,
@@ -545,18 +708,18 @@ class QuantizationRegistry:
             registry = cls._moe_experts_merged_registry
         else:
             registry = cls._moe_experts_unmerged_registry
-        if backend_type not in registry:
-            registry[backend_type] = {}
-        if name not in registry[backend_type]:
-            registry[backend_type][name] = []
-        registry[backend_type][name].append((implementation, when, priority))
+        cls._record_act_type(implementation, act_type)
+        registry.setdefault(backend_type, {}).setdefault(
+            (weight_type, act_type), []
+        ).append((implementation, when, priority))
 
         return implementation
 
     @classmethod
     def register_absorb_gemm(
         cls,
-        name: Optional[str],
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
         implementation: Optional[Type[QuantizedAbsorbGemmBase]] = None,
         *,
         backend_type: str = "default",
@@ -567,7 +730,10 @@ class QuantizationRegistry:
         Register a new quantization AbsorbGemm layer.
 
         Arguments:
-            name: Name of the quant. None for non-quantized layer.
+            weight_type: Name of the weight quantization format. None for
+                non-quantized layer.
+            act_type: Name of the activation quantization scheme. None for no
+                activation quantization.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
             when: Only select this implementation if the `when` function returns True.
@@ -579,18 +745,15 @@ class QuantizationRegistry:
         if implementation is None:
             return functools.partial(
                 cls.register_absorb_gemm,
-                name,
+                weight_type,
+                act_type,
                 backend_type=backend_type,
                 when=when,
                 priority=priority,
             )
-        if backend_type not in cls._absorb_gemm_registry:
-            cls._absorb_gemm_registry[backend_type] = {}
-
-        if name not in cls._absorb_gemm_registry[backend_type]:
-            cls._absorb_gemm_registry[backend_type][name] = []
-        cls._absorb_gemm_registry[backend_type][name].append(
-            (implementation, when, priority)
-        )
+        cls._record_act_type(implementation, act_type)
+        cls._absorb_gemm_registry.setdefault(backend_type, {}).setdefault(
+            (weight_type, act_type), []
+        ).append((implementation, when, priority))
 
         return implementation

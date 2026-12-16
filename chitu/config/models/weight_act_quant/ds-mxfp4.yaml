@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 - model: "deepseek"
-  type: mxfp4
   rules:
     - regex : '\.mlp\.'
+      weight_type : mxfp4
+      act_type    : mxfp4
 - model: '.'
-  type: mxfp4
   rules:
     - regex : 'layers\.'
+      weight_type : mxfp4
+      act_type    : mxfp4

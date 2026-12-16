@@ -5,5 +5,7 @@
 - model: '.'
   rules:
     - regex: 'layers.0.mlp.down_proj'
+      weight_type : null
     - regex: 'layers.'
-      type: blockfp8
+      weight_type : blockfp8
+      act_type    : blockfp8

@@ -38,7 +38,7 @@ def deepgemm_contiguous_fused_expert(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -58,7 +58,7 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -66,7 +66,7 @@ def _(
     global_num_experts: int = -1,
     experts_start_idx: int = 0,
 ) -> BatchedExpertResult:
-    assert not soft_fp8
+    assert not weight_only
     if w1.dtype == torch.float8_e4m3fn:
         assert len(block_shape) == 2
         assert block_shape[0] == block_shape[1]
@@ -128,7 +128,7 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -136,7 +136,7 @@ def _(
     global_num_experts: int = -1,
     experts_start_idx: int = 0,
 ) -> ExpertBlockPermutedBatchedExpertResult:
-    assert not soft_fp8
+    assert not weight_only
     assert w1.dtype in {torch.bfloat16, torch.float16}
     assert w2.dtype in {torch.bfloat16, torch.float16}
     assert w1_scale is None
@@ -205,7 +205,7 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -213,7 +213,7 @@ def _(
     global_num_experts: int = -1,
     experts_start_idx: int = 0,
 ) -> BatchedExpertResult:
-    assert not soft_fp8
+    assert not weight_only
     hidden_states = hidden_states.as_local_expert_ids(
         experts_start_idx, experts_start_idx + w1.shape[0]
     )
@@ -248,7 +248,7 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -273,7 +273,7 @@ def _(
         experts_start_idx, experts_start_idx + w1.shape[0]
     )
 
-    assert not soft_fp8
+    assert not weight_only
     assert block_shape is not None
     assert activation in ["silu", "swigluoai_uninterleave"]
 
@@ -357,7 +357,7 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
@@ -365,7 +365,7 @@ def _(
     global_num_experts: int = -1,
     experts_start_idx: int = 0,
 ) -> BatchedExpertResult:
-    assert not soft_fp8
+    assert not weight_only
     assert len(block_shape) == 2
     assert block_shape[0] == block_shape[1]
     pad_block_size = 128

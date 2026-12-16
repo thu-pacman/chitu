@@ -5,4 +5,5 @@
 - model: '.'
   rules:
     - regex : 'layers\.(?!.*(?:mlp\.shared_experts\.gate\.|mlp\.shared_expert_gate\.|linear_attn\.in_proj_ba\.))'
-      type : mxfp4
+      weight_type : mxfp4
+      act_type    : mxfp4

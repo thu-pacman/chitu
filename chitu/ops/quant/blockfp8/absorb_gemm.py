@@ -8,10 +8,7 @@ import torch
 
 from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
 
-from chitu.ops.quant.blockfp8.convert import (
-    blockfp8_weight_dequant,
-    blockfp8_weight_dequant_impl_for,
-)
+from chitu.ops.quant.blockfp8.convert import blockfp8_weight_dequant
 from chitu.ops.utils import make_op_dispatcher
 
 
@@ -30,7 +27,7 @@ def blockfp8_einsum_shc_hdc_shd(
     scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
     group_n: int = 128,
     group_k: int = 128,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     contiguous_output: bool = False,
     impl: str = "auto",
 ):
@@ -53,7 +50,7 @@ def _einsum_shc_hdc_shd_torch(
     scale_block_shape=DEFAULT_SCALE_BLOCK_SHAPE,
     group_n=128,
     group_k=128,
-    soft_fp8=False,
+    weight_only=False,
     contiguous_output=False,
 ):
     assert group_A.dim() == 3
@@ -64,7 +61,11 @@ def _einsum_shc_hdc_shd_torch(
         group_B,
         group_b_s,
         scale_block_shape=scale_block_shape,
-        impl=blockfp8_weight_dequant_impl_for(soft_fp8),
+        # The weight-only einsum serves platforms without FP8 instructions, so
+        # its reference path decodes by software emulation. The FP8-compute path
+        # follows the auto selection: FP8 instructions are available whenever
+        # it runs.
+        impl="torch_emulated" if weight_only else "auto",
     )
     if contiguous_output:
         seq, n_head, _ = group_A.shape
@@ -88,7 +89,7 @@ def _einsum_shc_hdc_shd_triton(
     scale_block_shape=DEFAULT_SCALE_BLOCK_SHAPE,
     group_n=128,
     group_k=128,
-    soft_fp8=False,
+    weight_only=False,
     contiguous_output=False,
 ):
     assert group_A.dim() == 3
@@ -102,5 +103,5 @@ def _einsum_shc_hdc_shd_triton(
         group_b_s,
         group_n=group_n,
         group_k=group_k,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
     )

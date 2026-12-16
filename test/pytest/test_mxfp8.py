@@ -6,7 +6,7 @@ from chitu.ops import (
     blockfp8_act_quant,
     blockfp8_gemm,
     blockfp8_weight_dequant,
-    soft_fp8_blockfp8_gemm,
+    weight_only_blockfp8_gemm,
 )
 from chitu.testing import assert_close
 
@@ -50,7 +50,7 @@ def dequant_mxfp8_weight(weight, scale):
     not has_native_fp8(),
     reason="This test requires the GPU to have native FP8 support",
 )
-def test_mxfp8_soft_dequant_is_close_to_ref(
+def test_mxfp8_weight_only_dequant_is_close_to_ref(
     out_features, in_features, dtype, record_benchmark
 ):
     torch.set_default_dtype(dtype)
@@ -61,11 +61,11 @@ def test_mxfp8_soft_dequant_is_close_to_ref(
             weight,
             scale,
             scale_block_shape=SCALE_BLOCK_SHAPE,
-            impl="soft_triton",
+            impl="triton_emulated",
         ),
         out_features=out_features,
         in_features=in_features,
-        impl="soft_triton",
+        impl="triton_emulated",
     )
     output_ref = dequant_mxfp8_weight(weight, scale)
 
@@ -80,7 +80,7 @@ def test_mxfp8_soft_dequant_is_close_to_ref(
     not has_native_fp8(),
     reason="This test requires the GPU to have native FP8 support",
 )
-def test_mxfp8_soft_gemm_is_close_to_dequantized_gemm(
+def test_mxfp8_weight_only_gemm_is_close_to_dequantized_gemm(
     bs, out_features, in_features, dtype, record_benchmark
 ):
     torch.set_default_dtype(dtype)
@@ -89,7 +89,7 @@ def test_mxfp8_soft_gemm_is_close_to_dequantized_gemm(
 
     output_ref = torch.nn.functional.linear(x, dequant_mxfp8_weight(weight, scale))
     output = record_benchmark.run(
-        lambda: soft_fp8_blockfp8_gemm(
+        lambda: weight_only_blockfp8_gemm(
             x,
             weight,
             scale,
@@ -98,7 +98,7 @@ def test_mxfp8_soft_gemm_is_close_to_dequantized_gemm(
         bs=bs,
         out_features=out_features,
         in_features=in_features,
-        impl="soft_fp8_gemm",
+        impl="weight_only_gemm",
     )
 
     assert_close(output, output_ref, atol=1e-2, rtol=1e-2)

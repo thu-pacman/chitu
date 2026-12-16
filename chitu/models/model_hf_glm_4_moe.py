@@ -32,7 +32,7 @@ from chitu.models.model_deepseek_v3 import (
 from chitu.models.registry import ModelType, register_model
 from chitu.global_vars import get_global_args
 from chitu.quantization import (
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     QuantizedMoeExpertsBase,
 )
@@ -307,12 +307,12 @@ class TransformerBlockHFGlm4Moe(TransformerBlockHFLlama):
     ):
         base_moe_experts_class: Optional[Type[QuantizedMoeExpertsBase]] = None
         if op_impl == "muxi_custom_kernel":
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 f"{checkpoint_prefix}.mlp", args.weight_act_quant.rules
             )
-            if quant is None:
+            if weight_type is None:
                 base_moe_experts_class = NormalMoeExpertsMuxiLayout
-            elif quant == "blockfp8":
+            elif weight_type == "blockfp8":
                 base_moe_experts_class = Blockfp8MoeExpertsMuxiLayout
             else:
                 raise NotImplementedError(
@@ -462,7 +462,7 @@ class TransformerHFGlm4Moe(TransformerQwen2VL):
         )[self.ep_group.rank_in_group]
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -477,10 +477,12 @@ class TransformerHFGlm4Moe(TransformerQwen2VL):
                     f"{layer_id}.mlp.experts.{local_experts[layer_id - n_dense_layers][0]}.{w}.{part}"
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
-                for part in self._get_2d_out_x_in_tensor_names(quant, quant_kwargs)
-                + self._get_2d_in_x_out_tensor_names(quant)
-                + self._get_1d_in_tensor_names(quant)
-                + self._get_1d_out_tensor_names(quant, quant_kwargs)
+                for part in self._get_2d_out_x_in_tensor_names(
+                    weight_type, quant_kwargs
+                )
+                + self._get_2d_in_x_out_tensor_names(weight_type)
+                + self._get_1d_in_tensor_names(weight_type)
+                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."

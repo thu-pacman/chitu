@@ -61,7 +61,8 @@ from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE, blockfp8_scale_dtype
 from chitu.quantization import (
     QuantizationRegistry,
     QuantizedMoeExpertsBase,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
+    get_on_load_source_weight_type_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     utils,
 )
@@ -77,7 +78,11 @@ from chitu.tokenizer import (
     Processor,
 )
 from chitu.tool_call import patch_chat_template
-from chitu.utils import max_alloc_seq_len, parse_dtype, should_pretty_log
+from chitu.utils import (
+    fp8_hw_instructions_allowed,
+    max_alloc_seq_len,
+    should_pretty_log,
+)
 
 from chitu.moe import init_moe_impl
 from chitu.boot.arg_utils import calculate_parallelism_sizes
@@ -874,7 +879,9 @@ class Backend:
             ModelType.KIMI_K2_5,
             ModelType.HF_QWEN_3_MOE,
         ]:
-            QuantizationRegistry._allowed_quant_for_merge_gate_up.append("blockfp4")
+            QuantizationRegistry._allowed_weight_type_for_merge_gate_up.append(
+                "blockfp4"
+            )
 
         if (
             args.infer.mla_absorb == "absorb-kv-only"
@@ -930,7 +937,10 @@ class Backend:
         # However, we need to treat float8 items as uint8 first, to avoid the missing ops on these platforms.
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
         for k in checkpoint.keys():
-            quant = get_quant_from_checkpoint_prefix(
+            # The casting decisions describe the checkpoint tensors as stored, so a
+            # rule converting on load contributes its source format, not the runtime
+            # target (which these tensors are converted into later, at load).
+            quant = get_on_load_source_weight_type_from_checkpoint_prefix(
                 k, args.models.weight_act_quant.rules
             )
             if quant == "blockfp8" and checkpoint[k].element_size() == 1:
@@ -954,7 +964,7 @@ class Backend:
                         checkpoint[k] = checkpoint[k].to(torch.float32)
                     else:
                         checkpoint[k] = checkpoint[k].view(dtype=torch.uint8)
-                elif parse_dtype(args.infer.raise_lower_bit_float_to).itemsize > 1:
+                elif not fp8_hw_instructions_allowed():
                     checkpoint[k] = checkpoint[k].view(dtype=torch.uint8)
             if (
                 quant in ("blockfp4", "blockfp4_merged")
@@ -974,7 +984,7 @@ class Backend:
             args: Configuration with checkpoint settings
         """
         if any(
-            "from" in rule or "from_kwargs" in rule
+            "from_weight_type" in rule or "from_kwargs" in rule
             for rule in args.models.weight_act_quant.rules
         ):
             # Fail on unsupported or contradictory conversion rules before reading any
@@ -982,21 +992,19 @@ class Backend:
             # startup.
             validate_quant_on_load_rules(args.models.weight_act_quant.rules)
 
-        if (
-            args.models.type == ModelType.DEEPSEEK_V3
-            and args.models.weight_act_quant.type
-            in [
-                "gguf",
-                "q4km",
-            ]
-        ):
+        rule_weight_types = {
+            rule.weight_type for rule in args.models.weight_act_quant.rules
+        }
+        if args.models.type == ModelType.DEEPSEEK_V3 and rule_weight_types & {
+            "gguf",
+            "q4km",
+        }:
             logger.info(f"loading gguf file : {args.models.ckpt_dir}")
             ds_gguf_loader = GGUFLoader(args.models.ckpt_dir)
             load_gguf_deepseek_v3_gguf(model, ds_gguf_loader, args)
         else:
             weight_act_quant = getattr(args.models, "weight_act_quant", None)
             quant_name = getattr(weight_act_quant, "name", None)
-            quant_type = getattr(weight_act_quant, "type", None)
             if args.models.type == ModelType.LLAMA:
                 checkpoints = sorted(Path(args.models.ckpt_dir).glob("*.pth"))
                 assert (
@@ -1004,11 +1012,14 @@ class Backend:
                 ), f"no checkpoint files found in {args.models.ckpt_dir}"
                 ckpt_path = checkpoints[0]
                 checkpoint = torch.load(ckpt_path, map_location="cpu")
-            elif quant_type in [
+            elif rule_weight_types & {
                 "w4a8_per_token_per_group_asymm",
                 "w4a8_per_token_per_channel_asymm",
-                "w4_g128_symm_a8",
-            ]:
+                # Note the quant type name is `w4_g128_symm_a8_symm`, which differs
+                # from the `w4_g128_symm_a8` name of its config file
+                # (`weight_act_quant/w4_g128_symm_a8.yaml`).
+                "w4_g128_symm_a8_symm",
+            }:
                 checkpoint = torch.load(
                     os.path.join(args.models.ckpt_dir, "pytorch_model.bin"),
                     map_location="cpu",
@@ -1106,10 +1117,9 @@ class Backend:
                     return False
             if args.infer.language_model_only and k.startswith("model.visual"):
                 return False
-            weight_act_quant = getattr(args.models, "weight_act_quant", None)
-            if getattr(weight_act_quant, "type", None) == "blockfp4" and (
-                k.endswith(".k_scale") or k.endswith(".v_scale")
-            ):
+            if get_quant_types_from_checkpoint_prefix(
+                k, args.models.weight_act_quant.rules
+            )[0] == "blockfp4" and (k.endswith(".k_scale") or k.endswith(".v_scale")):
                 return False
             if args.models.name in [
                 "Qwen3-8B-ascend-int8",

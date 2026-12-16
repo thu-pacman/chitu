@@ -53,6 +53,7 @@ class TestServeConfigRules:
                     "pcp_layout": "interleaved",
                     "dense_mla_cp_layout": "contiguous",
                     "linear_checkpoint_interval": None,
+                    "raise_lower_bit_float_to": None,
                 },
                 "logging": {"level": "INFO", "loggers": {}},
                 "scheduler": {"type": "prefill_first"},
@@ -76,6 +77,19 @@ class TestServeConfigRules:
 
     def test_invalid_attn_type(self, callback, config):
         config.infer.attn_type = "not_in_valid_range"
+        with pytest.raises(SystemExit) as exc_info:
+            callback.on_job_start(config=config)
+        assert exc_info.value.code == 1
+
+    @pytest.mark.parametrize(
+        "raise_to", [None, "float8_e4m3fn", "bfloat16", "float16", "float32"]
+    )
+    def test_valid_raise_lower_bit_float_to(self, callback, config, raise_to):
+        config.infer.raise_lower_bit_float_to = raise_to
+        callback.on_job_start(config=config)
+
+    def test_invalid_raise_lower_bit_float_to(self, callback, config):
+        config.infer.raise_lower_bit_float_to = "float4_e2m1"
         with pytest.raises(SystemExit) as exc_info:
             callback.on_job_start(config=config)
         assert exc_info.value.code == 1

@@ -16,7 +16,7 @@ from chitu.native_layout import (
 )
 
 
-@QuantizationRegistry.register_linear("w4_g128_symm_a8_symm")
+@QuantizationRegistry.register_linear("w4_g128_symm_a8_symm", "w4_g128_symm_a8_symm")
 class HygonW4G128SymmA8Linear(NativeLayoutMixin, QuantizedLinearBase):
     def __init__(
         self,

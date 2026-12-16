@@ -5,4 +5,5 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : fp8_per_channel
+      weight_type : fp8_per_channel
+      act_type    : fp8_per_token

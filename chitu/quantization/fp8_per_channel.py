@@ -23,12 +23,16 @@ from chitu.moe.batched_expert_result import (
     BatchedExpertResult,
     PerTokenBatchedExpertResult,
 )
-
+from chitu.utils import fp8_hw_instructions_allowed
 
 from chitu.optdep import triton
 
 
-@QuantizationRegistry.register_linear("fp8_per_channel", when=lambda _: bool(triton))
+@QuantizationRegistry.register_linear(
+    "fp8_per_channel",
+    "fp8_per_token",
+    when=lambda _: bool(triton) and fp8_hw_instructions_allowed(),
+)
 class Fp8PerChannelLinear(QuantizedLinearBase):
     """
     FP8 per-channel weight quantized linear layer.
@@ -100,7 +104,10 @@ def _fp8_per_channel_gemm(
 
 
 @QuantizationRegistry.register_moe_experts(
-    "fp8_per_channel", merge_gate_up=True, when=lambda _: bool(triton)
+    "fp8_per_channel",
+    "fp8_per_token",
+    merge_gate_up=True,
+    when=lambda _: bool(triton) and fp8_hw_instructions_allowed(),
 )
 class Fp8PerChannelMoeExpertsMerged(QuantizedMoeExpertsMerged):
     """

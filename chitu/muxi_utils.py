@@ -306,7 +306,7 @@ def muxi_fused_experts(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
 ):
     raise NotImplementedError(f"{type(routed_x)} not supported for muxi_fused_experts")
 
@@ -325,7 +325,7 @@ def _(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
 ):
     """
     hidden_states: [_, H], needn't be padded to 16.
@@ -372,7 +372,7 @@ def _(
     C = torch.zeros(topK * m1 * B, dtype=hidden_states.dtype, device="cuda")
     y = torch.zeros_like(hidden_states)
 
-    if soft_fp8:
+    if weight_only:
         assert w1_scale is not None and w2_scale is not None
         muxi_layout_kernels.fused_experts_compute(
             w1.layout_tensor.view(e1, m1, k1),
@@ -392,7 +392,7 @@ def _(
             w1_scale,
             w2_scale,
             block_shape,
-            soft_fp8,
+            weight_only,
         )
     else:
         muxi_layout_kernels.fused_experts_compute(
@@ -508,7 +508,7 @@ class NormalMoeExpertsMuxiLayout(NativeLayoutMixin, NormalMoeExpertsMerged):
             topk_weights=weights,
             inplace=True,
             block_shape=[128, 128],
-            soft_fp8=False,
+            weight_only=False,
         )
 
 
@@ -559,5 +559,5 @@ class Blockfp8MoeExpertsMuxiLayout(Blockfp8MoeExpertsMerged):
             w1_scale=self.gate_up_proj_scale,
             w2_scale=self.down_proj_scale,
             block_shape=[128, 128],
-            soft_fp8=True,
+            weight_only=True,
         )

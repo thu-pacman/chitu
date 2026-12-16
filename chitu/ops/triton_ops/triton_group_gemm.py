@@ -249,7 +249,7 @@ def fused_moe_kernel_block_fp8(
     GROUP_SIZE_M: tl.constexpr,
     top_k: tl.constexpr,
     output_type: tl.constexpr,
-    soft_fp8: tl.constexpr,
+    weight_only: tl.constexpr,
     SCALE_IS_UE8M0: tl.constexpr,
     per_channel_quant: tl.constexpr,
 ):
@@ -301,7 +301,7 @@ def fused_moe_kernel_block_fp8(
     )
 
     if group_k > 0 and group_n > 0:
-        if not soft_fp8:
+        if not weight_only:
             a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
         if group_n == 1 or PACKED_UE8M0:
             offs_bsn = offs_bn
@@ -341,7 +341,7 @@ def fused_moe_kernel_block_fp8(
             else:
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
 
-            if soft_fp8:
+            if weight_only:
                 t = b.to(tl.int8, bitcast=True).to(
                     tl.int32
                 )  # Do signed cast to copy the sign bit
@@ -384,7 +384,7 @@ def fused_moe_kernel_block_fp8(
 
 
 @triton.jit
-def fused_moe_kernel_soft_fp4(
+def fused_moe_kernel_blockfp4(
     # Pointers to matrices
     a_ptr,
     b_ptr,
@@ -421,7 +421,7 @@ def fused_moe_kernel_soft_fp4(
     GROUP_SIZE_M: tl.constexpr,
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
-    soft_fp8: tl.constexpr,
+    weight_only: tl.constexpr,
     is_w1w3: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -470,7 +470,7 @@ def fused_moe_kernel_soft_fp4(
         + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
     )
     if group_k > 0 and group_n > 0:
-        if not soft_fp8:
+        if not weight_only:
             a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
         b_scale_ptrs = (
             b_scale_ptr
@@ -489,7 +489,7 @@ def fused_moe_kernel_soft_fp4(
 
     fp8_to_bf16_scale = 0x7B800000
     fp8_to_bf16_scale = fp8_to_bf16_scale.to(tl.float32, bitcast=True).to(tl.bfloat16)
-    if soft_fp8:
+    if weight_only:
         fp4_to_bf16_scale = 0x7E800000
         fp4_to_bf16_scale = fp4_to_bf16_scale.to(tl.float32, bitcast=True).to(
             tl.bfloat16
@@ -516,7 +516,7 @@ def fused_moe_kernel_soft_fp4(
         if group_k > 0 and group_n > 0:
             k_start = k * BLOCK_SIZE_K
             offs_ks = k_start // group_k
-            if soft_fp8:
+            if weight_only:
                 b_scale_1 = tl.load(b_scale_ptrs)
                 b_scale_2 = tl.load(b_scale_ptrs + num_b_s_in_block // 2)
                 b_scale_1 = b_scale_1.to(tl.int8, bitcast=True).to(tl.int16)
@@ -575,7 +575,7 @@ def fused_moe_kernel_soft_fp4(
         b_ptrs += BLOCK_SIZE_K * stride_bk // 2
         b_scale_ptrs += num_b_s_in_block
 
-    if not soft_fp8:
+    if not weight_only:
         accumulator *= fp4_max
     accumulator *= b_scale2
     accumulator = accumulator.to(compute_type)

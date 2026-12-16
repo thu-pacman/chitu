@@ -12,6 +12,11 @@ from chitu.checkpoint_prefix import (
     as_checkpoint_prefix,
 )
 
+# The (weight_type, act_type) pair: the quantization types of a layer. `weight_type`
+# is None for an unquantized weight; `act_type` is None for no activation
+# quantization.
+QuantTypes = tuple[Optional[str], Optional[str]]
+
 
 def _get_consistent_checkpoint_prefix_value(
     checkpoint_prefix: str | CheckpointPrefix,
@@ -87,28 +92,60 @@ def get_quant_kwargs_from_checkpoint_prefix(
     )
 
 
-def _get_quant_from_single_checkpoint_prefix(
+def _get_quant_types_from_single_checkpoint_prefix(
     checkpoint_prefix: str, rules={}
-) -> Optional[str]:
+) -> QuantTypes:
     if not rules:
         rules = get_global_args().models.weight_act_quant.rules
 
     rule = _match_rule_for_checkpoint_prefix(checkpoint_prefix, rules)
     if rule is None:
-        return None
-    return rule.get("type")
+        return (None, None)
+    return (rule.get("weight_type"), rule.get("act_type"))
 
 
-def get_quant_from_checkpoint_prefix(
+def get_quant_types_from_checkpoint_prefix(
     checkpoint_prefix: str | CheckpointPrefix, rules={}
-) -> Optional[str]:
+) -> QuantTypes:
+    """Resolve the (weight_type, act_type) pair a checkpoint prefix is quantized with.
+
+    Either element is None when the matched rule leaves it null: `weight_type=None`
+    means an unquantized weight, `act_type=None` means no activation quantization.
+    """
     if not rules:
         rules = get_global_args().models.weight_act_quant.rules
 
     return _get_consistent_checkpoint_prefix_value(
         checkpoint_prefix,
         query_name="quantization",
-        getter=lambda path: _get_quant_from_single_checkpoint_prefix(path, rules),
+        getter=lambda path: _get_quant_types_from_single_checkpoint_prefix(path, rules),
+    )
+
+
+def get_on_load_source_weight_type_from_checkpoint_prefix(
+    checkpoint_prefix: str | CheckpointPrefix, rules={}
+) -> Optional[str]:
+    """Resolve the weight format the checkpoint tensors are stored in.
+
+    A rule with `from_weight_type` declares a checkpoint to convert on load, so the
+    source format is that field; otherwise the checkpoint is native to the rule's
+    `weight_type`. Used by the load-time casting of quantized checkpoint tensors.
+    """
+    if not rules:
+        rules = get_global_args().models.weight_act_quant.rules
+
+    def _get_from_single_prefix(path: str) -> Optional[str]:
+        rule = _match_rule_for_checkpoint_prefix(path, rules)
+        if rule is None:
+            return None
+        if "from_weight_type" in rule:
+            return rule.get("from_weight_type")
+        return rule.get("weight_type")
+
+    return _get_consistent_checkpoint_prefix_value(
+        checkpoint_prefix,
+        query_name="on-load source weight type",
+        getter=_get_from_single_prefix,
     )
 
 
@@ -156,7 +193,7 @@ def get_layer_id_from_checkpoint_prefix(checkpoint_prefix: str, rules={}) -> int
 def collect_layers_by_type(type_list: list[str] | ListConfig, rules) -> list[int]:
     layer_set = set()
     for rule in rules:
-        if rule.get("type") in type_list:
+        if rule.get("weight_type") in type_list:
             layers = rule.get("layers")
             if layers:
                 layer_set.update(layers)

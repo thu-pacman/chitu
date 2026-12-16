@@ -5,10 +5,13 @@
 - model: '.'
   rules:
     - regex : '\.gate_proj\.'
-      type : blockfp4_merged
+      weight_type : blockfp4_merged
+      act_type    : blockfp4
     - regex : '\.gate\.'
-      type : blockfp8
+      weight_type : blockfp8
+      act_type    : blockfp8
       kwargs:
         scale_block_shape: [128, 128]
     - regex : '\.layers\.'
-      type : blockfp4_merged
+      weight_type : blockfp4_merged
+      act_type    : blockfp4

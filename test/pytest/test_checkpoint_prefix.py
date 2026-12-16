@@ -7,7 +7,7 @@ from chitu.checkpoint_prefix import (
 )
 from chitu.quantization.utils import (
     get_backend_from_checkpoint_prefix,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 
@@ -74,80 +74,94 @@ def test_checkpoint_prefix_str_multi_path_raises_with_all_paths():
     assert_message_contains_all(error, "single checkpoint path", "a", "b")
 
 
-def test_get_quant_from_checkpoint_prefix_single_path_keeps_existing_behavior():
-    rules = [{"regex": "q_proj", "type": "fp8"}]
+def test_get_quant_types_from_checkpoint_prefix_single_path_keeps_existing_behavior():
+    rules = [{"regex": "q_proj", "weight_type": "fp8", "act_type": "fp8"}]
 
-    assert get_quant_from_checkpoint_prefix("layers.0.self_attn.q_proj", rules) == "fp8"
-    assert get_quant_from_checkpoint_prefix("layers.0.self_attn.o_proj", rules) is None
+    assert get_quant_types_from_checkpoint_prefix(
+        "layers.0.self_attn.q_proj", rules
+    ) == ("fp8", "fp8")
+    assert get_quant_types_from_checkpoint_prefix(
+        "layers.0.self_attn.o_proj", rules
+    ) == (None, None)
 
 
-def test_get_quant_from_checkpoint_prefix_multi_path_consistent():
+def test_get_quant_types_from_checkpoint_prefix_multi_path_consistent():
     prefix = CheckpointPrefix.merged(
         "layers.0.self_attn.q_proj",
         "layers.0.self_attn.k_proj",
     )
     rules = [
-        {"regex": "q_proj", "type": "fp8"},
-        {"regex": "k_proj", "type": "fp8"},
+        {"regex": "q_proj", "weight_type": "fp8", "act_type": "fp8"},
+        {"regex": "k_proj", "weight_type": "fp8", "act_type": "fp8"},
     ]
 
-    assert get_quant_from_checkpoint_prefix(prefix, rules) == "fp8"
+    assert get_quant_types_from_checkpoint_prefix(prefix, rules) == ("fp8", "fp8")
 
 
-def test_get_quant_from_checkpoint_prefix_multi_path_quantized_and_unquantized_raises():
+def test_get_quant_types_from_checkpoint_prefix_multi_path_quantized_and_unquantized_raises():
     prefix = CheckpointPrefix.merged(
         "layers.0.self_attn.q_proj",
         "layers.0.self_attn.o_proj",
     )
-    rules = [{"regex": "q_proj", "type": "fp8"}]
+    rules = [{"regex": "q_proj", "weight_type": "fp8", "act_type": "fp8"}]
 
     with pytest.raises(CheckpointPrefixError) as error:
-        get_quant_from_checkpoint_prefix(prefix, rules)
+        get_quant_types_from_checkpoint_prefix(prefix, rules)
 
     assert_message_contains_all(
         error,
         "quantization",
         "layers.0.self_attn.q_proj",
         "layers.0.self_attn.o_proj",
-        "'fp8'",
-        "None",
+        "('fp8', 'fp8')",
+        "(None, None)",
     )
 
 
-def test_get_quant_from_checkpoint_prefix_multi_path_different_quant_raises():
+def test_get_quant_types_from_checkpoint_prefix_multi_path_different_quant_raises():
     prefix = CheckpointPrefix.merged(
         "layers.0.self_attn.q_proj",
         "layers.0.self_attn.k_proj",
     )
     rules = [
-        {"regex": "q_proj", "type": "fp8"},
-        {"regex": "k_proj", "type": "int8"},
+        {"regex": "q_proj", "weight_type": "fp8", "act_type": "fp8"},
+        {"regex": "k_proj", "weight_type": "int8", "act_type": "int8"},
     ]
 
     with pytest.raises(CheckpointPrefixError) as error:
-        get_quant_from_checkpoint_prefix(prefix, rules)
+        get_quant_types_from_checkpoint_prefix(prefix, rules)
 
     assert_message_contains_all(
-        error, "quantization", "q_proj", "k_proj", "'fp8'", "'int8'"
+        error,
+        "quantization",
+        "q_proj",
+        "k_proj",
+        "('fp8', 'fp8')",
+        "('int8', 'int8')",
     )
 
 
-def test_get_quant_from_checkpoint_prefix_multi_path_common_prefix_rule_matches_all_paths():
+def test_get_quant_types_from_checkpoint_prefix_multi_path_common_prefix_rule_matches_all_paths():
     prefix = CheckpointPrefix.merged("a.b.c", "a.b.d")
-    rules = [{"regex": r"a\.b", "type": "fp8"}]
+    rules = [{"regex": r"a\.b", "weight_type": "fp8", "act_type": "fp8"}]
 
-    assert get_quant_from_checkpoint_prefix(prefix, rules) == "fp8"
+    assert get_quant_types_from_checkpoint_prefix(prefix, rules) == ("fp8", "fp8")
 
 
-def test_get_quant_from_checkpoint_prefix_multi_path_partial_prefix_rule_raises():
+def test_get_quant_types_from_checkpoint_prefix_multi_path_partial_prefix_rule_raises():
     prefix = CheckpointPrefix.merged("a.b.c", "x.y.z")
-    rules = [{"regex": r"a\.b", "type": "fp8"}]
+    rules = [{"regex": r"a\.b", "weight_type": "fp8", "act_type": "fp8"}]
 
     with pytest.raises(CheckpointPrefixError) as error:
-        get_quant_from_checkpoint_prefix(prefix, rules)
+        get_quant_types_from_checkpoint_prefix(prefix, rules)
 
     assert_message_contains_all(
-        error, "quantization", "a.b.c", "x.y.z", "'fp8'", "None"
+        error,
+        "quantization",
+        "a.b.c",
+        "x.y.z",
+        "('fp8', 'fp8')",
+        "(None, None)",
     )
     prefix = CheckpointPrefix.merged(
         "layers.0.mlp.gate_proj",
@@ -208,3 +222,6 @@ def test_get_backend_from_checkpoint_prefix_multi_path_different_backend_raises(
     assert_message_contains_all(
         error, "backend", "gate_proj", "up_proj", "triton", "cpuinfer"
     )
+
+
+# marker

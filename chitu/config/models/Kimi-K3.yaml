@@ -17,7 +17,8 @@ weight_act_quant:
 - model: "."
   rules:
     - regex: "\\.mlp\\.experts\\."
-      type: mxfp4
+      weight_type : mxfp4
+      act_type    : mxfp4
 
 vocab_size: "$(config.json:text_config.vocab_size)"
 dim: "$(config.json:text_config.hidden_size)"
