@@ -146,7 +146,7 @@ class UserRequest:
     1. Created from a client request via ``from_request_params`` (parse, tokenize,
        apply chat template, and store tool-call configuration when enabled).
     2. Wrapped in a ``Task`` for scheduling.
-    3. Receives generated tokens via ``add_data()``, which pushes into the
+    3. Receives generated tokens via ``add_tokens()``, which pushes into the
        async stream for delivery to the client.
     4. ``stop_stream()`` marks the request complete and optionally writes
        a trace file.
@@ -561,35 +561,38 @@ class UserRequest:
         if self.num_hit_tokens is not None:
             self.num_hit_tokens += end - start
 
-    def add_data(
+    def add_tokens(
         self,
-        tokens: Union[int, list[int]],
+        tokens: list[int],
         top_logprobs=None,
         top_token_idx=None,
         *,
         notify_server: bool = True,
     ):
-        if self.finished:
+        if self.finished or not tokens:
             return
-        if not isinstance(tokens, list):
-            tokens = [tokens]
         # All tokens in this batch arrive together, before stream parsing.
         arrival = time.monotonic() if self.collect_latency_metrics else None
         previous_tokens = self.async_stream.tokens_len if arrival is not None else 0
-        if tokens and self.num_hit_tokens is not None:
+        if self.num_hit_tokens is not None:
             self.async_stream.set_input_cached_tokens(self.num_hit_tokens)
-        for token in tokens:
+
+        # Speculative decoding can accept more tokens than the remaining budget.
+        # Count EOS in the generated sequence but exclude it from the stream.
+        for i, token in enumerate(tokens):
             if self.num_output_tokens >= self.max_new_tokens:
-                # 引擎可能多算 0..mtp_size-1 个 token（见 SPEC_seq-len-analy.MD §3.6），
-                # 交付层按设定的 max_new_tokens 截取
+                tokens = tokens[:i]
                 break
             self.generated_tokens.append(token)
-            logger.debug(f"Request {self.request_id} adds a new token: {token}")
             self.num_output_tokens += 1
             if self.stop_with_eos and token in Backend.tokenizer.stop_tokens:
+                tokens = tokens[:i]
                 break
-            self.async_stream.add_data(
-                token, top_logprobs, top_token_idx, notify_server=notify_server
+
+        if tokens:
+            logger.debug("Request %s delivers tokens %s", self.request_id, tokens)
+            self.async_stream.add_tokens(
+                tokens, top_logprobs, top_token_idx, notify_server=notify_server
             )
         if arrival is not None and self.async_stream.tokens_len > previous_tokens:
             from chitu.metrics.prometheus_collector import (

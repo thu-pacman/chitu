@@ -157,7 +157,7 @@ class K3Tokenizer:
 
     force_full_seq_decode = False
 
-    # The real K3 eos ids (models.eos_token_id); read by UserRequest.add_data
+    # The real K3 eos ids (models.eos_token_id); read by UserRequest.add_tokens
     # under stop_with_eos.
     stop_tokens = {163585, 163586}
 
@@ -1066,7 +1066,7 @@ def test_empty_reasoning_raw_chunks(monkeypatch):
     stream = new_glm53_stream(monkeypatch, forced=True)
     # Empty reasoning: </think> is the very first generated token.
     for token in [2, 3, 4]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1084,7 +1084,7 @@ def test_nonempty_reasoning_raw_chunks(monkeypatch):
     stream = new_glm53_stream(monkeypatch, forced=True)
     # Non-empty reasoning: some thinking, then </think>, then the answer.
     for token in [5, 6, 2, 3, 4]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1101,7 +1101,7 @@ def test_triggered_model_tags_raw_chunks(monkeypatch):
     stream = new_glm53_stream(monkeypatch, forced=False)
     # GLM-4.5 thinking output: the model emits <think> itself first.
     for token in [1, 5, 6, 2, 3, 4]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1119,7 +1119,7 @@ def test_stray_end_tag_in_content_is_consumed(monkeypatch):
     # A stray </think> after reasoning already ended (e.g. the model echoing
     # the template-closed tag) must not leak into the answer either.
     for token in [5, 2, 3, 2, 4]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1137,7 +1137,7 @@ def test_start_tag_beyond_window_is_content(monkeypatch):
     within the first two generated tokens; later it is plain text."""
     stream = new_glm53_stream(monkeypatch, forced=False)
     for token in [3, 4, 1, 5]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1164,7 +1164,7 @@ def _k3_tokens(*, with_eom=False):
 def test_k3_stream_hides_ending_marker(monkeypatch):
     stream = new_k3_stream(monkeypatch, enable_thinking=True)
     for token in _k3_tokens():
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     text = "".join(stream.seqs)
@@ -1199,7 +1199,7 @@ def test_k3_stream_tools_flow(monkeypatch):
         + list(_K3_MESSAGE_CLOSE)
     )
     for token in tokens:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     text = "".join(stream.seqs)
@@ -1270,7 +1270,7 @@ def test_raw_prompt_request_outputs_unparsed_text(monkeypatch):
         + list(_K3_MESSAGE_CLOSE)
     )
     for token in tokens:
-        req.async_stream.add_data(token, notify_server=False)
+        req.async_stream.add_tokens([token], notify_server=False)
     req.async_stream.send_stop_signal()
 
     text = "".join(req.async_stream.seqs)
@@ -1297,7 +1297,7 @@ def test_k3_stream_thinking_disabled_is_clean(monkeypatch):
     stream = new_k3_stream(monkeypatch, enable_thinking=False)
     tokens = [42, 43] + list(_K3_NO_TOOLS_TAIL)
     for token in tokens:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     text = "".join(stream.seqs)
@@ -1339,7 +1339,7 @@ def test_holdback_flush_attributes_reasoning_tail(monkeypatch):
         + [42]
     )
     for token in tokens:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1366,7 +1366,7 @@ def test_holdback_flush_attributes_content_tail_before_marker(monkeypatch):
         + list(_K3_RESPONSE_CLOSE)
     )
     for token in tokens:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
 
     chunks = list(zip(stream.seqs, stream.output_states))
@@ -1426,7 +1426,7 @@ def _post_chat(monkeypatch, req, streaming):
 
 def _feed(req, tokens):
     for token in tokens:
-        req.async_stream.add_data(token, notify_server=False)
+        req.async_stream.add_tokens([token], notify_server=False)
     req.async_stream.send_stop_signal()
 
 
@@ -2247,11 +2247,12 @@ def test_reasoning_counts_generated_ids_before_decode(
 ):
     stream = new_usage_stream(monkeypatch, enabled, forced, full_decode)
     for token in ids:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
     # Repeated flushes must not count tokens again.
-    stream.add_data(None, notify_server=False)
-    stream.add_data(None, notify_server=False)
+    with stream.lock:
+        stream._flush()
+        stream._flush()
     assert stream.tokens_len == len(ids)
     assert stream.reasoning_tokens == expected
     assert 0 <= stream.reasoning_tokens <= stream.tokens_len
@@ -2260,7 +2261,7 @@ def test_reasoning_counts_generated_ids_before_decode(
 def test_delimiters_still_counted_as_reasoning_tokens(monkeypatch):
     stream = new_glm53_stream(monkeypatch, forced=True)
     for token in [5, 6, 2, 3, 4]:
-        stream.add_data(token, notify_server=False)
+        stream.add_tokens([token], notify_server=False)
     stream.send_stop_signal()
     # "Let", " me", the end tag count as reasoning; "Hello", "!" do not.
     assert stream.tokens_len == 5
@@ -2285,7 +2286,7 @@ def test_reasoning_usage_http_json_and_sse(
     req.async_stream = new_usage_stream(monkeypatch)
     req.async_stream.set_input_cached_tokens(0)
     for token in ids:
-        req.async_stream.add_data(token, notify_server=False)
+        req.async_stream.add_tokens([token], notify_server=False)
     req.async_stream.send_stop_signal()
 
     async def submit(_req):
@@ -2332,7 +2333,7 @@ def test_dp_token_replay_counts_reasoning_once(monkeypatch):
         enable_thinking=True, task=SimpleNamespace(req=worker), token_sender=sender
     )
     # live_req uses token 0 as EOS; it must not enter output or reasoning usage.
-    worker.add_data([1, 5, 2, 3, 0])
+    worker.add_tokens([1, 5, 2, 3, 0])
     worker.stop_stream(FinishReason.STOP)
     receiver = live_req(monkeypatch)
     receiver.async_stream = new_usage_stream(monkeypatch)
@@ -2420,7 +2421,7 @@ def test_dp_token_replay_raw_output(monkeypatch):
         + list(_K3_MESSAGE_CLOSE)
     )
     for token in tokens:
-        worker.add_data(token)
+        worker.add_tokens([token])
     worker.stop_stream(FinishReason.STOP)
 
     router = router_module.TokenRouter(SimpleNamespace())

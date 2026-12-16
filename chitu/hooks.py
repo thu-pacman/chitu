@@ -65,13 +65,13 @@ class LocalTokenSink:
         token_idxs_list: Optional[list[list[int]]] = None,
     ) -> None:
         if logprobs_list is None or token_idxs_list is None:
-            for task, token in zip(task_list, token_list):
-                task.req.add_data(token, notify_server=False)
+            for task, tokens in zip(task_list, token_list):
+                task.req.add_tokens(tokens, notify_server=False)
         else:
-            for task, token, logprobs, token_idxs in zip(
+            for task, tokens, logprobs, token_idxs in zip(
                 task_list, token_list, logprobs_list, token_idxs_list
             ):
-                task.req.add_data(token, logprobs, token_idxs, notify_server=False)
+                task.req.add_tokens(tokens, logprobs, token_idxs, notify_server=False)
         for task in task_list:
             if task.req is None:
                 continue

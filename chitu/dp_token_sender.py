@@ -28,6 +28,9 @@ from chitu.async_stream import AsyncDataStream
 
 logger = logging.getLogger(__name__)
 
+_IDLE_WAIT_S = 50e-6  # 50us
+_MAX_WAIT_S = 500e-6  # 500us
+
 
 class DPTokenSender:
     """Token sender in DP mode, responsible for sending tokens to the Router"""
@@ -37,9 +40,9 @@ class DPTokenSender:
     ):
         self.router_address = router_address
         self.instance_id = instance_id
-        self.socket = None
+        self.socket: zmq.Socket | None = None
         self.context = None
-        self._send_queue = None
+        self._send_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._sender_thread = None
         self._started = False
         self._start_lock = threading.Lock()
@@ -88,8 +91,6 @@ class DPTokenSender:
         router_addr = f"tcp://{ip}:{port}"
         self.socket.connect(router_addr)
         logger.info(f"[DPTokenSender] group={self.instance_id} connect={router_addr}")
-        if self._send_queue is None:
-            self._send_queue = queue.Queue()
 
     def _remove_request(self, request_id: str):
         self.request_token_cache.pop(request_id, None)
@@ -102,27 +103,47 @@ class DPTokenSender:
             return
 
         def _loop():
-            while True:
-                try:
-                    data = self._send_queue.get()
-                    if data is None:
+            # close() enqueues None to stop the sender after any pending batch is sent.
+            stopping = False
+            try:
+                while not stopping:
+                    event = self._send_queue.get()
+                    if event is None:
                         break
-                    # Attempt non-blocking send first, fallback to blocking
+
+                    batch = [event]
+                    deadline = time.monotonic() + _MAX_WAIT_S
+                    while True:
+                        # Only the idle wait restarts when another event arrives.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            event = self._send_queue.get(
+                                timeout=min(_IDLE_WAIT_S, remaining)
+                            )
+                        except queue.Empty:
+                            break
+                        if event is None:
+                            stopping = True
+                            break
+                        batch.append(event)
+
+                    data = msgpack.packb(batch)
                     try:
                         self.socket.send(data, flags=zmq.DONTWAIT)
                     except zmq.Again:
-                        # Socket full, use blocking send
                         self.socket.send(data, flags=0)
-                except Exception:
-                    logger.exception(
-                        "DPTokenSender sender thread fatal error, entering crash protocol"
-                    )
-                    report_and_exit("DPTokenSender sender thread crashed")
+            except Exception:
+                logger.exception(
+                    "DPTokenSender sender thread fatal error, entering crash protocol"
+                )
+                report_and_exit("DPTokenSender sender thread crashed")
 
         self._sender_thread = threading.Thread(target=_loop, daemon=True)
         self._sender_thread.start()
 
-    def send_token(
+    def send_tokens(
         self,
         request_id: str,
         tokens: list[int],
@@ -131,7 +152,7 @@ class DPTokenSender:
         task: Task | None = None,  # Add task parameter to record ttft
         input_cached_tokens: Optional[int] = None,
     ):
-        """Send a single token to the Router"""
+        """Send one request's tokens to the Router in a single event."""
         # Check if this is the first token and get prompt_len
         is_first_token = request_id not in self._first_token_sent
         if is_first_token:
@@ -165,7 +186,6 @@ class DPTokenSender:
     ):
         """Send request finish signal."""
         # Clean up caches for this request
-        self.send_token(request_id, [])
         self._remove_request(request_id)
         data = dict(
             type="finish",
@@ -240,24 +260,13 @@ class DPTokenSender:
         logger.warning(f"{data}")
         self._send_data(data)
 
-    def _send_data(self, data: dict[str, Any]):
-        """Send data to Router (enqueue; background thread will send)"""
-        packed_data = msgpack.packb(data)
-        if self._send_queue.full():
-            logger.warning("DP Token Sender: send queue is full, dropping token")
-            return
-        self._send_queue.put(packed_data)
+    def _send_data(self, data: dict[str, Any]) -> None:
+        self._send_queue.put(data)
 
     def close(self):
         """Close connection"""
-        if hasattr(self, "_send_queue") and self._send_queue is not None:
-            try:
-                self._send_queue.put_nowait(None)
-            except queue.Full:
-                logger.warning(
-                    "DPTokenSender queue full during close; skipping sentinel"
-                )
-        if hasattr(self, "_sender_thread") and self._sender_thread.is_alive():
+        if self._sender_thread is not None and self._sender_thread.is_alive():
+            self._send_queue.put(None)
             self._sender_thread.join(timeout=1)
 
         if self.socket:
@@ -287,26 +296,23 @@ class DPAsyncDataStream(AsyncDataStream):
         return async_stream
 
     @override
-    def add_data(
+    def add_tokens(
         self,
-        value: Optional[int],
+        tokens: list[int],
         top_logprobs=None,
         top_token_idx=None,
         *,
         notify_server: bool = True,
     ):
-        if value is not None and not self.stop_signal:
-            request_id = self.task.req.request_id
-            self.token_sender.send_token(
-                request_id=request_id,
-                tokens=[value],
-                top_logprobs=top_logprobs,
-                top_token_idx=top_token_idx,
-                input_cached_tokens=self.input_cached_tokens,
-            )
-            logger.debug(
-                f"[DPAsyncDataStream] Token sent successfully: {request_id} -> {value}"
-            )
+        if not tokens or self.stop_signal:
+            return
+        self.token_sender.send_tokens(
+            request_id=self.task.req.request_id,
+            tokens=tokens,
+            top_logprobs=top_logprobs,
+            top_token_idx=top_token_idx,
+            input_cached_tokens=self.input_cached_tokens,
+        )
 
     @override
     def send_stop_signal(self, error: Optional[str] = None):

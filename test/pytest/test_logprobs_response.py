@@ -106,7 +106,7 @@ def make_response(top_logprobs=None):
 def test_top_logprob_tokens_are_decoded_as_sequences():
     stream = make_data_stream()
 
-    stream.add_data(1, [-0.1], [2], notify_server=False)
+    stream.add_tokens([1], [-0.1], [2], notify_server=False)
 
     assert stream.top_tokens_list == [["2"]]
 
@@ -194,8 +194,8 @@ def test_response_final_token_logprob_matches_sampled_token(
     executor.get_token_sink = lambda: sink
     executor.postprocess_async_part(batch_result)
     for token in sink.token_list[0]:
-        stream.add_data(
-            token,
+        stream.add_tokens(
+            [token],
             sink.logprobs_list[0],
             sink.token_idxs_list[0],
             notify_server=False,

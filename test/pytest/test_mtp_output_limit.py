@@ -25,7 +25,7 @@ def make_request(limit, stop_with_eos=False):
     streamed = []
     req.async_stream = SimpleNamespace(
         stop_signal=False,
-        add_data=lambda token, *args, **kwargs: streamed.append(token),
+        add_tokens=lambda tokens, *args, **kwargs: streamed.extend(tokens),
     )
     return req, streamed
 
@@ -76,11 +76,11 @@ def test_exact_budget_with_rejected_drafts_and_overlap(monkeypatch, limit, mtp_s
             tokens = [10] * accepted
             task.update_response_sync(tokens)
             task.update_decode_status(tokens)
-            req.add_data(tokens)
+            req.add_tokens(tokens)
         assert task.status == TaskStatus.Stopped
         assert req.finish_reason == "length"
         # A queued overlap result must not increase usage or the streamed output.
-        req.add_data([11] * mtp_size)
+        req.add_tokens([11] * mtp_size)
         assert (
             req.num_output_tokens == len(req.generated_tokens) == len(streamed) == limit
         )
@@ -101,7 +101,7 @@ def test_eos_is_preserved(monkeypatch):
     tokens = [10, 99, 11]
     task.update_response_sync(tokens)
     task.update_decode_status(tokens)
-    req.add_data(tokens)
+    req.add_tokens(tokens)
     assert task.status == TaskStatus.Stopped
     assert req.finish_reason == "stop"
     assert req.generated_tokens == [10, 99]
@@ -114,6 +114,6 @@ def test_eos_beyond_output_budget_does_not_change_finish_reason(monkeypatch):
     tokens = [10, 11, 99]
     task.update_response_sync(tokens)
     task.update_decode_status(tokens)
-    req.add_data(tokens)
+    req.add_tokens(tokens)
     assert req.finish_reason == "length"
     assert req.generated_tokens == streamed == [10, 11]

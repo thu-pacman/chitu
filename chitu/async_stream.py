@@ -48,7 +48,7 @@ class AsyncDataStream:
         # the buffer is never cleared, so it is `chars_len <
         # len(decode(cache_tokens))` — the flag tracks that without a
         # re-decode. Such text must be emitted under its own state before a
-        # structural token claims the next chunk (see add_data).
+        # structural token claims the next chunk (see add_tokens).
         self._text_pending = False
         # --- "hold back bytes and decode UTF-8" mechanism state end ---
 
@@ -139,16 +139,24 @@ class AsyncDataStream:
         self._text_pending = False
         return True
 
-    def add_data(
+    def add_tokens(
         self,
-        value: Optional[int],
+        tokens: list[int],
         top_logprobs=None,
         top_token_idx=None,
         *,
         notify_server: bool = True,
     ):
+        if not tokens:
+            return
         with self.lock:
-            if value is not None:
+            previous_chunks = len(self.seqs)
+            top_tokens = (
+                [self.tokenizer.decode([idx]) for idx in top_token_idx]
+                if top_token_idx
+                else None
+            )
+            for value in tokens:
                 # One generated token: count it here, once, regardless of how
                 # many buffered tokens the parser confirms with it.
                 self.tokens_len += 1
@@ -172,35 +180,26 @@ class AsyncDataStream:
                     # marker); structural ending-marker tokens and output
                     # text do not count.
                     self.reasoning_tokens += int(state in REASONING_OUTPUT_STATES)
-            else:
-                # Task stopped (use add_data(None) to clear the token cache):
-                # confirm whatever the parser still buffers — a dangling
-                # partial delimiter is ordinary text (only complete
-                # delimiters are structural).
-                for token, state in self.output_parser.flush():
-                    self._stage_text_token(token)
-                    self.cached_output_state = state
-                    self.reasoning_tokens += int(state in REASONING_OUTPUT_STATES)
-                if not self._text_pending:
-                    return
-            top_tokens = (
-                [self.tokenizer.decode([token_idx]) for token_idx in top_token_idx]
-                if top_token_idx
-                else None
-            )
-            # The final flush (value is None) always forces the emission;
-            # per-token calls may hold bytes back on a partial UTF-8 char.
-            if not self._decode_and_emit_pending_text(force=(value is None)):
-                return
-            if top_logprobs:
-                self.top_logprobs_list.append(top_logprobs)
-                self.top_tokens_list.append(top_tokens)
-        if notify_server:
+                # A partial UTF-8 character can become complete later in this list.
+                if self._decode_and_emit_pending_text(force=False) and top_logprobs:
+                    self.top_logprobs_list.append(top_logprobs)
+                    self.top_tokens_list.append(top_tokens)
+            has_new_chunks = len(self.seqs) > previous_chunks
+        if has_new_chunks and notify_server:
             self.notify_server_threadsafe()
 
+    def _flush(self) -> None:
+        """Emit a partial delimiter as text at end of stream. Caller holds the lock."""
+        for token, state in self.output_parser.flush():
+            self._stage_text_token(token)
+            self.cached_output_state = state
+            self.reasoning_tokens += int(state in REASONING_OUTPUT_STATES)
+        if self._text_pending:
+            self._decode_and_emit_pending_text(force=True)
+
     def send_stop_signal(self, error: Optional[str] = None):
-        self.add_data(None)
         with self.lock:
+            self._flush()
             if error is not None:
                 self.error_message = error
             self.stop_signal = True

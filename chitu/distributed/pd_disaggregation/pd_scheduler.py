@@ -1329,7 +1329,7 @@ class DecodeOnlyManager(PDInstanceRequestManager):
             # 首个decode step的prepare_metadata_before_decode，确保KV传输+kv_recv_reorder
             # 完成后其它请求才可能命中并复用，避免读到未reorder的block。
             task.req.num_hit_tokens = prefill_done.input_cached_tokens
-            task.req.add_data(prefill_done.first_token)
+            task.req.add_tokens([prefill_done.first_token])
             # Include the Prefill output in every scheduler-owned Task before
             # computing alloc_seq_len for the first Decode step, including DP0.
             task.update_response_sync([prefill_done.first_token])
