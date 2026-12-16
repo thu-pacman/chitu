@@ -14,8 +14,8 @@ from chitu.ops.quant.blockfp4.convert import (
     blockfp4_weight_dequant,
 )
 from chitu.ops.quant.blockfp4.matmul import (
-    soft_fp4_raise_to_fp8_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm,
+    fp4_raise_to_fp8_blockfp4_gemm,
+    weight_only_blockfp4_gemm,
+    weight_only_blockfp4_single_scale_gemm,
     blockfp4_gemm,
 )

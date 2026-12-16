@@ -70,7 +70,7 @@ class InferConfig(InferConfigLegacy):
     attn_type: str = MISSING
     op_impl: str = MISSING
     mla_absorb: Optional[str] = MISSING
-    raise_lower_bit_float_to: str = MISSING
+    raise_lower_bit_float_to: Optional[str] = MISSING
     fuse_shared_experts: bool = MISSING
     max_batch_size: int = MISSING
     max_concurrent_requests: Optional[int] = MISSING

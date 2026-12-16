@@ -44,8 +44,9 @@ from chitu.ops import (
     fused_g,
 )
 from chitu.quantization import (
+    QuantTypes,
     QuantizationRegistry,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.tensor_parallel import (
@@ -606,7 +607,7 @@ class ParallelMoeBlockQwen3Next(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -843,9 +844,9 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
                 checkpoint[prefix + "attn_gate.weight"] = gate.reshape(
                     self.params.n_heads * self.params.head_dim, -1
                 )
-            if self.params.weight_act_quant["type"] == "blockfp8" and k.endswith(
-                ".q_proj.weight_scale_inv"
-            ):
+            if get_quant_types_from_checkpoint_prefix(
+                k, self.params.weight_act_quant.rules
+            )[0] == "blockfp8" and k.endswith(".q_proj.weight_scale_inv"):
                 prefix = k[: -len("q_proj.weight_scale_inv")]
                 q_scale = checkpoint[k]
                 q_scale, gate = torch.chunk(
@@ -935,14 +936,14 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
             ),
         }
         for k in list(checkpoint.keys()):
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                quant, quant_kwargs
+                weight_type, quant_kwargs
             )
             for layer_name in split_args.keys():
                 if any(

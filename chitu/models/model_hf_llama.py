@@ -5,7 +5,7 @@
 import math
 from collections import OrderedDict
 from logging import getLogger
-from typing import Any, Optional, Callable
+from typing import Any, Callable, Mapping, Optional
 from typing_extensions import override
 
 import torch
@@ -29,8 +29,9 @@ from chitu.models.model import (
 from chitu.models.registry import ModelType, register_model
 from chitu.ops import apply_rotary_pos_emb, silu_and_mul
 from chitu.quantization import (
+    QuantTypes,
     QuantizationRegistry,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix, as_checkpoint_prefix
@@ -58,16 +59,14 @@ def get_rms_norm_impl():
     args = get_global_args()
     if args.models.name == "Mixtral-8x7B-Instruct-v0.1":
         impl = "ref"
-    if (
-        hasattr(args.models, "weight_act_quant")
-        and args.models.weight_act_quant.type == "w8a8_per_token_per_channel_dyn"
-    ):
-        impl = "ref"
-    if (
-        hasattr(args.models, "weight_act_quant")
-        and args.models.weight_act_quant.type == "simple_w8a8_muxi"
-    ):
-        impl = "ref"
+    # These quantizations apply model-wide, so any rule carrying them switches the
+    # whole model to the "ref" implementation.
+    if hasattr(args.models, "weight_act_quant"):
+        weight_types = {rule.weight_type for rule in args.models.weight_act_quant.rules}
+        if "w8a8_per_token_per_channel_dyn" in weight_types:
+            impl = "ref"
+        if "simple_w8a8_muxi" in weight_types:
+            impl = "ref"
 
     return impl
 
@@ -125,8 +124,11 @@ class AttentionHFLlama(Attention):
         qkv_has_bias = args.qkv_has_bias if hasattr(args, "qkv_has_bias") else True
         o_has_bias = args.o_has_bias if hasattr(args, "o_has_bias") else False
 
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
         if hasattr(args, "no_input_scale"):
-            quant_kwargs = {"blockfp4": {"no_input_scale": args.no_input_scale}}
+            quant_kwargs = {
+                ("blockfp4", "blockfp4"): {"no_input_scale": args.no_input_scale}
+            }
         else:
             quant_kwargs = {}
 
@@ -623,11 +625,11 @@ class TransformerHFLlama(Transformer):
         repeat_kv_head_names = self._get_tensor_parallel_repeat_kv_head_layer_names()
 
         for name, param in checkpoint.items():
-            quant = get_quant_from_checkpoint_prefix(name)
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(name)
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(name)
             if any(is_layer(s, name) for s in repeat_kv_head_names):
                 if name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -636,7 +638,7 @@ class TransformerHFLlama(Transformer):
                     param = param.repeat_interleave(repeats, dim=0)
                     checkpoint[name] = param.view(-1)
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() == 2
@@ -645,7 +647,9 @@ class TransformerHFLlama(Transformer):
                     param = param.view([n_kv_heads, -1, dim])
                     param = param.repeat_interleave(repeats, dim=0)
                     checkpoint[name] = param.view([-1, dim])
-                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(quant):
+                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(
+                    weight_type
+                ):
                     assert (
                         param.dim() == 2
                     ), f"{name} is expected to be 2D, but got {param.dim()}D"
@@ -663,14 +667,20 @@ class TransformerHFLlama(Transformer):
         replace: bool = True,
     ) -> dict[str, Any]:
         if not skip_preprocess:
-            if self.params.weight_act_quant["type"] == "blockfp8":
+            rules = self.params.weight_act_quant.rules
 
-                def map_blockfp8_key(k):
-                    k = k.replace(".weight_scale_inv", ".scale")
-                    k = k.replace(".weight_scale", ".scale")
-                    return k
+            def is_blockfp8_key(k):
+                return get_quant_types_from_checkpoint_prefix(k, rules)[0] == "blockfp8"
 
-                state_dict = {map_blockfp8_key(k): v for k, v in state_dict.items()}
+            def map_blockfp8_key(k):
+                k = k.replace(".weight_scale_inv", ".scale")
+                k = k.replace(".weight_scale", ".scale")
+                return k
+
+            state_dict = {
+                (map_blockfp8_key(k) if is_blockfp8_key(k) else k): v
+                for k, v in state_dict.items()
+            }
 
         return super().preprocess_state_dict_parallel(
             state_dict,

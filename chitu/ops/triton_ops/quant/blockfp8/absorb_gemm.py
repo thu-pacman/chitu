@@ -27,7 +27,7 @@ def blockfp8_einsum_shc_hdc_shd_triton(
     *,
     group_n: int = 128,
     group_k: int = 128,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
 ):
     s, h, c, d = (
         group_A.shape[0],
@@ -51,8 +51,13 @@ def blockfp8_einsum_shc_hdc_shd_triton(
     assert group_k in [64, 128]
     group_C = torch.empty((s, h, d), dtype=group_A.dtype, device=group_A.device)
 
-    if soft_fp8:
+    if weight_only:
         fp8_to_fp32_scale = struct.unpack(">f", bytes.fromhex("7b800000"))[0]
+        if group_B.dtype != torch.uint8:
+            # The weight-only kernel decodes the raw FP8 payload bits, so it
+            # reads the weights through a uint8 view regardless of their
+            # storage dtype.
+            group_B = group_B.view(torch.uint8)
     else:
         fp8_to_fp32_scale = None
 
@@ -151,7 +156,7 @@ def blockfp8_einsum_shc_hdc_shd_kernel(
     stride_c_m: tl.constexpr,
     group_n: tl.constexpr,
     group_k: tl.constexpr,
-    # Soft fp8:
+    # Weight-only FP8:
     fp8_to_fp32_scale: tl.constexpr,
     # Tunable parameters:
     BLOCK_SIZE_M: tl.constexpr,

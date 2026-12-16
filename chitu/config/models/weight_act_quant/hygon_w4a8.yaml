@@ -5,10 +5,12 @@
 - model: '.'
   rules:
     - regex: 'kv_b_proj'
-      type: null
+      weight_type : null
     - regex: '(\.self_attn|\.mlp\.(shared_experts\.)?(gate_proj|gate_up_proj|up_proj|down_proj))'
-      type: w8a8_per_token_per_channel_dyn
+      weight_type : w8a8_per_token_per_channel_dyn
+      act_type    : w8a8_per_token_per_channel_dyn
       kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp\.(moe|experts)'
-      type : hygon_w4a8
+      weight_type : hygon_w4a8
+      act_type    : hygon_w4a8

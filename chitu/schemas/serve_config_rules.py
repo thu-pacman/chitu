@@ -67,6 +67,19 @@ class ServeConfigRules(Callback):
                 "prefill_and_decode (mixed)"
             )
 
+        raise_lower_bit_float_to = config.infer.raise_lower_bit_float_to
+        if raise_lower_bit_float_to not in [
+            None,
+            "float8_e4m3fn",
+            "bfloat16",
+            "float16",
+            "float32",
+        ]:
+            self._exit_with_error(
+                "raise_lower_bit_float_to must be one of [null, float8_e4m3fn, "
+                f"bfloat16, float16, float32], got {raise_lower_bit_float_to}"
+            )
+
         attn_type = config.infer.attn_type
         if attn_type == "npu":
             try:

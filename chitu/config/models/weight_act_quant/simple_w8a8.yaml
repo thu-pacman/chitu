@@ -5,4 +5,5 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : w8a8_per_token_per_channel_dyn
+      weight_type : w8a8_per_token_per_channel_dyn
+      act_type    : w8a8_per_token_per_channel_dyn

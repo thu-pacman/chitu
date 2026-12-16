@@ -924,6 +924,10 @@ def blockfp8_weight_dequant_triton(
     assert (
         s.dim() == x.dim()
     ), "Scale tensors must have the same number of dimensions with the weight tensor"
+    # The payload storage (float8 dtype or raw uint8) is a platform compatibility
+    # concern; this implementation only needs the float8 view of the bytes.
+    if x.dtype == torch.uint8:
+        x = x.view(torch.float8_e4m3fn)
     if x.dim() == 2:
         M, N = x.size()
         B = 1
@@ -942,7 +946,7 @@ def blockfp8_weight_dequant_triton(
 
 
 @auto_retry_triton_compilation
-def soft_fp8_blockfp8_weight_dequant_triton(
+def blockfp8_weight_dequant_emulated_triton(
     x: torch.Tensor,
     s: torch.Tensor,
     scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
@@ -988,7 +992,7 @@ def soft_fp8_blockfp8_weight_dequant_triton(
         )
 
     grid = lambda meta: (triton.cdiv(B * M * N, meta["BLOCK_SIZE"]),)
-    soft_fp8_blockfp8_weight_dequant_kernel_step_1[grid](
+    blockfp8_weight_dequant_emulated_kernel_step_1[grid](
         x, bit_reordered_x, B * M * N, BLOCK_SIZE=block_size
     )
     bit_reordered_x = bit_reordered_x.view(dtype=torch.float32)
@@ -1006,7 +1010,7 @@ def soft_fp8_blockfp8_weight_dequant_triton(
         triton.cdiv(M, meta["BLOCK_SIZE"]),
         triton.cdiv(N, meta["BLOCK_SIZE"]),
     )
-    soft_fp8_blockfp8_weight_dequant_kernel_step_2[grid](
+    blockfp8_weight_dequant_emulated_kernel_step_2[grid](
         bit_reordered_x,
         s,
         y,
@@ -1054,7 +1058,7 @@ def blockfp8_weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.con
 
 
 @triton.jit
-def soft_fp8_blockfp8_weight_dequant_kernel_step_1(
+def blockfp8_weight_dequant_emulated_kernel_step_1(
     x_ptr,  # fp8 as uint8
     y_ptr,  # fp32 as uint32
     N,
@@ -1071,7 +1075,7 @@ def soft_fp8_blockfp8_weight_dequant_kernel_step_1(
 
 
 @triton.jit
-def soft_fp8_blockfp8_weight_dequant_kernel_step_2(
+def blockfp8_weight_dequant_emulated_kernel_step_2(
     x_ptr,  # fp32
     s_ptr,  # fp32 or uint8
     y_ptr,  # bf16

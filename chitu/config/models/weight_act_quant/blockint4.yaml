@@ -9,6 +9,6 @@
 - model: '.'
   rules:
     - regex : '\.mlp\.(moe|experts\.)'
-      type : blockint4
+      weight_type : blockint4
       kwargs:
         group_size: 32

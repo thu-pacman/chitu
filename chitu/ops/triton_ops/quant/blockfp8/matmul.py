@@ -91,7 +91,7 @@ def blockfp8_gemm_triton(
 
 @single_dispatch_lazy_tensor
 @auto_retry_triton_compilation
-def soft_fp8_blockfp8_gemm_triton(
+def weight_only_blockfp8_gemm_triton(
     x: torch.Tensor,
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -128,9 +128,9 @@ def soft_fp8_blockfp8_gemm_triton(
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
     kernel = (
-        soft_fp8_blockfp8_gemm_kernel_grouped
+        weight_only_blockfp8_gemm_kernel_grouped
         if group_k < 128
-        else soft_fp8_blockfp8_gemm_kernel
+        else weight_only_blockfp8_gemm_kernel
     )
     kernel[grid](
         x,
@@ -311,7 +311,7 @@ def blockfp8_gemm_kernel_grouped(
     tl.store(c_ptrs, c, mask=mask)
 
 
-soft_fp8_blockfp8_gemm_configs = [
+weight_only_blockfp8_gemm_configs = [
     Config(
         {
             "BLOCK_SIZE_M": block_m,
@@ -331,7 +331,7 @@ soft_fp8_blockfp8_gemm_configs = [
 ]
 
 
-soft_fp8_blockfp8_gemm_grouped_configs = [
+weight_only_blockfp8_gemm_grouped_configs = [
     Config(
         {
             "BLOCK_SIZE_M": block_m,
@@ -351,10 +351,10 @@ soft_fp8_blockfp8_gemm_grouped_configs = [
 
 
 @autotune_compat(
-    configs=soft_fp8_blockfp8_gemm_configs, key=["N", "K"], cache_results=True
+    configs=weight_only_blockfp8_gemm_configs, key=["N", "K"], cache_results=True
 )
 @triton.jit(do_not_specialize=["M"])
-def soft_fp8_blockfp8_gemm_kernel(
+def weight_only_blockfp8_gemm_kernel(
     A,
     B,
     C,
@@ -448,10 +448,12 @@ def soft_fp8_blockfp8_gemm_kernel(
 
 
 @autotune_compat(
-    configs=soft_fp8_blockfp8_gemm_grouped_configs, key=["N", "K"], cache_results=True
+    configs=weight_only_blockfp8_gemm_grouped_configs,
+    key=["N", "K"],
+    cache_results=True,
 )
 @triton.jit(do_not_specialize=["M"])
-def soft_fp8_blockfp8_gemm_kernel_grouped(
+def weight_only_blockfp8_gemm_kernel_grouped(
     A,
     B,
     C,

@@ -74,11 +74,12 @@ from chitu.ops.quant import (
     blockfp8_weight_dequant,
 )
 from chitu.quantization import (
+    QuantTypes,
     NormalLinear,
     Blockfp8Linear,
     QuantizationRegistry,
     QuantizedMoeExpertsBase,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
@@ -2632,7 +2633,7 @@ def MoeExpertsDeepSeekV4(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ) -> QuantizedMoeExpertsBase:
     checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
     gate_up_quant_prefix = _deepseek_v4_moe_quant_prefixes(
@@ -2676,7 +2677,7 @@ class ParallelMoeBlockDeepSeekV4(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         moe_impl: Optional[MoEImplBase] = None,
         *,
         checkpoint_prefix: str | CheckpointPrefix,
@@ -3201,20 +3202,20 @@ class TransformerDeepSeekV4(Transformer):
             ):
                 continue
 
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            if quant not in tensor_names_by_quant:
-                tensor_names_by_quant[quant] = (
-                    self._get_2d_out_x_in_tensor_names(quant, quant_kwargs)
-                    + self._get_2d_in_x_out_tensor_names(quant)
-                    + self._get_1d_in_tensor_names(quant)
-                    + self._get_1d_out_tensor_names(quant, quant_kwargs)
+            if weight_type not in tensor_names_by_quant:
+                tensor_names_by_quant[weight_type] = (
+                    self._get_2d_out_x_in_tensor_names(weight_type, quant_kwargs)
+                    + self._get_2d_in_x_out_tensor_names(weight_type)
+                    + self._get_1d_in_tensor_names(weight_type)
+                    + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
                 )
-            if tensor_name not in tensor_names_by_quant[quant]:
+            if tensor_name not in tensor_names_by_quant[weight_type]:
                 continue
 
             layer_id = int(parts[1])
@@ -3577,14 +3578,14 @@ class TransformerDeepSeekV4(Transformer):
             name = name.replace(".w3.", ".up_proj.")
             if ".ffn.experts." in name:
                 prefix, _, tensor_name = name.rpartition(".")
-                quant = get_quant_from_checkpoint_prefix(prefix)
+                weight_type, _ = get_quant_types_from_checkpoint_prefix(prefix)
                 if tensor_name == "scale":
-                    if quant == "mxfp4":
+                    if weight_type == "mxfp4":
                         name = f"{prefix}.weight_scale"
                         if FE8M0_DTYPE is not None and value.dtype == FE8M0_DTYPE:
                             value = value.view(torch.uint8)
                 elif tensor_name == "weight":
-                    if quant == "mxfp4" and value.dtype == torch.int8:
+                    if weight_type == "mxfp4" and value.dtype == torch.int8:
                         value = value.view(torch.uint8)
             normalized[name] = value
         return normalized

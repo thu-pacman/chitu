@@ -77,12 +77,13 @@ from chitu.utils import (
     fetch_state_dict_to_device,
 )
 from chitu.quantization import (
+    QuantTypes,
     QuantizationRegistry,
     QuantizedLinearBase,
     QuantizedMoeExpertsBase,
     QuantizedAbsorbGemmBase,
     is_lossless_dtype_upcast,
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
@@ -618,65 +619,65 @@ class Transformer(nn.Module):
         raise NotImplementedError
 
     def _get_2d_out_x_in_tensor_names(
-        self, quant: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["weight"]
-        if quant == "blockfp8" or quant == "q4km":
+        if weight_type == "blockfp8" or weight_type == "q4km":
             ret += ["scale", "weight_scale_inv"]
-        elif quant == "fp8_per_channel":
+        elif weight_type in ("fp8_per_channel", "mxfp4"):
             ret += ["weight_scale"]
-        elif quant == "blockfp4" or quant == "blockfp4_merged":
+        elif weight_type == "blockfp4" or weight_type == "blockfp4_merged":
             ret += ["weight_scale", "weight_scale_2", "input_scale"]
-        elif quant in (
+        elif weight_type in (
             "w4a8_per_token_per_channel_asymm",
             "w4a8_per_token_per_group_asymm",
         ):
             ret += ["qweight"]
-        elif quant == "mixq":
+        elif weight_type == "mixq":
             ret += ["fp_weight"]
-        elif quant == "w8a8_per_token_per_channel_dyn" and quant_kwargs.get(
+        elif weight_type == "w8a8_per_token_per_channel_dyn" and quant_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale", "weight_offset"]
-        elif quant == "blockint4":
+        elif weight_type == "blockint4":
             ret += ["qweight", "scales"]
-        elif quant == "hygon_w4a8":
+        elif weight_type == "hygon_w4a8":
             ret += ["weight_scale"]
         return ret
 
-    def _get_2d_in_x_out_tensor_names(self, quant) -> list[str]:
+    def _get_2d_in_x_out_tensor_names(self, weight_type) -> list[str]:
         ret = []
-        if quant == "autoawq":
+        if weight_type == "autoawq":
             ret += ["qweight", "qzeros", "scales"]
-        elif quant == "gptqmodel":
+        elif weight_type == "gptqmodel":
             ret += ["qweight", "qzeros", "scales"]
         return ret
 
-    def _get_1d_in_tensor_names(self, quant) -> list[str]:
+    def _get_1d_in_tensor_names(self, weight_type) -> list[str]:
         ret = []
-        if quant == "gptqmodel":
+        if weight_type == "gptqmodel":
             ret += ["g_idx"]
         return ret
 
     def _get_1d_out_tensor_names(
-        self, quant: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["bias"]
-        if quant == "w8a8_per_token_per_channel_dyn" and not quant_kwargs.get(
+        if weight_type == "w8a8_per_token_per_channel_dyn" and not quant_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale"]
-        elif quant == "simple_w8a8_muxi":
+        elif weight_type == "simple_w8a8_muxi":
             ret += ["scale_channel"]
-        elif quant == "w4a8_per_token_per_channel_asymm":
+        elif weight_type == "w4a8_per_token_per_channel_asymm":
             ret += ["s1_scales", "s1_szeros"]
-        elif quant == "w4a8_per_token_per_group_asymm":
+        elif weight_type == "w4a8_per_token_per_group_asymm":
             ret += ["s1_scales", "s2_scales", "s2_zeros"]
-        elif quant == "w4_g128_symm_a8_symm":
+        elif weight_type == "w4_g128_symm_a8_symm":
             ret += ["s2_scales", "s1_scales"]
-        elif quant == "mixq":
+        elif weight_type == "mixq":
             ret += ["fp_idx", "weight_scale"]
-        elif quant == "ascend_w8a8":
+        elif weight_type == "ascend_w8a8":
             ret += ["input_scale", "input_offset", "quant_bias", "deq_scale"]
         return ret
 
@@ -813,7 +814,7 @@ class Transformer(nn.Module):
         rpl_names = self._get_tensor_row_parallel_layer_names()
 
         for name, param in checkpoint.items():
-            quant = get_quant_from_checkpoint_prefix(name)
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(name)
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(name)
             backend = get_backend_from_checkpoint_prefix(name)
             is_moe_expert_tensor = ".experts." in name or (
@@ -831,7 +832,7 @@ class Transformer(nn.Module):
                     partial_checkpoint[name] = param
             elif any(is_layer(s, name) for s in cpl_names):
                 if name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -845,14 +846,14 @@ class Transformer(nn.Module):
                             )
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
-                elif name.split(".")[-1] in self._get_1d_in_tensor_names(quant):
+                elif name.split(".")[-1] in self._get_1d_in_tensor_names(weight_type):
                     assert (
                         param.dim() == 1
                     ), f"{name} is expected to be 1D, but got {param.dim()}D"
                     if get_tp_group().rank_in_group == 0:
                         partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -866,7 +867,9 @@ class Transformer(nn.Module):
                             )
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-2)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
-                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(quant):
+                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(
+                    weight_type
+                ):
                     assert (
                         param.dim() >= 2
                     ), f"{name} is expected to be >=2D, but got {param.dim()}D"
@@ -880,11 +883,11 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support quant=llmint8 for TP
+                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             elif any(is_layer(s, name) for s in rpl_names):
-                if name.split(".")[-1] in self._get_1d_in_tensor_names(quant):
+                if name.split(".")[-1] in self._get_1d_in_tensor_names(weight_type):
                     assert (
                         param.dim() == 1
                     ), f"{name} is expected to be 1D, but got {param.dim()}D"
@@ -898,7 +901,7 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 elif name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -908,7 +911,7 @@ class Transformer(nn.Module):
                             continue
                     partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    quant, quant_kwargs
+                    weight_type, quant_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -922,7 +925,9 @@ class Transformer(nn.Module):
                             )
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
-                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(quant):
+                elif name.split(".")[-1] in self._get_2d_in_x_out_tensor_names(
+                    weight_type
+                ):
                     assert (
                         param.dim() >= 2
                     ), f"{name} is expected to be >=2D, but got {param.dim()}D"
@@ -933,7 +938,7 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-2)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support quant=llmint8 for TP
+                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             else:
@@ -964,10 +969,10 @@ class Transformer(nn.Module):
         state_dict_keys = list(state_dict.keys())
         for key in state_dict_keys:
             value = state_dict[key]
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 key, self.params.weight_act_quant.rules
             )
-            if quant in BLOCKFP4_VARIANTS and (
+            if weight_type in BLOCKFP4_VARIANTS and (
                 key.endswith(".weight_scale_2") or key.endswith(".input_scale")
             ):
                 state_dict[key] = value.view(1, 1)
@@ -1003,10 +1008,10 @@ class Transformer(nn.Module):
     def process_state_dict_for_blockfp4_after_chunk(self, state_dict: dict[str, Any]):
         state_dict_keys = list(state_dict.keys())
         for k in state_dict_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            if quant == "blockfp4":
+            if weight_type == "blockfp4":
                 param = state_dict.pop(k)
                 if get_global_args().infer.npu_fusion_fp4 and k.endswith(
                     "weight_scale"
@@ -1032,10 +1037,10 @@ class Transformer(nn.Module):
 
         for k in state_dict_keys:
             # Only care about mixq quantized tensors
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            if quant != "mixq":
+            if weight_type != "mixq":
                 continue
 
             if not k.endswith(".fp_idx"):
@@ -1113,7 +1118,7 @@ class Transformer(nn.Module):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -1121,11 +1126,13 @@ class Transformer(nn.Module):
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                quant, quant_kwargs
+                weight_type, quant_kwargs
             )
-            _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(quant)
-            _1d_out_tensor_names = self._get_1d_out_tensor_names(quant, quant_kwargs)
-            _1d_in_tensor_names = self._get_1d_in_tensor_names(quant)
+            _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
+            _1d_out_tensor_names = self._get_1d_out_tensor_names(
+                weight_type, quant_kwargs
+            )
+            _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
                 _2d_out_x_in_tensor_names
                 + _2d_in_x_out_tensor_names
@@ -1198,7 +1205,7 @@ class Transformer(nn.Module):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -1206,11 +1213,13 @@ class Transformer(nn.Module):
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                quant, quant_kwargs
+                weight_type, quant_kwargs
             )
-            _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(quant)
-            _1d_out_tensor_names = self._get_1d_out_tensor_names(quant, quant_kwargs)
-            _1d_in_tensor_names = self._get_1d_in_tensor_names(quant)
+            _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
+            _1d_out_tensor_names = self._get_1d_out_tensor_names(
+                weight_type, quant_kwargs
+            )
+            _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
                 _2d_out_x_in_tensor_names
                 + _2d_in_x_out_tensor_names
@@ -2869,6 +2878,14 @@ class ParallelMoeBlock(nn.Module):
         self.checkpoint_prefix = CheckpointPrefix(checkpoint_prefix)
         self.layer_id = layer_id
 
+        # The act type the experts implementation computes with (recorded on the
+        # class by its registration): the token dispatchers may fuse this
+        # activation quantization into the communication, but must not
+        # pre-quantize for an act type the implementation does not compute with
+        # (e.g. the weight-only classes in soft-FP8 mode). Experts modules
+        # outside the quantization registry report no act type.
+        self.experts_act_type = getattr(experts, "act_type", None)
+
         from chitu.backend import Backend
 
         if self.layer_id is not None:
@@ -2943,12 +2960,8 @@ class ParallelMoeBlock(nn.Module):
                 self.moe_impl.enter_moe_dispatch_streaming(
                     routed_x,
                     weights,
-                    may_fuse_quant=get_quant_from_checkpoint_prefix(
-                        self.checkpoint_prefix / "experts"
-                    ),
-                    may_fuse_quant_kwargs=get_quant_kwargs_from_checkpoint_prefix(
-                        self.checkpoint_prefix / "experts"
-                    ),
+                    may_fuse_quant=self.experts_act_type,
+                    may_fuse_quant_kwargs=getattr(self.experts, "quant_kwargs", {}),
                     layer_id=self.layer_id,
                 )
             )
@@ -3097,29 +3110,26 @@ class ParallelMoeBlock(nn.Module):
 def get_linear_layout_native_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
-        args = get_global_args()
-        quant_method = (
-            None
-            if not hasattr(args.models, "weight_act_quant")
-            else args.models.weight_act_quant.type
+        weight_type, act_type = get_quant_types_from_checkpoint_prefix(
+            checkpoint_prefix
         )
-        if quant_method is None:
+        if weight_type is None:
             assert (
-                len(quant_kwargs.get(None, {})) == 0
+                len(quant_kwargs.get((None, None), {})) == 0
             ), "quant_kwargs is not supported for muxi_custom_kernel"
             return LinearMuxiLayoutNativeY
-        elif quant_method == "blockfp8":
+        elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get("blockfp8", {})) == 0
+                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
             ), "quant_kwargs is not supported for muxi_custom_kernel"
             # Blockfp8LinearMuxiLayoutNativeY is not implemented. Fall back.
             return Blockfp8LinearMuxiLayoutContigY
         else:
             raise NotImplementedError(
-                f'Quantization method {quant_method} is not implemented for "muxi_custom_kernel"'
+                f'Quantization method {weight_type} is not implemented for "muxi_custom_kernel"'
             )
 
     else:
@@ -3131,30 +3141,25 @@ def get_linear_layout_native_y(
 def get_linear_layout_contig_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
-        args = get_global_args()
-        quant_method = (
-            None
-            if not hasattr(args.models, "weight_act_quant")
-            else args.models.weight_act_quant.type
+        weight_type, act_type = get_quant_types_from_checkpoint_prefix(
+            checkpoint_prefix
         )
-        # FIXME: get layer-specifc quant_method via get_quant_from_checkpoint_prefix
-
-        if quant_method is None:
+        if weight_type is None:
             assert (
-                len(quant_kwargs.get(None, {})) == 0
+                len(quant_kwargs.get((None, None), {})) == 0
             ), "quant_kwargs is not supported for muxi_custom_kernel"
             return LinearMuxiLayoutContigY
-        elif quant_method == "blockfp8":
+        elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get("blockfp8", {})) == 0
+                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
             ), "quant_kwargs is not supported for muxi_custom_kernel"
             return Blockfp8LinearMuxiLayoutContigY
         else:
             raise NotImplementedError(
-                f'Quantization method {quant_method} is not implemented for "muxi_custom_kernel"'
+                f'Quantization method {weight_type} is not implemented for "muxi_custom_kernel"'
             )
 
     else:

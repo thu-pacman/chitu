@@ -5,4 +5,5 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : simple_w8a8_muxi
+      weight_type : simple_w8a8_muxi
+      act_type    : simple_w8a8_muxi

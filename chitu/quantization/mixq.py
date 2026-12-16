@@ -156,6 +156,6 @@ class HygonMixQLinear(MixQLinear):
 
 
 if hygon_mixq_kernels:
-    QuantizationRegistry.register_linear("mixq", HygonMixQLinear)
+    QuantizationRegistry.register_linear("mixq", "mixq", HygonMixQLinear)
 else:
-    QuantizationRegistry.register_linear("mixq", MixQLinear)
+    QuantizationRegistry.register_linear("mixq", "mixq", MixQLinear)

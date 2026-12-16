@@ -179,6 +179,7 @@ def test_registry_prefers_marlin_blockint4_moe(merge_gate_up):
 
     selected = QuantizationRegistry.get_quantized_moe_experts_class(
         "blockint4",
+        None,
         merge_gate_up=merge_gate_up,
     )
     expected = (
@@ -186,7 +187,7 @@ def test_registry_prefers_marlin_blockint4_moe(merge_gate_up):
         if merge_gate_up
         else MarlinBlockInt4MoeExpertsUnmerged
     )
-    assert selected is expected
+    assert issubclass(selected, expected)
 
 
 def test_hygon_prefill_predicate_short_circuits_without_backend(monkeypatch):

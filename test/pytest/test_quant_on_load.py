@@ -16,26 +16,26 @@ from chitu.quantization.on_load import (
     convert_state_dict_quantization_on_load,
     validate_quant_on_load_rules,
 )
-from chitu.quantization.utils import get_quant_from_checkpoint_prefix
+from chitu.quantization.utils import get_quant_types_from_checkpoint_prefix
 
 
-def _set_test_global_args(rules=None, soft_fp8=False):
+def _set_test_global_args(rules=None, weight_only=False):
     # `raise_lower_bit_float_to` declares the platform's FP8 mode exactly like the
     # serve config does: float8 on platforms with native FP8 support, bfloat16
-    # (soft FP8: FP8 payloads stored as raw uint8, computed by decoding to BF16)
+    # (weight-only FP8: FP8 payloads stored as raw uint8, computed by decoding to BF16)
     # everywhere else.
     set_global_args(
         OmegaConf.create(
             {
                 "infer": {
                     "raise_lower_bit_float_to": (
-                        "bfloat16" if soft_fp8 else "float8_e4m3fn"
+                        "bfloat16" if weight_only else "float8_e4m3fn"
                     ),
                     "op_impl": "auto",
                 },
                 "models": {
                     # Some platform op implementations read `models.name` (e.g. the
-                    # NPU soft-FP8 GEMM's dense-model special case), so the minimal
+                    # NPU weight-only FP8 GEMM's dense-model special case), so the minimal
                     # test config carries one.
                     "name": "Test-Model",
                     "weight_act_quant": {"rules": rules or []},
@@ -53,14 +53,15 @@ def _device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _fp8_payload_dtype(soft_fp8: bool) -> torch.dtype:
-    # Soft-FP8 platforms store FP8 payloads as raw uint8 (see `Blockfp8Linear`).
-    return torch.uint8 if soft_fp8 else torch.float8_e4m3fn
+def _fp8_payload_dtype(weight_only: bool) -> torch.dtype:
+    # Platforms without FP8 instructions store FP8 payloads as raw uint8
+    # (see `Blockfp8Linear`).
+    return torch.uint8 if weight_only else torch.float8_e4m3fn
 
 
 # Tests that run the quantization ops run in both FP8 modes: the native mode
-# (float8 payloads, hard-FP8 compute) needs hardware FP8; the soft mode (uint8
-# payloads, soft-FP8 compute) is what platforms without FP8 hardware run, so it
+# (float8 payloads, FP8 compute) needs hardware FP8; the weight-only mode (uint8
+# payloads, BF16 compute) is what platforms without FP8 hardware run, so it
 # is exercised on every platform.
 _BOTH_FP8_MODES = [
     pytest.param(
@@ -97,10 +98,10 @@ def _assert_pow2_scales(scale: torch.Tensor):
 def _dequantize_reference(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     # The reference dequantization must run in both CPU-only and GPU test runs, so
     # request the pure-torch implementation instead of the device-dependent "auto".
-    return blockfp8_weight_dequant(weight, scale, impl="soft_torch")
+    return blockfp8_weight_dequant(weight, scale, impl="torch_emulated")
 
 
-def _quantize_blockfp8_ue8m0_1x32(weight: torch.Tensor, soft_fp8: bool):
+def _quantize_blockfp8_ue8m0_1x32(weight: torch.Tensor, weight_only: bool):
     """Hand-rolled [1, 32]-block UE8M0 quantization (MiniMax-M3-style MXFP8).
 
     `blockfp8_weight_quant` supports square scale blocks only, and [1, 32] checkpoints
@@ -113,7 +114,7 @@ def _quantize_blockfp8_ue8m0_1x32(weight: torch.Tensor, soft_fp8: bool):
         raw > 0, torch.exp2(torch.ceil(torch.log2(raw))), torch.ones_like(raw)
     )
     quantized = (blocked / scale).clamp(-448, 448)
-    if soft_fp8:
+    if weight_only:
         # Platforms without float8 support cannot run `.to(torch.float8_e4m3fn)` on
         # the device; stock torch supports the dtype on CPU, so encode there and
         # bring the raw payload bytes back.
@@ -141,15 +142,21 @@ def test_set_quant_variables_preserves_from_field():
                         "rules": [
                             {
                                 "regex": "layers\\.",
-                                "from": None,
-                                "type": "blockfp8",
+                                "from_weight_type": None,
+                                "weight_type": "blockfp8",
+                                "act_type": "blockfp8",
                             },
-                            {"regex": "lm_head", "type": "blockfp8"},
+                            {
+                                "regex": "lm_head",
+                                "weight_type": "blockfp8",
+                                "act_type": "blockfp8",
+                            },
                             {
                                 "regex": "experts\\.",
-                                "from": "blockfp8",
+                                "from_weight_type": "blockfp8",
                                 "from_kwargs": {"round_scale_to_pow2": False},
-                                "type": "blockfp8",
+                                "weight_type": "blockfp8",
+                                "act_type": "blockfp8",
                             },
                         ],
                     }
@@ -160,17 +167,19 @@ def test_set_quant_variables_preserves_from_field():
     set_quant_variables(cfg)
 
     rules = cfg.models.weight_act_quant.rules
-    # An explicit `from: null` survives normalization and means an unquantized source.
-    assert "from" in rules[0]
-    assert rules[0]["from"] is None
-    # An absent `from` stays absent; readers resolve it to the target `type`.
-    assert "from" not in rules[1]
-    assert cfg.models.weight_act_quant.type == "blockfp8"
+    # An explicit `from_weight_type: null` survives normalization and means an
+    # unquantized source.
+    assert "from_weight_type" in rules[0]
+    assert rules[0]["from_weight_type"] is None
+    # An absent `from_weight_type` stays absent; readers resolve it to the target
+    # `weight_type`.
+    assert "from_weight_type" not in rules[1]
     # `from_kwargs` passes normalization through untouched, like `kwargs`.
     assert rules[2]["from_kwargs"] == {"round_scale_to_pow2": False}
 
-    assert (
-        get_quant_from_checkpoint_prefix("layers.0.attn.q_proj", rules) == "blockfp8"
+    assert get_quant_types_from_checkpoint_prefix("layers.0.attn.q_proj", rules) == (
+        "blockfp8",
+        "blockfp8",
     ), "The target quantization resolution must not change"
 
 
@@ -220,7 +229,7 @@ def test_set_quant_variables_rejects_non_list_quant_options():
     ],
 )
 def test_unimplemented_pairs_raise(source, target):
-    rules = [{"regex": "layers\\.", "from": source, "type": target}]
+    rules = [{"regex": "layers\\.", "from_weight_type": source, "weight_type": target}]
     with pytest.raises(NotImplementedError) as error:
         validate_quant_on_load_rules(rules)
     assert "Not implemented to convert from quantization" in str(error.value)
@@ -229,14 +238,24 @@ def test_unimplemented_pairs_raise(source, target):
 def test_implemented_pairs_pass_validation():
     validate_quant_on_load_rules(
         [
-            {"regex": "layers\\.", "from": None, "type": "blockfp8"},
-            {"regex": "lm_head", "type": "blockfp8"},
-            {"regex": "wo_a", "from": "blockfp8", "type": "blockfp8"},
+            {"regex": "layers\\.", "from_weight_type": None, "weight_type": "blockfp8"},
+            {"regex": "lm_head", "weight_type": "blockfp8", "act_type": "blockfp8"},
+            {
+                "regex": "wo_a",
+                "from_weight_type": "blockfp8",
+                "weight_type": "blockfp8",
+            },
+            {
+                "regex": "proj",
+                "from_weight_type": "blockfp8",
+                "weight_type": "fp8_per_channel",
+            },
             {
                 "regex": "experts\\.",
-                "from": "blockfp8",
+                "from_weight_type": "blockfp8",
                 "from_kwargs": {"round_scale_to_pow2": False},
-                "type": "blockfp8",
+                "weight_type": "blockfp8",
+                "act_type": "blockfp8",
             },
         ]
     )
@@ -244,12 +263,13 @@ def test_implemented_pairs_pass_validation():
 
 def test_from_kwargs_requires_quantized_source():
     # `from_kwargs` describes the detail arguments of a quantized source. An absent
-    # `from` means source == target (no conversion) and `from: null` an unquantized
+    # An absent `from_weight_type` means source == target (no conversion) and
+    # `from_weight_type: null` an unquantized
     # source; neither has detail arguments, so the field is rejected instead of
     # silently ignored.
     with pytest.raises(ValueError) as error:
         validate_quant_on_load_rules(
-            [{"regex": "layers\\.", "type": "blockfp8", "from_kwargs": {}}]
+            [{"regex": "layers\\.", "weight_type": "blockfp8", "from_kwargs": {}}]
         )
     assert "`from_kwargs`" in str(error.value)
 
@@ -258,9 +278,10 @@ def test_from_kwargs_requires_quantized_source():
             [
                 {
                     "regex": "layers\\.",
-                    "from": None,
+                    "from_weight_type": None,
                     "from_kwargs": {"round_scale_to_pow2": False},
-                    "type": "blockfp8",
+                    "weight_type": "blockfp8",
+                    "act_type": "blockfp8",
                 }
             ]
         )
@@ -275,9 +296,10 @@ def test_from_kwargs_unknown_keys_raise():
             [
                 {
                     "regex": "layers\\.",
-                    "from": "blockfp8",
+                    "from_weight_type": "blockfp8",
                     "from_kwargs": {"scale_block_shap": [128, 128]},
-                    "type": "blockfp8",
+                    "weight_type": "blockfp8",
+                    "act_type": "blockfp8",
                 }
             ]
         )
@@ -287,14 +309,14 @@ def test_from_kwargs_unknown_keys_raise():
 def test_no_from_rules_leave_state_dict_untouched():
     _set_test_global_args()
     state_dict = {"proj.weight": torch.randn(4, 4)}
-    rules = [{"regex": "proj", "type": "blockfp8"}]
+    rules = [{"regex": "proj", "weight_type": "blockfp8", "act_type": "blockfp8"}]
     assert convert_state_dict_quantization_on_load(state_dict, rules) is state_dict
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_unquantized_to_blockfp8(soft_fp8):
-    _set_test_global_args(soft_fp8=soft_fp8)
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_unquantized_to_blockfp8(weight_only):
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -304,15 +326,16 @@ def test_convert_unquantized_to_blockfp8(soft_fp8):
     rules = [
         {
             "regex": "proj",
-            "from": None,
-            "type": "blockfp8",
+            "from_weight_type": None,
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
     converted = convert_state_dict_quantization_on_load(state_dict, rules)
 
-    assert converted["proj.weight"].dtype == _fp8_payload_dtype(soft_fp8)
+    assert converted["proj.weight"].dtype == _fp8_payload_dtype(weight_only)
     assert converted["proj.weight"].shape == (256, 512)
     assert converted["proj.scale"].dtype == torch.float32
     assert converted["proj.scale"].shape == (2, 4)
@@ -325,11 +348,11 @@ def test_convert_unquantized_to_blockfp8(soft_fp8):
     assert (dequantized - reference).norm() / reference.norm() < 0.05
 
 
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_blockfp8_weight_quant_nd_experts(soft_fp8):
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_blockfp8_weight_quant_nd_experts(weight_only):
     # Leading dimensions are batch dimensions with their own scales, e.g. stacked
     # per-expert weights.
-    _set_test_global_args(soft_fp8=soft_fp8)
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -339,16 +362,16 @@ def test_blockfp8_weight_quant_nd_experts(soft_fp8):
     quantized, scale = blockfp8_weight_quant(weight)
 
     assert quantized.shape == (4, 256, 512)
-    assert quantized.dtype == _fp8_payload_dtype(soft_fp8)
+    assert quantized.dtype == _fp8_payload_dtype(weight_only)
     assert scale.shape == (4, 2, 4)
     dequantized = _dequantize_reference(quantized, scale).float()
     reference = weight.float()
     assert (dequantized - reference).norm() / reference.norm() < 0.05
 
 
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_unquantized_per_expert_weights(soft_fp8):
-    _set_test_global_args(soft_fp8=soft_fp8)
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_unquantized_per_expert_weights(weight_only):
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     # MoE checkpoints store one 2-D weight per expert; the expert-stacking merge
@@ -359,21 +382,21 @@ def test_convert_unquantized_per_expert_weights(soft_fp8):
         ).contiguous()
         for i in range(4)
     }
-    rules = [{"regex": "experts", "from": None, "type": "blockfp8"}]
+    rules = [{"regex": "experts", "from_weight_type": None, "weight_type": "blockfp8"}]
 
     converted = convert_state_dict_quantization_on_load(state_dict, rules)
 
     for i in range(4):
         assert converted[f"experts.{i}.gate_proj.weight"].dtype == _fp8_payload_dtype(
-            soft_fp8
+            weight_only
         )
         assert converted[f"experts.{i}.gate_proj.scale"].shape == (2, 4)
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_blockfp8_requantizes_to_pow2_scales(soft_fp8):
-    _set_test_global_args(soft_fp8=soft_fp8)
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_blockfp8_requantizes_to_pow2_scales(weight_only):
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -385,15 +408,16 @@ def test_convert_blockfp8_requantizes_to_pow2_scales(soft_fp8):
     rules = [
         {
             "regex": "proj",
-            "from": "blockfp8",
-            "type": "blockfp8",
+            "from_weight_type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
     converted = convert_state_dict_quantization_on_load(state_dict, rules)
 
-    assert converted["proj.weight"].dtype == _fp8_payload_dtype(soft_fp8)
+    assert converted["proj.weight"].dtype == _fp8_payload_dtype(weight_only)
     _assert_pow2_scales(converted["proj.scale"])
     dequantized = _dequantize_reference(
         converted["proj.weight"], converted["proj.scale"]
@@ -403,12 +427,12 @@ def test_convert_blockfp8_requantizes_to_pow2_scales(soft_fp8):
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_blockfp8_keeps_satisfied_format_untouched(soft_fp8):
-    # When the source config (`from` + `from_kwargs`) equals the target config
-    # (`type` + `kwargs`), the tensors are kept untouched: they load exactly like a
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_blockfp8_keeps_satisfied_format_untouched(weight_only):
+    # When the source config (`from_weight_type` + `from_kwargs`) equals the target
+    # config (`weight_type` + `kwargs`), the tensors are kept untouched: they load exactly like a
     # native checkpoint of that format.
-    _set_test_global_args(soft_fp8=soft_fp8)
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -417,9 +441,10 @@ def test_convert_blockfp8_keeps_satisfied_format_untouched(soft_fp8):
     rules = [
         {
             "regex": "proj",
-            "from": "blockfp8",
+            "from_weight_type": "blockfp8",
             "from_kwargs": {"round_scale_to_pow2": True},
-            "type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
@@ -434,15 +459,16 @@ def test_convert_blockfp8_keeps_satisfied_format_untouched(soft_fp8):
     # UE8M0 storage with the same semantics on both ends: the storage dtype is read
     # from the tensor and is not part of the config comparison.
     quantized, ue8m0 = _quantize_blockfp8_ue8m0_1x32(
-        torch.randn(128, 256, dtype=torch.bfloat16, device=device) * 0.02, soft_fp8
+        torch.randn(128, 256, dtype=torch.bfloat16, device=device) * 0.02, weight_only
     )
     state_dict = {"proj.weight": quantized, "proj.scale": ue8m0}
     rules_1x32 = [
         {
             "regex": "proj",
-            "from": "blockfp8",
+            "from_weight_type": "blockfp8",
             "from_kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
-            "type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
         }
     ]
@@ -452,12 +478,12 @@ def test_convert_blockfp8_keeps_satisfied_format_untouched(soft_fp8):
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_blockfp8_requantizes_unclaimed_pow2_source(soft_fp8):
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_blockfp8_requantizes_unclaimed_pow2_source(weight_only):
     # The source format is what the config claims, not what the tensor values happen
     # to be: pow2-valued scales under an unclaimed source config (defaults to
     # non-pow2) differ from the pow2 target, so the group is re-quantized.
-    _set_test_global_args(soft_fp8=soft_fp8)
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -468,8 +494,9 @@ def test_convert_blockfp8_requantizes_unclaimed_pow2_source(soft_fp8):
     rules = [
         {
             "regex": "proj",
-            "from": "blockfp8",
-            "type": "blockfp8",
+            "from_weight_type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
@@ -487,24 +514,25 @@ def test_convert_blockfp8_requantizes_unclaimed_pow2_source(soft_fp8):
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_blockfp8_ue8m0_source_requantizes_to_pow2_blocks(soft_fp8):
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_blockfp8_ue8m0_source_requantizes_to_pow2_blocks(weight_only):
     # A [1, 32]-block UE8M0 source claimed with `from_kwargs`: the scale storage
     # dtype comes from the tensor, every other property from the config.
-    _set_test_global_args(soft_fp8=soft_fp8)
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
         torch.randn(128, 256, dtype=torch.bfloat16, device=device) * 0.02
     ).contiguous()
-    quantized, ue8m0 = _quantize_blockfp8_ue8m0_1x32(weight, soft_fp8)
+    quantized, ue8m0 = _quantize_blockfp8_ue8m0_1x32(weight, weight_only)
     state_dict = {"proj.weight": quantized, "proj.scale": ue8m0}
     rules = [
         {
             "regex": "proj",
-            "from": "blockfp8",
+            "from_weight_type": "blockfp8",
             "from_kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
-            "type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
@@ -522,10 +550,10 @@ def test_convert_blockfp8_ue8m0_source_requantizes_to_pow2_blocks(soft_fp8):
     assert (dequantized - reference).norm() / reference.norm() < 0.05
 
 
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
-def test_convert_blockfp8_uses_claimed_scale_block_shape(soft_fp8):
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
+def test_convert_blockfp8_uses_claimed_scale_block_shape(weight_only):
     # The dequantization uses the claimed `from_kwargs` scale block shape.
-    _set_test_global_args(soft_fp8=soft_fp8)
+    _set_test_global_args(weight_only=weight_only)
     device = _device()
     torch.manual_seed(0)
     weight = (
@@ -537,9 +565,10 @@ def test_convert_blockfp8_uses_claimed_scale_block_shape(soft_fp8):
     rules = [
         {
             "regex": "proj",
-            "from": "blockfp8",
+            "from_weight_type": "blockfp8",
             "from_kwargs": {"scale_block_shape": [64, 64]},
-            "type": "blockfp8",
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
         }
     ]
 
@@ -563,7 +592,9 @@ def test_convert_blockfp8_wrong_claimed_scale_block_shape_raises():
         torch.randn(256, 512, dtype=torch.bfloat16), scale_block_shape=[64, 64]
     )
     state_dict = {"proj.weight": quantized, "proj.scale": scale}
-    rules = [{"regex": "proj", "from": "blockfp8", "type": "blockfp8"}]
+    rules = [
+        {"regex": "proj", "from_weight_type": "blockfp8", "weight_type": "blockfp8"}
+    ]
 
     with pytest.raises(ValueError) as error:
         convert_state_dict_quantization_on_load(state_dict, rules)
@@ -583,7 +614,9 @@ def test_convert_blockfp8_rejects_unrenamed_scale_alias():
         "proj.weight": quantized,
         "proj.weight_scale_inv": scale,
     }
-    rules = [{"regex": "proj", "from": "blockfp8", "type": "blockfp8"}]
+    rules = [
+        {"regex": "proj", "from_weight_type": "blockfp8", "weight_type": "blockfp8"}
+    ]
 
     with pytest.raises(ValueError) as error:
         convert_state_dict_quantization_on_load(state_dict, rules)
@@ -596,7 +629,9 @@ def test_convert_blockfp8_without_scale_raises():
     _set_test_global_args()
     quantized, _ = blockfp8_weight_quant(torch.randn(128, 128, dtype=torch.bfloat16))
     state_dict = {"proj.weight": quantized}
-    rules = [{"regex": "proj", "from": "blockfp8", "type": "blockfp8"}]
+    rules = [
+        {"regex": "proj", "from_weight_type": "blockfp8", "weight_type": "blockfp8"}
+    ]
 
     with pytest.raises(ValueError) as error:
         convert_state_dict_quantization_on_load(state_dict, rules)
@@ -604,23 +639,23 @@ def test_convert_blockfp8_without_scale_raises():
 
 
 def test_convert_false_source_claim_raises():
-    # `from` is the user's claim about the checkpoint format, like `type` today. A
+    # `from_weight_type` is the user's claim about the checkpoint format. A
     # false claim fails on the structural check of the claimed source, no matter
     # which loader produced the tensors (e.g. a packed-quantized checkpoint under a
     # `from: null` rule).
     _set_test_global_args()
     state_dict = {"proj.weight": torch.zeros(128, 256, dtype=torch.int32)}
-    rules = [{"regex": "proj", "from": None, "type": "blockfp8"}]
+    rules = [{"regex": "proj", "from_weight_type": None, "weight_type": "blockfp8"}]
 
     with pytest.raises(ValueError) as error:
         convert_state_dict_quantization_on_load(state_dict, rules)
-    assert "`from`" in str(error.value)
+    assert "`from_weight_type`" in str(error.value)
 
 
 def test_rule_scoping():
     # Rules are the sole authority on what gets converted: full-name matching, first
     # match wins. A converting rule must scope out layers that stay unquantized
-    # (here the MoE router) with a preceding rule without `from`.
+    # (here the MoE router) with a preceding rule without `from_weight_type`.
     _set_test_global_args()
     state_dict = {
         "layers.0.self_attn.q_proj.weight": torch.randn(32, 16, dtype=torch.bfloat16),
@@ -632,8 +667,13 @@ def test_rule_scoping():
     }
     untouched = dict(state_dict)
     rules = [
-        {"regex": r"mlp\.gate\.", "type": None},
-        {"regex": r"layers\.", "from": None, "type": "blockfp8"},
+        {"regex": r"mlp\.gate\.", "weight_type": None},
+        {
+            "regex": r"layers\.",
+            "from_weight_type": None,
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
+        },
     ]
 
     converted = convert_state_dict_quantization_on_load(state_dict, rules)
@@ -659,21 +699,22 @@ def test_rule_scoping():
 
 
 @_requires_exact_pow2_scales
-@pytest.mark.parametrize("soft_fp8", _BOTH_FP8_MODES)
+@pytest.mark.parametrize("weight_only", _BOTH_FP8_MODES)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_quantize_on_load_end_to_end_linear(soft_fp8):
+def test_quantize_on_load_end_to_end_linear(weight_only):
     from chitu.native_layout import init_native_layout
     from chitu.quantization.registry import QuantizationRegistry
 
     rules = [
         {
             "regex": "lm_head",
-            "from": None,
-            "type": "blockfp8",
+            "from_weight_type": None,
+            "weight_type": "blockfp8",
+            "act_type": "blockfp8",
             "kwargs": {"round_scale_to_pow2": True},
         }
     ]
-    _set_test_global_args(rules, soft_fp8=soft_fp8)
+    _set_test_global_args(rules, weight_only=weight_only)
     torch.set_default_dtype(torch.bfloat16)
 
     cls = QuantizationRegistry.get_quantized_linear_class_from_global_args(
@@ -693,7 +734,7 @@ def test_quantize_on_load_end_to_end_linear(soft_fp8):
     state_dict = {"lm_head.weight": weight.clone()}
     converted = convert_state_dict_quantization_on_load(state_dict, rules)
     # The pass emits exactly the tensor set of a native target-format checkpoint.
-    assert converted["lm_head.weight"].dtype == _fp8_payload_dtype(soft_fp8)
+    assert converted["lm_head.weight"].dtype == _fp8_payload_dtype(weight_only)
     assert converted["lm_head.scale"].dtype == torch.float32
 
     # Load like the production pipeline does (`assign=True`): native-layout

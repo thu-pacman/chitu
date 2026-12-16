@@ -11,7 +11,7 @@ from chitu.quantization.base import QuantizedLinearBase
 from chitu.optdep import bitsandbytes as bnb
 
 
-@QuantizationRegistry.register_linear("llmint8")
+@QuantizationRegistry.register_linear("llmint8", "llmint8")
 class LLMInt8Linear(QuantizedLinearBase):
     """
     8-bit linear layer implementation using bitsandbytes.

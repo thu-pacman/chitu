@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 - model: "deepseek"
-  type: blockfp4_merged
   rules:
     - regex : '\.mlp\.'
+      weight_type : blockfp4_merged
+      act_type    : blockfp4
 - model: '.'
-  type: blockfp4_merged
   rules:
     - regex : 'layers\.'
+      weight_type : blockfp4_merged
+      act_type    : blockfp4

@@ -51,7 +51,9 @@ def _require_contiguous_packed_mxfp4_weight(weight: torch.nn.Parameter) -> None:
     )
 
 
-@QuantizationRegistry.register_linear("mxfp4", when=lambda _: True, priority=-1000)
+@QuantizationRegistry.register_linear(
+    "mxfp4", None, when=lambda _: True, priority=-1000
+)
 class MXFP4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
     """
     MXFP4 quantized linear layer.
@@ -123,7 +125,7 @@ class MXFP4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
 
 
 @QuantizationRegistry.register_moe_experts(
-    "mxfp4", merge_gate_up=True, when=lambda _: True, priority=-1000
+    "mxfp4", None, merge_gate_up=True, when=lambda _: True, priority=-1000
 )
 class MXFP4MoeExpertsBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     """

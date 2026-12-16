@@ -25,7 +25,7 @@ from chitu.optdep import cpuinfer
 
 
 @QuantizationRegistry.register_moe_experts(
-    "q4km", backend_type="cpuinfer", merge_gate_up=False
+    "q4km", None, backend_type="cpuinfer", merge_gate_up=False
 )
 class MoeExpertsDeepSeekV3CPUInfer(QuantizedMoeExpertsUnmerged):
     cpu_infer = None

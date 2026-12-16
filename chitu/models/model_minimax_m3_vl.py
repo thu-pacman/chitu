@@ -62,9 +62,10 @@ from chitu.ops import (
     read_from_paged_kv_cache,
 )
 from chitu.quantization.base import QuantizedMoeExpertsBase
+from chitu.quantization import QuantTypes
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.utils import (
-    get_quant_from_checkpoint_prefix,
+    get_quant_types_from_checkpoint_prefix,
     get_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.tensor_parallel import ColumnParallelLinear, LocalLinear, RowParallelLinear
@@ -588,7 +589,7 @@ def MoeExpertsMiniMaxM3(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ) -> QuantizedMoeExpertsBase:
     checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
     gate_up_quant_prefix = _minimax_m3_moe_quant_prefixes(
@@ -646,7 +647,7 @@ class ParallelMoeBlockMiniMaxM3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[str, Mapping[str, Any]] = {},
+        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -1237,23 +1238,25 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
         for name, param in checkpoint.items():
             if ".indexer.q_proj." not in name:
                 continue
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 name, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
                 name, self.params.weight_act_quant.rules
             )
             suffix = name.split(".")[-1]
-            if suffix in self._get_1d_out_tensor_names(quant, quant_kwargs):
+            if suffix in self._get_1d_out_tensor_names(weight_type, quant_kwargs):
                 param = param.view([index_n_heads, -1])
                 param = param.repeat_interleave(repeats, dim=0)
                 checkpoint[name] = param.view(-1)
-            elif suffix in self._get_2d_out_x_in_tensor_names(quant, quant_kwargs):
+            elif suffix in self._get_2d_out_x_in_tensor_names(
+                weight_type, quant_kwargs
+            ):
                 dim = param.shape[1]
                 param = param.view([index_n_heads, -1, dim])
                 param = param.repeat_interleave(repeats, dim=0)
                 checkpoint[name] = param.view([-1, dim])
-            elif suffix in self._get_2d_in_x_out_tensor_names(quant):
+            elif suffix in self._get_2d_in_x_out_tensor_names(weight_type):
                 dim = param.shape[0]
                 param = param.view([dim, index_n_heads, -1])
                 param = param.repeat_interleave(repeats, dim=1)
@@ -1345,7 +1348,7 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
 
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            quant = get_quant_from_checkpoint_prefix(
+            weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
@@ -1366,10 +1369,12 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
                     f"{local_layer_id}.mlp.experts.{local_experts[moe_layer_idx][0]}.{w}.{part}"
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
-                for part in self._get_2d_out_x_in_tensor_names(quant, quant_kwargs)
-                + self._get_2d_in_x_out_tensor_names(quant)
-                + self._get_1d_in_tensor_names(quant)
-                + self._get_1d_out_tensor_names(quant, quant_kwargs)
+                for part in self._get_2d_out_x_in_tensor_names(
+                    weight_type, quant_kwargs
+                )
+                + self._get_2d_in_x_out_tensor_names(weight_type)
+                + self._get_1d_in_tensor_names(weight_type)
+                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{local_layer_id}.mlp."

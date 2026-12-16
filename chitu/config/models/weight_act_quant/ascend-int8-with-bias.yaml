@@ -5,18 +5,24 @@
 - model: '.'
   rules:
     - regex : 'down_proj'
+      weight_type : null
     - regex : 'o_proj'
-      type : ascend_w8a8
+      weight_type : ascend_w8a8
+      act_type    : ascend_w8a8
       kwargs:
         is_rpl: true
     - regex : 'input_layernorm'
+      weight_type : null
       kwargs:
         bias: true
     - regex : 'post_attention_layernorm'
+      weight_type : null
       kwargs:
         bias: true
     - regex : 'norm'
+      weight_type : null
       kwargs:
         bias: true
     - regex : 'layers\.'
-      type : ascend_w8a8
+      weight_type : ascend_w8a8
+      act_type    : ascend_w8a8

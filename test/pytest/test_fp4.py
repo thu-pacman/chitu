@@ -5,8 +5,8 @@ import pytest
 from chitu.native_layout import Packed4BitWeightAlongK, Packed4BitWeightAlongKContig
 from chitu.ops import (
     fp4_rtn,
-    soft_fp4_raise_to_fp8_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_gemm,
+    fp4_raise_to_fp8_blockfp4_gemm,
+    weight_only_blockfp4_gemm,
     blockfp8_act_quant,
     pack_every_two_fp4_e2m1_in_uint8_to_one_uint8,
     unpack_every_uint8_to_two_fp4_e2m1_in_uint8,
@@ -81,7 +81,7 @@ def test_fp4_raise_to_bf16_gemm_is_close_to_dequanted_gemm(dim, record_benchmark
     )
 
     y = record_benchmark.run(
-        lambda: soft_fp4_raise_to_bf16_blockfp4_gemm(a, preprocessed_b, b_s, b_s_2),
+        lambda: weight_only_blockfp4_gemm(a, preprocessed_b, b_s, b_s_2),
         dim=dim,
         impl="fp4_bf16_gemm",
     )
@@ -129,7 +129,7 @@ def test_fp4_raise_to_fp8_gemm_is_close_to_dequanted_gemm(dim, record_benchmark)
     )
 
     y = record_benchmark.run(
-        lambda: soft_fp4_raise_to_fp8_blockfp4_gemm(
+        lambda: fp4_raise_to_fp8_blockfp4_gemm(
             a_fp8, a_s, preprocessed_b, b_s, b_s_2, act_block_size=act_block_size
         ),
         dim=dim,

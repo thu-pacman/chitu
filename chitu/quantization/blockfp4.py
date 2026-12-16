@@ -17,14 +17,19 @@ from chitu.quantization.base import (
 )
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.ops.quant import (
-    soft_fp4_raise_to_fp8_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm,
+    fp4_raise_to_fp8_blockfp4_gemm,
+    weight_only_blockfp4_gemm,
+    weight_only_blockfp4_single_scale_gemm,
     blockfp8_act_quant,
     blockfp4_gemm,
 )
 from chitu.device_type import get_device_name, is_muxi, is_nvidia, is_blackwell
-from chitu.utils import ceil_div, parse_dtype
+from chitu.utils import (
+    ceil_div,
+    fp4_hw_instructions_allowed,
+    fp8_hw_instructions_allowed,
+    parse_dtype,
+)
 from chitu.global_vars import get_global_args
 from chitu.native_layout import (
     NativeLayoutMixin,
@@ -50,79 +55,39 @@ from chitu.optdep import hard_fp4_kernels, triton, torch_npu
 if torch_npu:
     from chitu.npu_utils import fused_experts_no_sum_npu
 if triton:
-    from chitu.moe.experts import fused_experts_soft_fp4
+    from chitu.moe.experts import fused_experts_blockfp4
 
 
 logger = getLogger(__name__)
 
 
-@make_op_dispatcher
-def linear_block_fp4(
+def linear_blockfp4(
     x: torch.Tensor,
     weight: Packed4BitWeightAlongK,
     weight_scale: torch.Tensor,
     weight_scale_2: torch.Tensor,
-    act_block_size: int,
     bias: Optional[torch.Tensor] = None,
     *,
     x_scale: Optional[torch.Tensor] = None,
-    impl: str = "auto",
 ) -> torch.Tensor:
     """
-    Quantized linear with blockfp4 quantization.
+    Quantized linear with blockfp4 weights and nvfp4-quantized activations (W4A4).
+
+    The activations are quantized to fp4 inside the Blackwell GEMM, derived from
+    the weight's block and global scales. The weight needs the k_stride=1
+    swizzled layout.
 
     Args:
-        x (torch.Tensor): The input tensor.
+        x (torch.Tensor): The input tensor (fp16/bf16).
         weight (Packed4BitWeightAlongK): The weight tensor.
         weight_scale (torch.Tensor): The first-level scale tensor.
         weight_scale_2 (torch.Tensor): The second-level scale tensor.
-        act_block_size (int): The block size for activation quantization.
         bias (Optional[torch.Tensor]): The bias tensor to be added. Default is None.
-        x_scale: The scale of the input tensor, if the input tensor is quantized.
-        impl: The implementation of linear transformation. "blackwell" means the blackwell nvfp4 implementation. "fp8" and "bf16" means raise the input tensor to fp8 and bf16. Default is auto.
+        x_scale: Unsupported - the activation quantization happens inside the GEMM.
 
     Returns:
         torch.Tensor: The result of the linear transformation.
     """
-    raise NotImplementedError
-
-
-@linear_block_fp4.register_auto
-def _auto_linear_block_fp4(
-    x: torch.Tensor,
-    weight: Packed4BitWeightAlongK,
-    weight_scale: torch.Tensor,
-    weight_scale_2: torch.Tensor,
-    act_block_size: int,
-    bias: Optional[torch.Tensor] = None,
-    *,
-    x_scale: Optional[torch.Tensor] = None,
-):
-    if is_blackwell():
-        if weight.k_stride == 1:
-            return "blackwell"
-        return "fp8"
-    if get_global_args().infer.raise_lower_bit_float_to == "bfloat16":
-        if is_nvidia() or is_muxi():
-            return "bf16"
-        return "fp8"
-    return "fp8"
-
-
-@linear_block_fp4.register("blackwell", available=is_blackwell())
-def _linear_block_fp4_blackwell(
-    x: torch.Tensor,
-    weight: Packed4BitWeightAlongK,
-    weight_scale: torch.Tensor,
-    weight_scale_2: torch.Tensor,
-    act_block_size: int,
-    bias: Optional[torch.Tensor] = None,
-    *,
-    x_scale: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    # Note: blackwell impl need swizzled weights, while others weights are linear
-
-    # FIXME: Add fp4 option to infer.raise_lower_bit_float_to and use it here
     if x.dtype not in {torch.float16, torch.bfloat16}:
         raise ValueError(f"Unsupported input type: {x.dtype}")
     if x_scale is not None:
@@ -146,15 +111,14 @@ def _linear_block_fp4_blackwell(
         weight_scale,
         weight_scale_2,
         alpha=None,
-        out_dtype=parse_dtype(get_global_args().infer.raise_lower_bit_float_to),
+        out_dtype=torch.get_default_dtype(),
     )
     if bias is not None:
         y += bias
     return y
 
 
-@linear_block_fp4.register("fp8")
-def _linear_block_fp4_fp8(
+def blockfp8_act_linear_blockfp4(
     x: torch.Tensor,
     weight: Packed4BitWeightAlongK,
     weight_scale: torch.Tensor,
@@ -164,6 +128,25 @@ def _linear_block_fp4_fp8(
     *,
     x_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """
+    Quantized linear with blockfp4 weights and blockfp8-quantized activations (W4A8).
+
+    The activations are quantized to blockfp8 with `[act_block_size,
+    act_block_size]` scale blocks (or taken pre-quantized with `x_scale`), and
+    the weights are decoded from fp4 to fp8 inside the GEMM.
+
+    Args:
+        x (torch.Tensor): The input tensor (fp16/bf16, or fp8 with `x_scale`).
+        weight (Packed4BitWeightAlongK): The weight tensor.
+        weight_scale (torch.Tensor): The first-level scale tensor.
+        weight_scale_2 (torch.Tensor): The second-level scale tensor.
+        act_block_size (int): The block size for activation quantization.
+        bias (Optional[torch.Tensor]): The bias tensor to be added. Default is None.
+        x_scale: The scale of the input tensor, if the input tensor is quantized.
+
+    Returns:
+        torch.Tensor: The result of the linear transformation.
+    """
     x_shape = x.shape
     if x.dtype in {torch.float16, torch.bfloat16}:
         x = x.view(-1, x_shape[-1])
@@ -177,7 +160,7 @@ def _linear_block_fp4_fp8(
     else:
         raise ValueError(f"Unsupported input type: {x.dtype}")
     assert weight_scale is not None
-    y = soft_fp4_raise_to_fp8_blockfp4_gemm(
+    y = fp4_raise_to_fp8_blockfp4_gemm(
         x,
         x_scale,
         weight,
@@ -188,6 +171,48 @@ def _linear_block_fp4_fp8(
     if bias is not None:
         y = (y + bias).to(y.dtype)
     return y.view(x_shape[:-1] + y.shape[-1:])
+
+
+def weight_only_linear_blockfp4(
+    x: torch.Tensor,
+    weight: Packed4BitWeightAlongK,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    x_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Quantized linear with blockfp4 weights and unquantized activations (W4A16).
+
+    The weights are decoded from fp4 inside the GEMM; the activations stay in
+    their 16-bit dtype.
+
+    Args:
+        x (torch.Tensor): The input tensor (fp16/bf16).
+        weight (Packed4BitWeightAlongK): The weight tensor.
+        weight_scale (torch.Tensor): The first-level scale tensor.
+        weight_scale_2 (torch.Tensor): The second-level scale tensor.
+        bias (Optional[torch.Tensor]): The bias tensor to be added. Default is None.
+        x_scale: Unsupported - the activations are not quantized.
+
+    Returns:
+        torch.Tensor: The result of the linear transformation.
+    """
+    if x.dtype not in {torch.float16, torch.bfloat16}:
+        raise ValueError(f"Unsupported input type: {x.dtype}")
+    if x_scale is not None:
+        raise ValueError(f"No x_scale is supported for {x.dtype=}")
+    if is_nvidia() or is_muxi():
+        y = weight_only_blockfp4_gemm(x, weight, weight_scale, weight_scale_2)
+        if bias is not None:
+            y += bias
+        return y
+    else:
+        raise NotImplementedError(
+            f"Weight-only FP4 fused gemm not implemented for {get_device_name()}"
+        )
+        # FIXME: Use a dequant-then-compute approach
 
 
 class Blockfp4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
@@ -309,11 +334,22 @@ class Blockfp4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
         )
 
 
-@QuantizationRegistry.register_linear("blockfp4", when=lambda _: is_nvidia())
-@QuantizationRegistry.register_linear("blockfp4_merged", when=lambda _: is_nvidia())
+# Blackwell always takes the `Blockfp4LinearPackKStride1` class instead (see its
+# registration).
+@QuantizationRegistry.register_linear(
+    "blockfp4",
+    "blockfp8",
+    when=lambda _: is_nvidia() and fp8_hw_instructions_allowed(),
+)
+@QuantizationRegistry.register_linear(
+    "blockfp4_merged",
+    "blockfp8",
+    when=lambda _: is_nvidia() and fp8_hw_instructions_allowed(),
+)
 class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
     """
-    Blockfp4Linear with weight in Packed4BitWeightAlongK (k_stride=64) layout.
+    Blockfp4Linear with weight in Packed4BitWeightAlongK (k_stride=64) layout,
+    with blockfp8-quantized activations (weights raised to fp8 in-GEMM).
     """
 
     def init_native_layout(self):
@@ -322,7 +358,7 @@ class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
 
     @torch.no_grad()
     def forward(self, x) -> torch.Tensor:
-        return linear_block_fp4(
+        return blockfp8_act_linear_blockfp4(
             x,
             self.get_native_layout_weight(),
             self.weight_scale,
@@ -332,11 +368,47 @@ class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
         )
 
 
+# The no-activation-quantization selection of the blockfp4 chain: bf16 activations
+# computed against software-decoded FP4 weights. The chain walk prefers the
+# lower-precision-activation selections whenever their kernels are available, so
+# this class serves the requests that fall through to the no-activation-
+# quantization selection - including rules that explicitly request it on
+# FP8-capable platforms.
+@QuantizationRegistry.register_linear("blockfp4", None, when=lambda _: is_nvidia())
 @QuantizationRegistry.register_linear(
-    "blockfp4", when=lambda _: is_blackwell(), priority=1
+    "blockfp4_merged", None, when=lambda _: is_nvidia()
+)
+class Blockfp4LinearPackKStride64WeightOnly(Blockfp4LinearPackKStride64):
+    """
+    Blockfp4Linear with weight in Packed4BitWeightAlongK (k_stride=64) layout,
+    with unquantized (weight-only) 16-bit activations.
+    """
+
+    @torch.no_grad()
+    def forward(self, x) -> torch.Tensor:
+        return weight_only_linear_blockfp4(
+            x,
+            self.get_native_layout_weight(),
+            self.weight_scale,
+            self.weight_scale_2,
+            bias=self.bias,
+        )
+
+
+# The class quantizes activations to nvfp4 inside the Blackwell GEMM (act_type
+# `blockfp4`). The FP4 hardware instructions this needs are only allowed with
+# `infer.raise_lower_bit_float_to=None`.
+@QuantizationRegistry.register_linear(
+    "blockfp4",
+    "blockfp4",
+    when=lambda _: is_blackwell() and fp4_hw_instructions_allowed(),
+    priority=1,
 )
 @QuantizationRegistry.register_linear(
-    "blockfp4_merged", when=lambda _: is_blackwell(), priority=1
+    "blockfp4_merged",
+    "blockfp4",
+    when=lambda _: is_blackwell() and fp4_hw_instructions_allowed(),
+    priority=1,
 )
 class Blockfp4LinearPackKStride1(Blockfp4LinearBase):
     """
@@ -370,18 +442,17 @@ class Blockfp4LinearPackKStride1(Blockfp4LinearBase):
 
     @torch.no_grad()
     def forward(self, x) -> torch.Tensor:
-        return linear_block_fp4(
+        return linear_blockfp4(
             x,
             self.get_native_layout_weight(),
             self.weight_scale,
             self.weight_scale_2,
-            act_block_size=self.act_block_size,
             bias=self.bias,
         )
 
 
 @QuantizationRegistry.register_linear(
-    "blockfp4", when=lambda _: bool(torch_npu), priority=2
+    "blockfp4", None, when=lambda _: bool(torch_npu), priority=2
 )
 class Blockfp4LinearPackNPUNative(Blockfp4LinearBase):
     """
@@ -394,7 +465,7 @@ class Blockfp4LinearPackNPUNative(Blockfp4LinearBase):
 
     @torch.no_grad()
     def forward(self, x) -> torch.Tensor:
-        y = soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        y = weight_only_blockfp4_single_scale_gemm(
             x, self.get_native_layout_weight(), self.weight_scale
         )
         if self.bias is not None:
@@ -431,7 +502,7 @@ def fused_experts_no_sum_blockfp4_indexed(
     w1_scale_2: Optional[torch.Tensor] = None,
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
@@ -457,12 +528,12 @@ def _fused_experts_no_sum_blockfp4_indexed_triton(
     w1_scale_2: Optional[torch.Tensor] = None,
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ):
-    return fused_experts_soft_fp4(
+    return fused_experts_blockfp4(
         hidden_states,
         w1=w1,
         w2=w2,
@@ -472,7 +543,7 @@ def _fused_experts_no_sum_blockfp4_indexed_triton(
         w1_scale2=w1_scale_2,
         w2_scale2=w2_scale_2,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
         round_scale_to_pow2=round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         experts_start_idx=experts_start_idx,
@@ -494,7 +565,7 @@ def fused_experts_sum_blockfp4_indexed(
     w1_scale_2: Optional[torch.Tensor] = None,
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
@@ -522,7 +593,7 @@ def _fused_experts_sum_blockfp4_indexed_triton(
     w1_scale_2: Optional[torch.Tensor] = None,
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    soft_fp8: bool = False,
+    weight_only: bool = False,
     round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
@@ -539,7 +610,7 @@ def _fused_experts_sum_blockfp4_indexed_triton(
         w1_scale_2=w1_scale_2,
         w2_scale_2=w2_scale_2,
         block_shape=block_shape,
-        soft_fp8=soft_fp8,
+        weight_only=weight_only,
         round_scale_to_pow2=round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         experts_start_idx=experts_start_idx,
@@ -711,17 +782,34 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
             state_dict_convert=False,
         )
 
+    def _per_expert_linear(
+        self,
+        x: torch.Tensor,
+        weight: Packed4BitWeightAlongK,
+        weight_scale: torch.Tensor,
+        weight_scale_2: torch.Tensor,
+        *,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """One expert's projection with blockfp8-quantized activations (W4A8).
+
+        The act blocks are [128, 128], matching the fused-experts path.
+        Weight-only subclasses override this with the unquantized-activation
+        linear.
+        """
+        return blockfp8_act_linear_blockfp4(
+            x, weight, weight_scale, weight_scale_2, 128, None, x_scale=x_scale
+        )
+
     @override
     def forward_ith_expert_gate(
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        return linear_block_fp4(
+        return self._per_expert_linear(
             x,
             self.get_native_layout_gate_proj_weight()[i],
             self.gate_proj_weight_scale[i],
             self.gate_proj_weight_scale_2[i],
-            128,
-            None,
             x_scale=x_scale,
         )
 
@@ -729,25 +817,21 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
     def forward_ith_expert_up(
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        return linear_block_fp4(
+        return self._per_expert_linear(
             x,
             self.get_native_layout_up_proj_weight()[i],
             self.up_proj_weight_scale[i],
             self.up_proj_weight_scale_2[i],
-            128,
-            None,
             x_scale=x_scale,
         )
 
     @override
     def forward_ith_expert_down(self, i: int, x: torch.Tensor) -> torch.Tensor:
-        return linear_block_fp4(
+        return self._per_expert_linear(
             x,
             self.get_native_layout_down_proj_weight()[i],
             self.down_proj_weight_scale[i],
             self.down_proj_weight_scale_2[i],
-            128,
-            None,
         )
 
 
@@ -873,42 +957,63 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
             state_dict_convert=False,
         )
 
+    def _per_expert_linear(
+        self,
+        x: torch.Tensor,
+        weight: Packed4BitWeightAlongK,
+        weight_scale: torch.Tensor,
+        weight_scale_2: torch.Tensor,
+        *,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """One expert's projection with blockfp8-quantized activations (W4A8).
+
+        The act blocks are [128, 128], matching the fused-experts path.
+        Weight-only subclasses override this with the unquantized-activation
+        linear.
+        """
+        return blockfp8_act_linear_blockfp4(
+            x, weight, weight_scale, weight_scale_2, 128, None, x_scale=x_scale
+        )
+
     @override
     def forward_ith_expert_gate_up(
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        return linear_block_fp4(
+        return self._per_expert_linear(
             x,
             self.get_native_layout_gate_up_proj_weight()[i],
             self.gate_up_proj_weight_scale[i],
             self.gate_up_proj_weight_scale_2[i],
-            128,
-            None,
             x_scale=x_scale,
         )
 
     @override
     def forward_ith_expert_down(self, i: int, x: torch.Tensor) -> torch.Tensor:
-        return linear_block_fp4(
+        return self._per_expert_linear(
             x,
             self.get_native_layout_down_proj_weight()[i],
             self.down_proj_weight_scale[i],
             self.down_proj_weight_scale_2[i],
-            128,
-            None,
         )
 
 
 @QuantizationRegistry.register_moe_experts(
     "blockfp4",
+    "blockfp4",
     merge_gate_up=True,
-    when=lambda _: is_blackwell() and bool(hard_fp4_kernels),
+    when=lambda _: is_blackwell()
+    and bool(hard_fp4_kernels)
+    and fp4_hw_instructions_allowed(),
     priority=1,
 )
 @QuantizationRegistry.register_moe_experts(
     "blockfp4_merged",
+    "blockfp4",
     merge_gate_up=True,
-    when=lambda _: is_blackwell() and bool(hard_fp4_kernels),
+    when=lambda _: is_blackwell()
+    and bool(hard_fp4_kernels)
+    and fp4_hw_instructions_allowed(),
     priority=1,
 )
 class Blockfp4MoeExpertsBlackwell(Blockfp4MoeExpertsMergedBase):
@@ -1021,15 +1126,26 @@ class Blockfp4MoeExpertsBlackwell(Blockfp4MoeExpertsMergedBase):
 
 
 @QuantizationRegistry.register_moe_experts(
-    "blockfp4", merge_gate_up=True, when=lambda _: is_nvidia() and bool(triton)
+    "blockfp4",
+    "blockfp8",
+    merge_gate_up=True,
+    when=lambda _: is_nvidia() and bool(triton) and fp8_hw_instructions_allowed(),
 )
 @QuantizationRegistry.register_moe_experts(
-    "blockfp4_merged", merge_gate_up=True, when=lambda _: is_nvidia() and bool(triton)
+    "blockfp4_merged",
+    "blockfp8",
+    merge_gate_up=True,
+    when=lambda _: is_nvidia() and bool(triton) and fp8_hw_instructions_allowed(),
 )
 class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
     """
-    blockfp4 quantized MoeExperts with weights in Packed4BitWeightAlongK (k_stride=64) layout.
+    blockfp4 quantized MoeExperts with weights in Packed4BitWeightAlongK (k_stride=64) layout,
+    with blockfp8-quantized activations (weights raised to fp8 in-GEMM).
     """
+
+    # Whether the fused-experts kernels quantize activations to blockfp8 (False)
+    # or compute on unquantized 16-bit activations (True).
+    _weight_only = False
 
     def init_native_layout(self):
         super().init_native_layout()
@@ -1045,9 +1161,6 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
         self, routed_x: BatchedRoutedActivation, impl: str = "auto"
     ) -> BatchedExpertResult:
         assert isinstance(routed_x, IndexedBatchedRoutedActivation)
-        raise_to_16 = (
-            parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize != 1
-        )
         return fused_experts_no_sum_blockfp4_indexed(
             routed_x,
             w1=self.get_native_layout_gate_up_proj_weight().layout_tensor,
@@ -1057,7 +1170,7 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
             w1_scale_2=self.gate_up_proj_weight_scale_2,
             w2_scale_2=self.down_proj_weight_scale_2,
             block_shape=[128, 128],
-            soft_fp8=raise_to_16,
+            weight_only=self._weight_only,
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
@@ -1072,9 +1185,6 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
         impl: str = "auto",
     ) -> torch.Tensor:
         assert isinstance(routed_x, IndexedBatchedRoutedActivation)
-        raise_to_16 = (
-            parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize != 1
-        )
         return fused_experts_sum_blockfp4_indexed(
             routed_x,
             w1=self.get_native_layout_gate_up_proj_weight().layout_tensor,
@@ -1086,15 +1196,53 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
             w1_scale_2=self.gate_up_proj_weight_scale_2,
             w2_scale_2=self.down_proj_weight_scale_2,
             block_shape=[128, 128],
-            soft_fp8=raise_to_16,
+            weight_only=self._weight_only,
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
         )
 
 
+# The no-activation-quantization selection of the blockfp4 chain: bf16 activations
+# computed against software-decoded FP4 weights. The chain walk prefers the
+# lower-precision-activation selections whenever their kernels are available, so
+# this class serves the requests that fall through to the no-activation-
+# quantization selection - including rules that explicitly request it on
+# FP8-capable platforms.
+@QuantizationRegistry.register_moe_experts(
+    "blockfp4", None, merge_gate_up=True, when=lambda _: is_nvidia() and bool(triton)
+)
+@QuantizationRegistry.register_moe_experts(
+    "blockfp4_merged",
+    None,
+    merge_gate_up=True,
+    when=lambda _: is_nvidia() and bool(triton),
+)
+class Blockfp4MoeExpertsPackKStride64WeightOnly(Blockfp4MoeExpertsPackKStride64):
+    """
+    blockfp4 quantized MoeExperts with weights in Packed4BitWeightAlongK (k_stride=64) layout,
+    with unquantized (weight-only) 16-bit activations.
+    """
+
+    _weight_only = True
+
+    def _per_expert_linear(
+        self,
+        x: torch.Tensor,
+        weight: Packed4BitWeightAlongK,
+        weight_scale: torch.Tensor,
+        weight_scale_2: torch.Tensor,
+        *,
+        x_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return weight_only_linear_blockfp4(
+            x, weight, weight_scale, weight_scale_2, None, x_scale=x_scale
+        )
+
+
 @QuantizationRegistry.register_moe_experts(
     "blockfp4",
+    None,
     merge_gate_up=False,
     when=lambda _: bool(torch_npu),
     priority=2,
@@ -1116,7 +1264,7 @@ class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         assert x_scale is None
-        return soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        return weight_only_blockfp4_single_scale_gemm(
             x,
             self.get_native_layout_gate_proj_weight()[i],
             self.gate_proj_weight_scale[i],
@@ -1127,7 +1275,7 @@ class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         assert x_scale is None
-        return soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        return weight_only_blockfp4_single_scale_gemm(
             x,
             self.get_native_layout_up_proj_weight()[i],
             self.up_proj_weight_scale[i],
@@ -1135,7 +1283,7 @@ class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
 
     @override
     def forward_ith_expert_down(self, i: int, x: torch.Tensor) -> torch.Tensor:
-        return soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        return weight_only_blockfp4_single_scale_gemm(
             x,
             self.get_native_layout_down_proj_weight()[i],
             self.down_proj_weight_scale[i],
@@ -1144,6 +1292,7 @@ class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
 
 @QuantizationRegistry.register_moe_experts(
     "blockfp4",
+    None,
     merge_gate_up=True,
     when=lambda _: bool(torch_npu),
     priority=2,
@@ -1178,7 +1327,7 @@ class Blockfp4MoeExpertsMergedPackNPUNative(Blockfp4MoeExpertsMergedBase):
         self, i: int, x: torch.Tensor, x_scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         assert x_scale is None
-        return soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        return weight_only_blockfp4_single_scale_gemm(
             x,
             self.get_native_layout_gate_up_proj_weight()[i],
             self.gate_up_proj_weight_scale[i],
@@ -1186,7 +1335,7 @@ class Blockfp4MoeExpertsMergedPackNPUNative(Blockfp4MoeExpertsMergedBase):
 
     @override
     def forward_ith_expert_down(self, i: int, x: torch.Tensor) -> torch.Tensor:
-        return soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm(
+        return weight_only_blockfp4_single_scale_gemm(
             x,
             self.get_native_layout_down_proj_weight()[i],
             self.down_proj_weight_scale[i],

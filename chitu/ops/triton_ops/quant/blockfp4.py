@@ -23,7 +23,7 @@ from chitu.lazy import single_dispatch_lazy_tensor
 
 
 @auto_retry_triton_compilation
-def soft_fp4_raise_to_fp8_blockfp4_gemm_triton(
+def fp4_raise_to_fp8_blockfp4_gemm_triton(
     a: torch.Tensor,
     a_s: torch.Tensor,
     b: Packed4BitWeightAlongK,
@@ -75,7 +75,7 @@ def soft_fp4_raise_to_fp8_blockfp4_gemm_triton(
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
         triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
-    soft_fp4_raise_to_fp8_blockfp4_gemm_kernel[grid](
+    fp4_raise_to_fp8_blockfp4_gemm_kernel[grid](
         a,
         b.layout_tensor,
         c,
@@ -95,7 +95,7 @@ def soft_fp4_raise_to_fp8_blockfp4_gemm_triton(
 
 @single_dispatch_lazy_tensor
 @auto_retry_triton_compilation
-def soft_fp4_raise_to_bf16_blockfp4_gemm_triton(
+def weight_only_blockfp4_gemm_triton(
     a: torch.Tensor,
     b: Packed4BitWeightAlongK,
     b_s: torch.Tensor,
@@ -141,7 +141,7 @@ def soft_fp4_raise_to_bf16_blockfp4_gemm_triton(
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
-    soft_fp4_raise_to_bf16_blockfp4_gemm_kernel[grid](
+    weight_only_blockfp4_gemm_kernel[grid](
         a,
         b.layout_tensor,
         c,
@@ -178,7 +178,7 @@ blockfp4_gemm_configs = [
 
 @autotune_compat(configs=blockfp4_gemm_configs, key=["N", "K"], cache_results=True)
 @triton.jit(do_not_specialize=["M"])
-def soft_fp4_raise_to_fp8_blockfp4_gemm_kernel(
+def fp4_raise_to_fp8_blockfp4_gemm_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
@@ -275,7 +275,7 @@ def soft_fp4_raise_to_fp8_blockfp4_gemm_kernel(
     tl.store(c_ptrs, c, mask=mask)
 
 
-soft_fp4_blockfp4_gemm_configs = [
+weight_only_blockfp4_gemm_configs = [
     Config(
         {
             "BLOCK_SIZE_M": block_m,
@@ -294,10 +294,10 @@ soft_fp4_blockfp4_gemm_configs = [
 
 
 @autotune_compat(
-    configs=soft_fp4_blockfp4_gemm_configs, key=["N", "K"], cache_results=True
+    configs=weight_only_blockfp4_gemm_configs, key=["N", "K"], cache_results=True
 )
 @triton.jit(do_not_specialize=["M"])
-def soft_fp4_raise_to_bf16_blockfp4_gemm_kernel(
+def weight_only_blockfp4_gemm_kernel(
     a_ptr,
     b_ptr,
     c_ptr,

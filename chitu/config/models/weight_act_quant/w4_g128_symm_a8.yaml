@@ -5,4 +5,5 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : w4_g128_symm_a8_symm
+      weight_type : w4_g128_symm_a8_symm
+      act_type    : w4_g128_symm_a8_symm

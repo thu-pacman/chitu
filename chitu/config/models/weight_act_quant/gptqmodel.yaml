@@ -5,4 +5,4 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : gptqmodel
+      weight_type : gptqmodel

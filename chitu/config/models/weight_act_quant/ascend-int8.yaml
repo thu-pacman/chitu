@@ -5,9 +5,12 @@
 - model: '.'
   rules:
     - regex : 'down_proj'
+      weight_type : null
     - regex : 'o_proj'
-      type : ascend_w8a8
+      weight_type : ascend_w8a8
+      act_type    : ascend_w8a8
       kwargs:
         is_rpl: true
     - regex : 'layers\.'
-      type : ascend_w8a8
+      weight_type : ascend_w8a8
+      act_type    : ascend_w8a8

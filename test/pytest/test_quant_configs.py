@@ -30,8 +30,11 @@ def _set_quant_variables(weight_act_quant=..., kv_quant=..., name="Test-Model"):
 def test_set_quant_variables_selects_entries_by_model_name():
     # Both options select the first entry whose `model` pattern matches the model name.
     weight_act_quant = [
-        {"model": "deepseek", "type": "blockfp4", "rules": [{"regex": r"\.mlp\."}]},
-        {"model": ".", "type": "blockfp4", "rules": [{"regex": r"layers\."}]},
+        {
+            "model": "deepseek",
+            "rules": [{"regex": r"\.mlp\.", "weight_type": "blockfp4"}],
+        },
+        {"model": ".", "rules": [{"regex": r"layers\.", "weight_type": "mxfp4"}]},
     ]
     kv_quant = [
         {"model": "deepseek", "rules": [{"regex": "^indexer_k$", "type": "a"}]},
@@ -40,13 +43,13 @@ def test_set_quant_variables_selects_entries_by_model_name():
 
     models = _set_quant_variables(weight_act_quant, kv_quant, name="DeepSeek-R1")
     assert [rule.regex for rule in models.weight_act_quant.rules] == [r"\.mlp\."]
-    # A rule without `type` takes the entry's `type`.
-    assert models.weight_act_quant.type == "blockfp4"
-    assert [rule.type for rule in models.weight_act_quant.rules] == ["blockfp4"]
+    # Every rule carries its own types; there is no entry-level default.
+    assert [rule.weight_type for rule in models.weight_act_quant.rules] == ["blockfp4"]
     assert [rule.type for rule in models.kv_quant.rules] == ["a"]
 
     models = _set_quant_variables(weight_act_quant, kv_quant, name="Qwen3-32B")
     assert [rule.regex for rule in models.weight_act_quant.rules] == [r"layers\."]
+    assert [rule.weight_type for rule in models.weight_act_quant.rules] == ["mxfp4"]
     assert [rule.type for rule in models.kv_quant.rules] == ["b"]
 
 
@@ -58,7 +61,13 @@ def test_set_quant_variables_rejects_unmatched_model_name():
             weight_act_quant=[
                 {
                     "model": "deepseek",
-                    "rules": [{"regex": r"layers\.", "type": "mxfp4"}],
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "mxfp4",
+                            "act_type": "mxfp4",
+                        }
+                    ],
                 }
             ],
             name="Qwen3-32B",
@@ -77,7 +86,8 @@ def test_set_quant_variables_rejects_unmatched_model_name():
 
 
 def test_set_quant_variables_requires_kv_rule_type():
-    # Weight rules may omit `type` (see the default-type rules above), KV-cache rules may not.
+    # Weight rules may omit `weight_type` (an unquantized weight), KV-cache rules may
+    # not omit `type`.
     _set_quant_variables(
         weight_act_quant=[{"model": ".", "rules": [{"regex": r"layers\."}]}]
     )
@@ -88,12 +98,23 @@ def test_set_quant_variables_requires_kv_rule_type():
     assert "must explicitly set `type`" in str(error.value)
 
 
+def test_set_quant_variables_leaves_kv_rules_as_written():
+    # KV-cache rules describe cache slots with `type`, not weights/activations with
+    # `weight_type`/`act_type`: the rule normalization is weight/activation-specific
+    # and must not add those fields to KV-cache rules.
+    models = _set_quant_variables(
+        kv_quant=[
+            {"model": ".", "rules": [{"regex": "^indexer_k$", "type": "fp8_e5m2"}]}
+        ]
+    )
+    assert list(models.kv_quant.rules[0]) == ["regex", "type"]
+
+
 def test_set_quant_variables_defaults():
     # Absent or null options mean "no quantization".
     for weight_act_quant in (..., None):
         for kv_quant in (..., None):
             models = _set_quant_variables(weight_act_quant, kv_quant)
-            assert models.weight_act_quant.type is None
             assert list(models.weight_act_quant.rules) == []
             assert list(models.kv_quant.rules) == []
 
@@ -104,7 +125,12 @@ def test_set_quant_variables_expands_layers():
             {
                 "model": ".",
                 "rules": [
-                    {"regex": r"layers\.", "type": "blockfp8", "layers": ["3-5", 9]}
+                    {
+                        "regex": r"layers\.",
+                        "weight_type": "blockfp8",
+                        "act_type": "blockfp8",
+                        "layers": ["3-5", 9],
+                    }
                 ],
             }
         ]
@@ -133,7 +159,10 @@ def test_all_model_configs_resolve_quant_options():
     for name, models in _compose_all_models():
         n_models += 1
         for rule in models.weight_act_quant.rules:
-            assert "type" in rule, (name, rule)
+            assert "weight_type" in rule, (name, rule)
+            assert "act_type" in rule, (name, rule)
+            if rule.weight_type is None:
+                assert rule.act_type is None, (name, rule)
             if "layers" in rule:
                 assert all(isinstance(layer, int) for layer in rule.layers), (
                     name,
@@ -206,6 +235,4 @@ def test_quant_config_files_are_entry_lists():
             for entry in cfg:
                 assert "model" in entry and "rules" in entry, (path, entry)
                 allowed_keys = {"model", "rules"}
-                if group == "weight_act_quant":
-                    allowed_keys.add("type")
                 assert set(entry) <= allowed_keys, (path, entry)

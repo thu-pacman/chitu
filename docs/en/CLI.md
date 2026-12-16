@@ -604,11 +604,15 @@ Acceptable values:
 
 ### Argument `infer.raise_lower_bit_float_to`
 
-The hardware-supported data type used for software implementation for lower-bit data types
-that are not supported by the hardware. For example, when you want to run a float8_e4m3fn
-typed model with GPUs only supporting bfloat16 instructions, set this field to bfloat16.
+The narrowest data type whose hardware instructions (both computation and
+conversion) are used. Hardware instructions on narrower low-bit data types are
+avoided: their values are decoded from raw bits in software and computed at this
+data type instead. For example, to run a float8_e4m3fn typed model on GPUs with
+only bfloat16 instructions, set this field to bfloat16. Set this field to null to
+use every natively supported low-bit instruction, including float4 on supported
+hardware. Acceptable values: null, float8_e4m3fn, bfloat16, float16, float32.
 
-*Default: `float8_e4m3fn`.*
+*Default: `null`.*
 
 ### Argument `infer.fuse_shared_experts`
 

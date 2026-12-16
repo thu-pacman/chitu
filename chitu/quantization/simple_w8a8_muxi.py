@@ -11,7 +11,7 @@ from chitu.quantization.base import QuantizedLinearBase
 from chitu.optdep import tbsgemm
 
 
-@QuantizationRegistry.register_linear("simple_w8a8_muxi")
+@QuantizationRegistry.register_linear("simple_w8a8_muxi", "simple_w8a8_muxi")
 class W8A8MuxiLinear(QuantizedLinearBase):
     """
     Muxi 8-bit weight and activation quantized linear layer.

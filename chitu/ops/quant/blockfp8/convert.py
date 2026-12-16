@@ -6,22 +6,20 @@ from typing import Optional
 
 import torch
 
-from chitu.utils import ceil_div
 
 from chitu.lazy import single_dispatch_lazy_tensor
-from chitu.global_vars import get_global_args
 from chitu.device_type import is_enflame
 from chitu.optdep import ensure_gcu_c_ops
 from chitu.ops.utils import make_op_dispatcher
 from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
-from chitu.utils import parse_dtype
+from chitu.utils import ceil_div, fp8_hw_instructions_allowed
 
 from chitu.optdep import triton
 
 if triton:
     from chitu.ops.triton_ops import (
         blockfp8_weight_dequant_triton,
-        soft_fp8_blockfp8_weight_dequant_triton,
+        blockfp8_weight_dequant_emulated_triton,
         blockfp8_act_quant_triton,
         silu_and_mul_and_blockfp8_act_quant_triton,
         fp8_e4m3fn_quant_per_tensor_triton,
@@ -32,7 +30,7 @@ def _fp32_to_e4m3fn_bytes(x: torch.Tensor) -> torch.Tensor:
     """Encode FP32 values into FP8 E4M3FN payload bytes (uint8) in pure torch.
 
     Platforms without FP8 support cannot run ``x.to(torch.float8_e4m3fn)`` on the
-    device, so the soft-FP8 weight quantization computes the payload by bit
+    device, so the uint8-storage weight quantization computes the payload by bit
     manipulation instead. The rounding is round-to-nearest-even, and the result
     is bit-identical to ``x.to(torch.float8_e4m3fn).view(torch.uint8)`` on every
     input: like torch's conversion, values no finite E4M3FN can represent
@@ -85,12 +83,12 @@ def _blockfp8_weight_quant(
     *,
     round_scale_to_pow2: bool,
     rows_per_chunk: int,
-    soft_fp8: bool,
+    uint8_storage: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shared core of the `blockfp8_weight_quant` implementations.
 
-    With ``soft_fp8=False`` the payload is stored as ``torch.float8_e4m3fn``;
-    with ``soft_fp8=True`` as the same payload bytes in raw uint8, for platforms
+    With ``uint8_storage=False`` the payload is stored as ``torch.float8_e4m3fn``;
+    with ``uint8_storage=True`` as the same payload bytes in raw uint8, for platforms
     without float8 support (see `_fp32_to_e4m3fn_bytes`). Everything else is
     identical between the two.
     """
@@ -112,7 +110,7 @@ def _blockfp8_weight_quant(
                 scale_block_shape,
                 round_scale_to_pow2=round_scale_to_pow2,
                 rows_per_chunk=rows_per_chunk,
-                soft_fp8=soft_fp8,
+                uint8_storage=uint8_storage,
             )
             weights.append(single_weight)
             scales.append(single_scale)
@@ -124,7 +122,7 @@ def _blockfp8_weight_quant(
     n, k = w.shape
     nb, kb = ceil_div(n, block), ceil_div(k, block)
     fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
-    payload_dtype = torch.uint8 if soft_fp8 else torch.float8_e4m3fn
+    payload_dtype = torch.uint8 if uint8_storage else torch.float8_e4m3fn
     weight = torch.empty((n, k), dtype=payload_dtype, device=w.device)
     scale = torch.empty((nb, kb), dtype=torch.float32, device=w.device)
 
@@ -160,7 +158,7 @@ def _blockfp8_weight_quant(
                     f"weight quantization is not supported on this device."
                 )
         quantized = (grid / chunk_scale[:, None, :, None]).clamp_(-fp8_max, fp8_max)
-        if soft_fp8:
+        if uint8_storage:
             payload = _fp32_to_e4m3fn_bytes(quantized)
         else:
             payload = quantized.to(torch.float8_e4m3fn)
@@ -193,28 +191,27 @@ def blockfp8_weight_quant(
     is not correctly rounded).
 
     Returns the FP8 weights and FP32 scales shaped
-    ``[*batch, ceil(n/block), ceil(k/block)]``. The payload storage follows the
-    selected implementation: ``torch`` returns ``torch.float8_e4m3fn`` tensors,
-    and ``soft_torch`` - selected automatically on platforms declared by
-    ``infer.raise_lower_bit_float_to`` to lack FP8 compute - returns the same
-    payload bytes as raw uint8, the storage those platforms run (see
-    `Blockfp8Linear`).
+    ``[*batch, ceil(n/block), ceil(k/block)]``. The implementations differ in how
+    they encode the payload: ``torch`` converts via the platform's FP8
+    instructions and returns ``torch.float8_e4m3fn`` tensors, while
+    ``torch_emulated`` - selected automatically on platforms declared by
+    ``infer.raise_lower_bit_float_to`` to lack FP8 instructions - encodes by bit
+    manipulation and returns the same payload bytes as raw uint8, the storage
+    those platforms run (see `Blockfp8Linear`).
     """
     raise NotImplementedError
 
 
 @blockfp8_weight_quant.register_auto
 def _auto_blockfp8_weight_quant():
-    # `raise_lower_bit_float_to` wider than one byte declares that the platform
-    # cannot run FP8 compute and stores FP8 payloads as raw uint8 (soft FP8) -
-    # the same condition `blockfp8_weight_dequant`'s auto resolves by.
+    # Platforms declared by `raise_lower_bit_float_to` to lack FP8 instructions
+    # must emulate the FP8 encoding in software - the same condition
+    # `blockfp8_weight_dequant`'s auto resolves by.
     try:
-        soft_fp8 = (
-            parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize > 1
-        )
+        emulated = not fp8_hw_instructions_allowed()
     except Exception:
-        soft_fp8 = False
-    return "soft_torch" if soft_fp8 else "torch"
+        emulated = False
+    return "torch_emulated" if emulated else "torch"
 
 
 @blockfp8_weight_quant.register("torch")
@@ -231,31 +228,32 @@ def blockfp8_weight_quant_torch(
         scale_block_shape,
         round_scale_to_pow2=round_scale_to_pow2,
         rows_per_chunk=rows_per_chunk,
-        soft_fp8=False,
+        uint8_storage=False,
     )
 
 
-@blockfp8_weight_quant.register("soft_torch")
-def soft_fp8_blockfp8_weight_quant_torch(
+@blockfp8_weight_quant.register("torch_emulated")
+def blockfp8_weight_quant_emulated_torch(
     w: torch.Tensor,
     scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
     *,
     round_scale_to_pow2: bool = False,
     rows_per_chunk: int = 4096,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP8 payload as raw uint8 bytes, in pure torch.
+    """FP8 payload encoded by bit manipulation, in pure torch.
 
-    Platforms without float8 support cannot create or compute on
-    ``torch.float8_e4m3fn`` device tensors, so the E4M3FN payload is encoded by
-    bit manipulation. The result is bit-identical to the ``torch``
-    implementation, making the two interchangeable.
+    Platforms declared by `infer.raise_lower_bit_float_to` to lack FP8
+    instructions emulate the encoding in software and cannot hold
+    ``torch.float8_e4m3fn`` device tensors, so the payload is returned as raw
+    uint8. The result is bit-identical to the ``torch`` implementation, making
+    the two interchangeable.
     """
     return _blockfp8_weight_quant(
         w,
         scale_block_shape,
         round_scale_to_pow2=round_scale_to_pow2,
         rows_per_chunk=rows_per_chunk,
-        soft_fp8=True,
+        uint8_storage=True,
     )
 
 
@@ -268,6 +266,15 @@ def blockfp8_weight_dequant(
 ) -> torch.Tensor:
     """
     Dequantizes the given weight tensor using the provided scale tensor.
+
+    The implementations differ in whether they use FP8 hardware instructions
+    for the conversion: ``triton`` converts via the platform's FP8 instructions,
+    while ``triton_emulated`` and ``torch_emulated`` decode the FP8 bits by
+    software emulation (selected automatically on platforms declared by
+    ``infer.raise_lower_bit_float_to`` to lack FP8 instructions). Every
+    implementation accepts the payload both as ``torch.float8_e4m3fn`` and as
+    the same bytes in raw uint8 - the storage is a platform compatibility
+    concern, not a dispatch input.
 
     Args:
         x (torch.Tensor): The quantized weight tensor of shape (M, N).
@@ -284,54 +291,45 @@ def blockfp8_weight_dequant(
     raise NotImplementedError
 
 
-def blockfp8_weight_dequant_impl_for(soft_fp8: bool) -> str:
-    """Resolve the ``blockfp8_weight_dequant`` impl name given `soft_fp8` or not."""
-    if soft_fp8:
-        if is_enflame():
-            return "soft_torch"
-        if triton:
-            return "soft_triton"
-        return "soft_torch"
-    return "triton"
-
-
 @blockfp8_weight_dequant.register_auto
 def _auto_blockfp8_weight_dequant():
     try:
-        soft_fp8 = (
-            parse_dtype(get_global_args().infer.raise_lower_bit_float_to).itemsize > 1
-        )
+        emulated = not fp8_hw_instructions_allowed()
     except Exception:
-        soft_fp8 = False
-    return blockfp8_weight_dequant_impl_for(soft_fp8)
+        emulated = False
+    if not emulated:
+        return "triton"
+    # Enflame GCU runs the Triton emulated kernel incorrectly, so prefer torch.
+    if is_enflame() or not triton:
+        return "torch_emulated"
+    return "triton_emulated"
 
 
 blockfp8_weight_dequant.register_candidate("triton")
 if triton:
     blockfp8_weight_dequant.register("triton")(blockfp8_weight_dequant_triton)
 
-blockfp8_weight_dequant.register_candidate("soft_triton")
+blockfp8_weight_dequant.register_candidate("triton_emulated")
 if triton:
-    blockfp8_weight_dequant.register("soft_triton")(
-        soft_fp8_blockfp8_weight_dequant_triton
+    blockfp8_weight_dequant.register("triton_emulated")(
+        blockfp8_weight_dequant_emulated_triton
     )
 
 
-@blockfp8_weight_dequant.register("soft_torch")
-def soft_fp8_blockfp8_weight_dequant_torch(
+@blockfp8_weight_dequant.register("torch_emulated")
+def blockfp8_weight_dequant_emulated_torch(
     x: torch.Tensor,
     s: torch.Tensor,
     scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
-    """Software FP8-E4M3FN weight dequantization in pure torch.
+    """FP8-E4M3FN weight dequantization by software emulation, in pure torch.
 
-    With ``raise_lower_bit_float_to=bfloat16`` Chitu deliberately stores FP8
-    weights as their raw uint8 payload.  Recreate the finite E4M3 values using
-    the same bit transform as the Triton implementation, then apply each 2-D
-    block scale.  The transform is numerically equivalent to
-    ``torch.float8_e4m3fn`` on every value present in a valid checkpoint: the
-    ``exp=1111`` payloads (e.g. 0x7E) decode as ordinary finite values
-    (0x7E -> +448), and only the true NaN encodings 0x7F/0xFF are non-finite.
+    Recreate the finite E4M3 values using the same bit transform as the Triton
+    emulated implementation, then apply each 2-D block scale.  The transform is
+    numerically equivalent to ``torch.float8_e4m3fn`` on every value present in
+    a valid checkpoint: the ``exp=1111`` payloads (e.g. 0x7E) decode as ordinary
+    finite values (0x7E -> +448), and only the true NaN encodings 0x7F/0xFF are
+    non-finite.
     """
 
     if x.ndim not in (2, 3) or s.ndim != x.ndim:
@@ -343,7 +341,7 @@ def soft_fp8_blockfp8_weight_dequant_torch(
         raise TypeError(f"BlockFP8 weight must use one-byte storage, got {x.dtype}")
     if s.dtype == torch.uint8:
         raise NotImplementedError(
-            "The torch soft FP8 dequant supports FP32 scales only; UE8M0 (uint8) "
+            "The torch uint8-storage FP8 dequant supports FP32 scales only; UE8M0 (uint8) "
             "scales are only supported by the triton impl"
         )
 

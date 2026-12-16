@@ -8,12 +8,11 @@ from chitu.ops import (
     silu_and_mul_and_blockfp8_act_quant,
     blockfp8_gemm,
     blockfp8_weight_dequant,
-    soft_fp8_blockfp8_gemm,
+    weight_only_blockfp8_gemm,
     blockfp8_index_score_dense_dsv32,
     blockfp8_index_score_ragged_q_dense_k_dsv32,
     blockfp8_index_score_ragged_q_paged_k_dsv32,
 )
-from chitu.ops.quant.blockfp8.convert import blockfp8_weight_dequant_impl_for
 from chitu.device_type import has_native_fp8
 from chitu.lazy import eval_lazy
 from chitu.batched_seq_len import BatchedSeqLenDelta
@@ -314,13 +313,13 @@ def test_dequanted_gemm_is_close_to_fp8_gemm(
     assert_close(std_y, y, atol=0.15, rtol=0.15)
 
 
-@pytest.mark.parametrize("impl", ["soft_triton", "soft_torch"])
+@pytest.mark.parametrize("impl", ["triton_emulated", "torch_emulated"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.skipif(
     not has_native_fp8(),
     reason="This test requires the GPU to have native FP8 support",
 )
-def test_soft_fp8_dequant_is_close_to_dequant(
+def test_emulated_dequant_is_close_to_dequant(
     dtype: torch.dtype, impl: str, record_benchmark
 ):
     torch.set_default_dtype(dtype)
@@ -328,14 +327,14 @@ def test_soft_fp8_dequant_is_close_to_dequant(
     block_size = 128
     b, b_s = init_b_and_b_s(dim, block_size)
 
-    soft_dequant_b = record_benchmark.run(
+    emulated_dequant_b = record_benchmark.run(
         lambda: blockfp8_weight_dequant(b, b_s, impl=impl),
         dim=dim,
         impl=impl,
     )
     dequant_b = blockfp8_weight_dequant(b, b_s, impl="triton")
 
-    assert_close(dequant_b, soft_dequant_b, atol=1e-2, rtol=1e-2)
+    assert_close(dequant_b, emulated_dequant_b, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(
@@ -350,17 +349,18 @@ def test_blockfp8_weight_dequant_auto_selects_impl_by_raise_lower_bit_float_to()
     b, b_s = init_b_and_b_s(dim, block_size)
 
     # `raise_lower_bit_float_to` larger than one byte declares that the platform
-    # cannot run fp8 compute, so the fp8 bits are decoded in software (soft fp8).
+    # cannot run FP8 instructions, so the FP8 bits are decoded by software
+    # emulation.
     set_global_args(
         OmegaConf.create({"infer": {"raise_lower_bit_float_to": "bfloat16"}}),
         need_ensure=False,
         need_preprocess=False,
     )
-    with AssertOpCalled("blockfp8_weight_dequant", "soft_triton"):
-        soft_dequant_b = blockfp8_weight_dequant(b, b_s)
+    with AssertOpCalled("blockfp8_weight_dequant", "triton_emulated"):
+        emulated_dequant_b = blockfp8_weight_dequant(b, b_s)
     assert_close(
-        soft_dequant_b,
-        blockfp8_weight_dequant(b, b_s, impl="soft_triton"),
+        emulated_dequant_b,
+        blockfp8_weight_dequant(b, b_s, impl="triton_emulated"),
         rtol=0,
         atol=0,
     )
@@ -380,6 +380,25 @@ def test_blockfp8_weight_dequant_auto_selects_impl_by_raise_lower_bit_float_to()
     )
 
 
+@pytest.mark.skipif(
+    not has_native_fp8(),
+    reason="This test requires the GPU to have native FP8 support",
+)
+@pytest.mark.skipif(not triton, reason="triton is not available")
+def test_weight_dequant_accepts_both_payload_storages():
+    # The payload storage (float8 dtype or raw uint8) is a platform compatibility
+    # concern, not a dispatch input: every implementation decodes either form.
+    dim = 256
+    block_size = 128
+    b, b_s = init_b_and_b_s(dim, block_size)
+    b_uint8 = b.view(torch.uint8)
+
+    for impl in ("triton", "triton_emulated", "torch_emulated"):
+        dequant_b = blockfp8_weight_dequant(b, b_s, impl=impl)
+        dequant_b_uint8 = blockfp8_weight_dequant(b_uint8, b_s, impl=impl)
+        assert_close(dequant_b, dequant_b_uint8, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("bs", [0, 1, 256])
 @pytest.mark.parametrize("dim", [256])
 @pytest.mark.parametrize("block_size", [128])
@@ -388,23 +407,21 @@ def test_blockfp8_weight_dequant_auto_selects_impl_by_raise_lower_bit_float_to()
     not has_native_fp8(),
     reason="This test requires the GPU to have native FP8 support",
 )
-def test_soft_fp8_gemm_is_close_to_dequanted_gemm(
+def test_weight_only_gemm_is_close_to_dequanted_gemm(
     bs, dim, block_size, dtype: torch.dtype, record_benchmark
 ):
     torch.set_default_dtype(dtype)
     a = torch.randn(bs, dim, dtype=dtype, device="cuda")
     b, b_s = init_b_and_b_s(dim, block_size)
 
-    dequant_b = blockfp8_weight_dequant(
-        b, b_s, impl=blockfp8_weight_dequant_impl_for(soft_fp8=True)
-    )
+    dequant_b = blockfp8_weight_dequant(b, b_s)
     std_y = torch.nn.functional.linear(a, dequant_b)
 
     y = record_benchmark.run(
-        lambda: soft_fp8_blockfp8_gemm(a, b, b_s),
+        lambda: weight_only_blockfp8_gemm(a, b, b_s),
         bs=bs,
         dim=dim,
-        impl="soft_fp8_gemm",
+        impl="weight_only_gemm",
     )
 
     assert_close(std_y, y, atol=1e-2, rtol=1e-2)
@@ -637,8 +654,8 @@ def test_blockfp8_weight_quant_rounding(round_scale_to_pow2):
 
 
 @pytest.mark.parametrize("round_scale_to_pow2", [False, True])
-def test_soft_fp8_weight_quant_matches_torch_impl(round_scale_to_pow2):
-    # The soft-FP8 quantization is a drop-in replacement for the float8-dtype
+def test_emulated_weight_quant_matches_torch_impl(round_scale_to_pow2):
+    # The uint8-storage quantization is a drop-in replacement for the float8-dtype
     # implementation: the payload bytes must match bit for bit. The crafted block
     # pins the scale (amax = 1.0) so its values hit exact rounding ties, subnormals
     # and negative zero after the division; the other blocks add broad value
@@ -663,13 +680,13 @@ def test_soft_fp8_weight_quant_matches_torch_impl(round_scale_to_pow2):
     torch_q, torch_scale = blockfp8_weight_quant(
         w, round_scale_to_pow2=round_scale_to_pow2, impl="torch"
     )
-    soft_q, soft_scale = blockfp8_weight_quant(
-        w, round_scale_to_pow2=round_scale_to_pow2, impl="soft_torch"
+    uint8_q, uint8_scale = blockfp8_weight_quant(
+        w, round_scale_to_pow2=round_scale_to_pow2, impl="torch_emulated"
     )
 
-    assert soft_q.dtype == torch.uint8
-    assert torch.equal(soft_q, torch_q.view(torch.uint8))
-    assert torch.equal(soft_scale, torch_scale)
+    assert uint8_q.dtype == torch.uint8
+    assert torch.equal(uint8_q, torch_q.view(torch.uint8))
+    assert torch.equal(uint8_scale, torch_scale)
 
 
 def test_blockfp8_weight_quant_auto_selects_impl_by_raise_lower_bit_float_to():
@@ -686,9 +703,9 @@ def test_blockfp8_weight_quant_auto_selects_impl_by_raise_lower_bit_float_to():
         need_ensure=False,
         need_preprocess=False,
     )
-    with AssertOpCalled("blockfp8_weight_quant", "soft_torch"):
-        soft_q, _ = blockfp8_weight_quant(w)
-    assert soft_q.dtype == torch.uint8
+    with AssertOpCalled("blockfp8_weight_quant", "torch_emulated"):
+        uint8_q, _ = blockfp8_weight_quant(w)
+    assert uint8_q.dtype == torch.uint8
 
     set_global_args(
         OmegaConf.create({"infer": {"raise_lower_bit_float_to": "float8_e4m3fn"}}),

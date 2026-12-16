@@ -11,8 +11,10 @@ from chitu.models.model import ParallelMoeBlock, MoeGate
 from chitu.quantization import (
     NormalMoeExpertsUnmerged,
     Blockfp8MoeExpertsUnmerged,
+    Blockfp8MoeExpertsUnmergedWeightOnly,
     NormalMoeExpertsMerged,
     Blockfp8MoeExpertsMerged,
+    Blockfp8MoeExpertsMergedWeightOnly,
     TritonBlockInt4MoeExpertsUnmerged,
     TritonBlockInt4MoeExpertsMerged,
     MarlinBlockInt4MoeExpertsUnmerged,
@@ -627,6 +629,7 @@ def gen_parallel_moe_block_input_blockfp8(
 def ref_parallel_moe_block_blockfp8(
     *,
     singleton_group,
+    moe_experts_cls,
     n_routed_experts,
     topk,
     n_fused_shared_experts,
@@ -671,7 +674,7 @@ def ref_parallel_moe_block_blockfp8(
             n_fused_shared_experts=0,
             _debug_force_moe_balance=False,
         ),
-        Blockfp8MoeExpertsUnmerged(
+        moe_experts_cls(
             dim=hidden_dim,
             moe_inter_dim=moe_inter_dim,
             global_n_experts=n_routed_experts,
@@ -749,6 +752,7 @@ def ref_parallel_moe_block_blockfp8(
 @pytest.mark.parametrize("n_fused_shared_experts", [0, 1])
 @pytest.mark.parametrize("slot_ratio", [1.0, 1.5])
 @pytest.mark.parametrize("merge_gate_up", [False, True])
+@pytest.mark.parametrize("weight_only", [False, True], ids=["fp8_act", "weight_only"])
 @pytest.mark.parametrize("task_type", [TaskType.Prefill, TaskType.Decode])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.skipif(
@@ -774,6 +778,7 @@ def test_parallel_moe_block_blockfp8(
     n_fused_shared_experts,
     slot_ratio,
     merge_gate_up,
+    weight_only,
     task_type,
     dtype,
     token_dispatcher_impl,
@@ -802,6 +807,19 @@ def test_parallel_moe_block_blockfp8(
         pytest.skip(f"{token_dispatcher_impl} is only for decode")
     if token_dispatcher_impl == "deepep-ll" and experts_impl == "triton":
         pytest.skip(f"{token_dispatcher_impl}+{experts_impl} is not implemented")
+    # The weight-only classes share the parallel machinery (state-dict chunking,
+    # dispatch, reference structure) with the FP8-compute ones, so they run on a
+    # representative subset of the grid to bound the job time.
+    if weight_only and (
+        batch_size != 16
+        or n_fused_shared_experts != 0
+        or slot_ratio != 1.0
+        or experts_impl != "triton"
+        or token_dispatcher_impl not in (None, "allgather")
+        or (tp_size, dp_size, etp_size, ep_size)
+        not in ((1, 1, 1, 1), (2, 1, 2, 1), (2, 1, 1, 2))
+    ):
+        pytest.skip("weight-only classes run on a subset of the grid")
 
     # Filter distributed settings
     if not torch.distributed.is_initialized():
@@ -833,12 +851,24 @@ def test_parallel_moe_block_blockfp8(
                     "process_group_timeout_seconds": None,
                     "op_impl": "torch",
                     "npu_fusion_fp4": False,
-                    "raise_lower_bit_float_to": "float8_e4m3fn",
+                    # The weight-only classes are the chain fallback of the same
+                    # (blockfp8, blockfp8) rules when FP8 instructions are
+                    # disallowed - the production soft-mode selection.
+                    "raise_lower_bit_float_to": (
+                        "bfloat16" if weight_only else "float8_e4m3fn"
+                    ),
                 },
                 "models": {
+                    "backend_config": {"rules": []},
                     "weight_act_quant": {
-                        "rules": [{"regex": r"ffn\.experts", "type": "blockfp8"}]
-                    }
+                        "rules": [
+                            {
+                                "regex": r"ffn\.experts",
+                                "weight_type": "blockfp8",
+                                "act_type": "blockfp8",
+                            }
+                        ]
+                    },
                 },
                 "debug": {"disable_inter_op_auto_tune": False},
             }
@@ -902,6 +932,11 @@ def test_parallel_moe_block_blockfp8(
 
     ref_y = ref_parallel_moe_block_blockfp8(
         singleton_group=singleton_group,
+        moe_experts_cls=(
+            Blockfp8MoeExpertsUnmergedWeightOnly
+            if weight_only
+            else Blockfp8MoeExpertsUnmerged
+        ),
         n_routed_experts=n_routed_experts,
         topk=topk,
         n_fused_shared_experts=n_fused_shared_experts,
@@ -996,9 +1031,17 @@ def test_parallel_moe_block_blockfp8(
             experts_down_scale_in_local_slots = global_experts_down_scale
         moe_impl.prepare(task_type, local_batch_size)
         if merge_gate_up:
-            moe_experts_cls = Blockfp8MoeExpertsMerged
+            moe_experts_cls = (
+                Blockfp8MoeExpertsMergedWeightOnly
+                if weight_only
+                else Blockfp8MoeExpertsMerged
+            )
         else:
-            moe_experts_cls = Blockfp8MoeExpertsUnmerged
+            moe_experts_cls = (
+                Blockfp8MoeExpertsUnmergedWeightOnly
+                if weight_only
+                else Blockfp8MoeExpertsUnmerged
+            )
         parallel_moe_block = ParallelMoeBlock(
             MoeGate(
                 op_impl="torch",
@@ -1401,14 +1444,16 @@ def test_parallel_moe_block_w8a8_per_token_per_channel_dyn(
                     "process_group_timeout_seconds": None,
                 },
                 "models": {
+                    "backend_config": {"rules": []},
                     "weight_act_quant": {
                         "rules": [
                             {
                                 "regex": r"ffn\.experts",
-                                "type": "w8a8_per_token_per_channel_dyn",
+                                "weight_type": "w8a8_per_token_per_channel_dyn",
+                                "act_type": "w8a8_per_token_per_channel_dyn",
                             }
                         ]
-                    }
+                    },
                 },
                 "skip_preprocess": False,
                 "debug": {"disable_inter_op_auto_tune": False},
@@ -1919,7 +1964,16 @@ def test_parallel_moe_block_blockint4(
                     "process_group_timeout_seconds": None,
                 },
                 "models": {
-                    "weight_act_quant": {"rules": [{"regex": "", "type": "blockint4"}]}
+                    "backend_config": {"rules": []},
+                    "weight_act_quant": {
+                        "rules": [
+                            {
+                                "regex": "",
+                                "weight_type": "blockint4",
+                                "act_type": "blockint4",
+                            }
+                        ]
+                    },
                 },
                 "debug": {"disable_inter_op_auto_tune": False},
             }

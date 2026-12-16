@@ -22,7 +22,7 @@ from chitu.device_type import is_ascend_950
 from chitu.optdep import torch_npu
 
 
-@QuantizationRegistry.register_linear("ascend_w8a8")
+@QuantizationRegistry.register_linear("ascend_w8a8", "ascend_w8a8")
 class AscendW8A8Linear(NativeLayoutMixin, QuantizedLinearBase):
     def __init__(
         self,

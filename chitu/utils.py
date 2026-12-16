@@ -164,6 +164,30 @@ def parse_dtype(
         assert False
 
 
+def fp8_hw_instructions_allowed() -> bool:
+    """
+    Whether hardware FP8 instructions (compute or conversion) may be used.
+
+    `infer.raise_lower_bit_float_to` declares the narrowest dtype whose hardware
+    instructions the platform runs; when it is wider than one byte, FP8 values must
+    be decoded from raw bits in software and computed at a wider dtype. `None`
+    means no restriction.
+    """
+    raise_to = get_global_args().infer.raise_lower_bit_float_to
+    return raise_to is None or parse_dtype(raise_to).itemsize == 1
+
+
+def fp4_hw_instructions_allowed() -> bool:
+    """
+    Whether hardware FP4 instructions (compute or conversion) may be used.
+
+    FP4 is the narrowest low-bit float, so only "no restriction"
+    (`infer.raise_lower_bit_float_to=None`) allows its hardware instructions; any
+    set value is wider than FP4.
+    """
+    return get_global_args().infer.raise_lower_bit_float_to is None
+
+
 def ceil_div(a, b):
     return (a + b - 1) // b
 

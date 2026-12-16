@@ -306,7 +306,9 @@ def _validate_indexed_moe_shapes(
     return E, N1, K1, N2, K2
 
 
-@QuantizationRegistry.register_linear("w8a8_per_token_per_channel_dyn")
+@QuantizationRegistry.register_linear(
+    "w8a8_per_token_per_channel_dyn", "w8a8_per_token_per_channel_dyn"
+)
 class W8A8PerTokenPerChannelDynLinear(QuantizedLinearBase):
     """
     int8 weight + int8 dynamic activation quantized linear layer.
@@ -382,7 +384,10 @@ class W8A8PerTokenPerChannelDynLinear(QuantizedLinearBase):
 
 
 @QuantizationRegistry.register_linear(
-    "w8a8_per_token_per_channel_dyn", when=lambda _: bool(torch_npu), priority=1
+    "w8a8_per_token_per_channel_dyn",
+    "w8a8_per_token_per_channel_dyn",
+    when=lambda _: bool(torch_npu),
+    priority=1,
 )
 class AscendW8A8PerTokenPerChannelDynLinear(
     NativeLayoutMixin, W8A8PerTokenPerChannelDynLinear
@@ -417,7 +422,10 @@ class AscendW8A8PerTokenPerChannelDynLinear(
 
 
 @QuantizationRegistry.register_linear(
-    "w8a8_per_token_per_channel_dyn", when=lambda _: is_hygon(), priority=1
+    "w8a8_per_token_per_channel_dyn",
+    "w8a8_per_token_per_channel_dyn",
+    when=lambda _: is_hygon(),
+    priority=1,
 )
 class HygonW8A8PerTokenPerChannelDynLinear(W8A8PerTokenPerChannelDynLinear):
     """
@@ -689,7 +697,9 @@ class W8A8PerTokenPerChannelDynMoeExpertsMergedBase(QuantizedMoeExpertsMerged):
 
 
 @QuantizationRegistry.register_moe_experts(
-    "w8a8_per_token_per_channel_dyn", merge_gate_up=True
+    "w8a8_per_token_per_channel_dyn",
+    "w8a8_per_token_per_channel_dyn",
+    merge_gate_up=True,
 )
 class AscendW8A8PerTokenPerChannelDynMoeExperts(
     NativeLayoutMixin, W8A8PerTokenPerChannelDynMoeExpertsMergedBase
@@ -807,6 +817,7 @@ class AscendW8A8PerTokenPerChannelDynMoeExperts(
 
 
 @QuantizationRegistry.register_moe_experts(
+    W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
     when=lambda _: is_hygon() and bool(aiter),
@@ -953,6 +964,7 @@ class HygonAiterW8A8PerTokenPerChannelDynMoeExpertsMerged(
 
 @QuantizationRegistry.register_moe_experts(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
+    W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
     when=lambda _: bool(triton),
 )
@@ -991,6 +1003,7 @@ class TritonW8A8PerTokenPerChannelDynMoeExpertsMerged(
 
 
 @QuantizationRegistry.register_moe_experts(
+    W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
     when=lambda _: is_hygon()
@@ -1336,6 +1349,7 @@ class HygonLightopW8A8PerTokenPerChannelDynMoeExpertsMerged(
 
 @QuantizationRegistry.register_moe_experts(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
+    W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
     when=_hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe,
     priority=13,
@@ -1618,6 +1632,7 @@ class HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(
 
 
 @QuantizationRegistry.register_moe_experts(
+    W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
     when=lambda kwargs: (

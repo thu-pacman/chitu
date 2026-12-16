@@ -21,7 +21,7 @@ if triton:
         fused_experts,
         fused_experts_int8,
         fused_experts_fp8,
-        fused_experts_soft_fp4,
+        fused_experts_blockfp4,
     )
 if deep_gemm:
     from .deepgemm_masked import deepgemm_masked_fused_expert

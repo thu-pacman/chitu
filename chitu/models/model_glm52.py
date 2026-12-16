@@ -34,7 +34,7 @@ from chitu.models.model_deepseek_v3 import (
     ParallelMoeBlockDeepSeekV3,
     SharedHeadDeepSeekV3,
 )
-from chitu.quantization import get_quant_from_checkpoint_prefix
+from chitu.quantization import get_quant_types_from_checkpoint_prefix
 from chitu.tensor_parallel import VocabParallelEmbedding
 from chitu.utils import parse_dtype, ceil_div, max_alloc_seq_len
 from chitu.muxi_utils import NormalMoeExpertsMuxiLayout, Blockfp8MoeExpertsMuxiLayout
@@ -54,12 +54,12 @@ def make_mlp_for_layer(
     """Construct the dense or sparse MLP used by GLM-5.x blocks."""
     base_moe_experts_class = None
     if op_impl == "muxi_custom_kernel":
-        quant = get_quant_from_checkpoint_prefix(
+        weight_type, _ = get_quant_types_from_checkpoint_prefix(
             f"{checkpoint_prefix}.mlp", args.weight_act_quant.rules
         )
-        if quant is None:
+        if weight_type is None:
             base_moe_experts_class = NormalMoeExpertsMuxiLayout
-        elif quant == "blockfp8":
+        elif weight_type == "blockfp8":
             base_moe_experts_class = Blockfp8MoeExpertsMuxiLayout
         else:
             raise NotImplementedError(

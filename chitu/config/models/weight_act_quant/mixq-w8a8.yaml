@@ -5,7 +5,8 @@
 - model: '.'
   rules:
     - regex : 'layers\.'
-      type : mixq
+      weight_type : mixq
+      act_type    : mixq
       kwargs:
         fp_features_num: 128
         w_bits: 8

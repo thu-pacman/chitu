@@ -22,7 +22,7 @@ if lmslim:
 
 
 @QuantizationRegistry.register_moe_experts(
-    "hygon_w4a8", merge_gate_up=True, when=lambda _: bool(lmslim)
+    "hygon_w4a8", "hygon_w4a8", merge_gate_up=True, when=lambda _: bool(lmslim)
 )
 class HygonW4A8MoeExpertsMerged(QuantizedMoeExpertsMerged):
     def __init__(

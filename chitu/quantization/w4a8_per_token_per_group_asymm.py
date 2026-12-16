@@ -9,7 +9,9 @@ from chitu.quantization.base import QuantizedLinearBase
 from chitu.ops.quant import w4a8_gemm_per_token_per_group_asymm, a8_per_token_act_quant
 
 
-@QuantizationRegistry.register_linear("w4a8_per_token_per_group_asymm")
+@QuantizationRegistry.register_linear(
+    "w4a8_per_token_per_group_asymm", "w4a8_per_token_per_group_asymm"
+)
 class W4A8PerTokenPerGroupAsymmLinear(
     QuantizedLinearBase,
 ):

@@ -293,7 +293,11 @@ class BlockInt4TritonMixin(BlockInt4ExpertBlockDispatchMixin):
 
 
 @QuantizationRegistry.register_moe_experts(
-    "blockint4", merge_gate_up=False, when=lambda _: bool(triton), priority=0
+    "blockint4",
+    None,
+    merge_gate_up=False,
+    when=lambda _: bool(triton),
+    priority=0,
 )
 class TritonBlockInt4MoeExpertsUnmerged(
     BlockInt4TritonMixin, BlockInt4MoeExpertsUnmergedBase
@@ -370,7 +374,11 @@ class TritonBlockInt4MoeExpertsUnmerged(
 
 
 @QuantizationRegistry.register_moe_experts(
-    "blockint4", merge_gate_up=True, when=lambda _: bool(triton), priority=0
+    "blockint4",
+    None,
+    merge_gate_up=True,
+    when=lambda _: bool(triton),
+    priority=0,
 )
 class TritonBlockInt4MoeExpertsMerged(
     BlockInt4TritonMixin, BlockInt4MoeExpertsMergedBase
@@ -590,6 +598,7 @@ class BlockInt4MarlinMixin(BlockInt4ExpertBlockDispatchMixin):
 
 @QuantizationRegistry.register_moe_experts(
     "blockint4",
+    None,
     merge_gate_up=False,
     when=lambda _: has_marlin and has_marlin_moe,
     priority=1,
@@ -702,6 +711,7 @@ class MarlinBlockInt4MoeExpertsUnmerged(
 
 @QuantizationRegistry.register_moe_experts(
     "blockint4",
+    None,
     merge_gate_up=True,
     when=lambda _: has_marlin and has_marlin_moe,
     priority=1,
@@ -786,7 +796,7 @@ class MarlinBlockInt4MoeExpertsMerged(
 
 
 @QuantizationRegistry.register_moe_experts(
-    "blockint4", merge_gate_up=True, when=lambda _: bool(aiter), priority=1
+    "blockint4", None, merge_gate_up=True, when=lambda _: bool(aiter), priority=1
 )
 class AiterBlockInt4MoeExpertsMerged(BlockInt4MoeExpertsMergedBase):
     """aiter blockint4 MoE consumes merged gate/up weights repacked to uint8 pack2."""

@@ -6,12 +6,12 @@ from chitu.ops.quant.normal import linear
 from chitu.ops.quant.blockfp8 import (
     blockfp8_einsum_shc_hdc_shd,
     blockfp8_gemm,
-    soft_fp8_blockfp8_gemm,
+    weight_only_blockfp8_gemm,
     blockfp8_weight_quant,
     blockfp8_weight_dequant,
     blockfp8_act_quant,
     silu_and_mul_and_blockfp8_act_quant,
-    soft_fp8_blockfp8_gemm_marlin,
+    weight_only_blockfp8_gemm_marlin,
     blockfp8_index_score_dense_dsv32,
     blockfp8_index_score_ragged_q_dense_k_dsv32,
     blockfp8_index_score_ragged_q_paged_k_dsv32,
@@ -19,9 +19,9 @@ from chitu.ops.quant.blockfp8 import (
 )
 from chitu.ops.quant.blockfp4 import (
     fp4_rtn,
-    soft_fp4_raise_to_fp8_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_gemm,
-    soft_fp4_raise_to_bf16_blockfp4_single_scale_gemm,
+    fp4_raise_to_fp8_blockfp4_gemm,
+    weight_only_blockfp4_gemm,
+    weight_only_blockfp4_single_scale_gemm,
     blockfp4_gemm,
     blockfp4_act_quant,
     unpack_every_uint8_to_two_fp4_e2m1_in_uint8,
