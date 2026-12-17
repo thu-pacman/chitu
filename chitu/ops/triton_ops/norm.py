@@ -75,6 +75,14 @@ def layer_norm_triton(
     assert weight.is_contiguous()
     assert bias.is_contiguous()
 
+    use_i64 = (
+        max(
+            (num_seqs - 1) * t.stride(-3) + (num_heads - 1) * t.stride(-2)
+            for t in (x, out)
+        )
+        > 2**31 - 1
+    )
+
     BLOCK_SIZE, num_warps = calculate_settings(num_cols)
     layer_norm_kernel[num_seqs, num_heads](
         out,
@@ -89,6 +97,7 @@ def layer_norm_triton(
         eps,
         compute_dtype=to_triton_dtype(compute_dtype),
         BLOCK_SIZE=BLOCK_SIZE,
+        USE_I64_OFFSET=use_i64,
         num_warps=num_warps,
     )
     return out.view(x_shape)
@@ -126,6 +135,14 @@ def rms_norm_residual_triton(
     assert residual.shape == x.shape
     assert weight.is_contiguous()
 
+    use_i64 = (
+        max(
+            (num_seqs - 1) * t.stride(-3) + (num_heads - 1) * t.stride(-2)
+            for t in (x, residual, combined, normed)
+        )
+        > 2**31 - 1
+    )
+
     BLOCK_SIZE, _ = calculate_settings(num_cols)
     rms_norm_kernel[num_seqs, num_heads](
         normed,
@@ -146,6 +163,7 @@ def rms_norm_residual_triton(
         compute_dtype=to_triton_dtype(compute_dtype),
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_RESIDUAL=True,
+        USE_I64_OFFSET=use_i64,
     )
     return combined.view(x_shape), normed.view(x_shape)
 
@@ -175,6 +193,14 @@ def rms_norm_triton(
 
     assert weight.is_contiguous()
 
+    use_i64 = (
+        max(
+            (num_seqs - 1) * t.stride(-3) + (num_heads - 1) * t.stride(-2)
+            for t in (x, out)
+        )
+        > 2**31 - 1
+    )
+
     BLOCK_SIZE, _ = calculate_settings(num_cols)
     rms_norm_kernel[num_seqs, num_heads](
         out,
@@ -195,6 +221,7 @@ def rms_norm_triton(
         compute_dtype=to_triton_dtype(compute_dtype),
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_RESIDUAL=False,
+        USE_I64_OFFSET=use_i64,
     )
     return out.view(x_shape)
 
@@ -230,11 +257,15 @@ def layer_norm_kernel(
     eps: tl.constexpr,
     compute_dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     """Fast LayerNorm kernel for the final dimension."""
 
     seq_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
+    if USE_I64_OFFSET:
+        seq_idx = seq_idx.to(tl.int64)
+        head_idx = head_idx.to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 
@@ -267,6 +298,7 @@ def layer_norm_kernel(
         "Combined_head_stride",
         "compute_dtype",
         "HAS_RESIDUAL",
+        "USE_I64_OFFSET",
     ],
 )
 @triton.jit
@@ -289,6 +321,7 @@ def rms_norm_kernel(
     compute_dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     """
     Fast RMSNorm kernel.
@@ -300,6 +333,9 @@ def rms_norm_kernel(
 
     seq_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
+    if USE_I64_OFFSET:
+        seq_idx = seq_idx.to(tl.int64)
+        head_idx = head_idx.to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 

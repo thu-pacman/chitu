@@ -24,14 +24,13 @@ from chitu.ops import (
     append_to_sliding_window_paged_kv_cache,
     read_from_dense_kv_cache,
     read_from_paged_kv_cache,
-    merge_dcp_attention_partials,
+    dcp_exchange_and_combine_partials,
 )
 from chitu.ops.deepseek_compressor import pack_prefill_kv
 
 from chitu.ops.decode_cp import (
     compact_dcp_indices,
     unpack_dcp_q,
-    pack_dcp_partials,
 )
 from chitu.distributed.parallel_state import get_dcp_group
 from chitu.distributed.comm_group import CommGroup
@@ -315,27 +314,6 @@ class AttnBackend(abc.ABC):
             gathered.view(size, *q.shape),
             q_nope.shape[-1],
         )
-
-    @staticmethod
-    def _dcp_exchange_and_combine_partials(
-        partial_o: torch.Tensor,
-        partial_lse: torch.Tensor,
-        comm_group: "CommGroup",
-    ) -> torch.Tensor:
-        """Exchange head shards and combine partial attention using LSE."""
-        size = comm_group.group_size
-        rows, heads, width = partial_o.shape
-        if rows == 0:
-            return partial_o.new_empty((0, heads // size, width))
-
-        send = pack_dcp_partials(partial_o, partial_lse, size)
-        if size == 1:
-            received = send
-        else:
-            received = torch.empty_like(send)
-            comm_group.all_to_all_single(received, send)
-
-        return merge_dcp_attention_partials(received)
 
     def mla_dcp_local(
         self,
@@ -1633,9 +1611,7 @@ class AttnBackend(abc.ABC):
         )
 
         # A2A communication: Get Complete Output for current head
-        output = self._dcp_exchange_and_combine_partials(
-            partial_o, partial_lse, comm_group
-        )
+        output = dcp_exchange_and_combine_partials(partial_o, partial_lse, comm_group)
 
         return output
 

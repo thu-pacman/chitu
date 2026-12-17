@@ -23,9 +23,13 @@ def _mla_kv_pack_kernel(
     VDIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
     pid_h = tl.program_id(1)
+    if USE_I64_OFFSET:
+        pid_n = pid_n.to(tl.int64)
+        pid_h = pid_h.to(tl.int64)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < n_tokens
     # Head dims are not always powers of 2 (e.g. GLM uses qk_nope_head_dim=192),
@@ -71,6 +75,9 @@ def mla_kv_pack(
     )
     if n_tokens > 0:
         grid = (triton.cdiv(n_tokens, BLOCK_N), n_heads)
+        use_i64 = (n_tokens - 1) * max(
+            kv.stride(0), k_pe.stride(0), k.stride(0)
+        ) > 2**31 - 1
         _mla_kv_pack_kernel[grid](
             kv,
             k_pe,
@@ -84,5 +91,6 @@ def mla_kv_pack(
             VDIM=v_dim,  # pyrefly: ignore[bad-argument-type]
             BLOCK_N=BLOCK_N,  # pyrefly: ignore[bad-argument-type]
             BLOCK_D=triton.next_power_of_2(nope_dim + rope_dim),
+            USE_I64_OFFSET=use_i64,
         )
     return k
