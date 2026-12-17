@@ -27,7 +27,21 @@ def rms_norm_gate_triton(
         out = torch.empty_like(x)
     x = x.view(num_rows, num_cols)
     out = out.view(num_rows, num_cols)
-    gate = gate.view(num_rows, num_cols)
+    gate_3d = (
+        gate.ndim == 3
+        and gate.shape[0] * gate.shape[1] == num_rows
+        and gate.shape[2] == num_cols
+        and gate.stride(2) == 1
+    )
+    if gate_3d:
+        gate_batch_stride = gate.stride(0)
+        gate_head_stride = gate.stride(1)
+        heads = gate.shape[1]
+    else:
+        gate = gate.view(num_rows, num_cols)
+        gate_batch_stride = 0
+        gate_head_stride = gate.stride(-2)
+        heads = 1
     assert weight.is_contiguous()
 
     # SPDX-SnippetBegin
@@ -57,21 +71,42 @@ def rms_norm_gate_triton(
     # SPDX-SnippetEnd
 
     BLOCK_SIZE, num_warps = calculate_settings(num_cols)
+    # Short rows (e.g. a per-head norm over head_dim 128) are normalized several per
+    # program: one program per 128-element row spends nearly all its time launching.
+    BLOCK_ROWS = max(1, 4096 // BLOCK_SIZE)
+    if gate_3d:
+        max_gate_offset = (
+            max(gate.shape[0] - 1, 0) * gate_batch_stride
+            + max(gate.shape[1] - 1, 0) * gate_head_stride
+        )
+        max_row_stride = max(x.stride(-2), out.stride(-2))
+    else:
+        max_gate_offset = 0
+        max_row_stride = max(x.stride(-2), out.stride(-2), gate_head_stride)
+    use_i64 = (
+        max(num_rows - 1, 0) * max_row_stride > 2**31 - 1 or max_gate_offset > 2**31 - 1
+    )
 
-    rms_norm_gate_kernel[(num_rows,)](
+    rms_norm_gate_kernel[(triton.cdiv(num_rows, BLOCK_ROWS),)](
         x,
         x.stride(-2),
         gate,
-        gate.stride(-2),
+        gate_batch_stride,
+        gate_head_stride,
+        heads,
         weight,
         eps,
         out,
         out.stride(-2),
+        num_rows,
         num_cols,
         compute_dtype=to_triton_dtype(compute_dtype),
         input_dtype=to_triton_dtype(x.dtype),
         ACTIVATION=activation,
+        GATE_3D=gate_3d,
         BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_ROWS=BLOCK_ROWS,
+        USE_I64_OFFSET=use_i64,
     )
     return out.to(x.dtype)
 
@@ -98,9 +133,13 @@ if os.environ.get("CI_TESTS", "false") == "true":
     key=[
         "Y_row_stride",
         "X_row_stride",
-        "G_row_stride",
+        "G_batch_stride",
+        "G_head_stride",
+        "HEADS",
+        "GATE_3D",
         "compute_dtype",
         "input_dtype",
+        "USE_I64_OFFSET",
     ],
 )
 @triton.jit
@@ -108,33 +147,46 @@ def rms_norm_gate_kernel(
     X_ptr,
     X_row_stride: tl.constexpr,
     G_ptr,
-    G_row_stride: tl.constexpr,
+    G_batch_stride: tl.constexpr,
+    G_head_stride: tl.constexpr,
+    HEADS: tl.constexpr,
     W_ptr,
     eps: tl.constexpr,
     Y_ptr,
     Y_row_stride: tl.constexpr,
+    n_rows,
     n_cols: tl.constexpr,
     compute_dtype: tl.constexpr,
     input_dtype: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    GATE_3D: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
+    pid = tl.program_id(0)
+    if USE_I64_OFFSET:
+        pid = pid.to(tl.int64)
+    rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+    col_offsets = tl.arange(0, BLOCK_SIZE)[None, :]
+    mask = (rows < n_rows) & (col_offsets < n_cols)
 
     # load
-    row_X = tl.load(
-        X_ptr + row_idx * X_row_stride + col_offsets, mask=mask, other=0.0
-    ).to(compute_dtype)
-    row_W = tl.load(W_ptr + col_offsets, mask=mask, other=0.0)
-    row_G = tl.load(
-        G_ptr + row_idx * G_row_stride + col_offsets, mask=mask, other=0.0
-    ).to(compute_dtype)
+    row_X = tl.load(X_ptr + rows * X_row_stride + col_offsets, mask=mask, other=0.0).to(
+        compute_dtype
+    )
+    row_W = tl.load(W_ptr + col_offsets, mask=col_offsets < n_cols, other=0.0)
+    if GATE_3D:
+        gate_rows = (rows // HEADS) * G_batch_stride + (rows % HEADS) * G_head_stride
+    else:
+        gate_rows = rows * G_head_stride
+    row_G = tl.load(G_ptr + gate_rows + col_offsets, mask=mask, other=0.0).to(
+        compute_dtype
+    )
 
     # rmsnorm
     sq = row_X * row_X
-    var = tl.sum(sq) / n_cols
+    var = tl.sum(sq, axis=1)[:, None] / n_cols
     inv_var = tl.math.rsqrt(var + eps)
 
     normd_X = row_X * inv_var
@@ -154,4 +206,4 @@ def rms_norm_gate_kernel(
     out = weighted_X * gate
     out = out.to(input_dtype)
 
-    tl.store(Y_ptr + row_idx * Y_row_stride + col_offsets, out, mask=mask)
+    tl.store(Y_ptr + rows * Y_row_stride + col_offsets, out, mask=mask)
