@@ -3,31 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .utils import register
-from .abstract_parser import AbstractToolParser
-from .deepseekv32_parser import DeepSeekV32GrammarImpl, DeepSeekV32ParserImpl
-from .grammar import TriggeredMultipleToolsGrammar
-from .parse import ContentParser, FallbackTriggeredParser
-
-
-class DeepSeekV4GrammarImpl(DeepSeekV32GrammarImpl):
-    tools = TriggeredMultipleToolsGrammar(
-        "<｜DSML｜tool_calls>\n{}\n{}\n</｜DSML｜tool_calls>",
-        tool=DeepSeekV32GrammarImpl.tool,
-        trigger="<｜DSML｜tool_calls>",
-    )
-    root_grammar = tools
-
-
-class DeepSeekV4ParserImpl(DeepSeekV32ParserImpl):
-    root_parser = FallbackTriggeredParser(
-        "<｜DSML｜tool_calls>{}</｜DSML｜tool_calls>",
-        parser=DeepSeekV32ParserImpl.tools,
-        outside_parser=ContentParser(),
-    )
+from .abstract_parser import JsonMessageToolParserMixin
+from .deepseekv32_parser import DeepSeekV32ToolParser, dsml_grammar, dsml_parser
 
 
 @register
-class DeepSeekV4ToolParser(
-    DeepSeekV4ParserImpl, DeepSeekV4GrammarImpl, AbstractToolParser
-):
-    pass
+class DeepSeekV4ToolParser(DeepSeekV32ToolParser):
+    root_grammar = dsml_grammar("tool_calls")
+    root_parser = dsml_parser("tool_calls")
+
+
+@register
+class DeepSeekV41ToolParser(DeepSeekV4ToolParser, JsonMessageToolParserMixin):
+    """The 1214 chat template inserts a space after every DSML marker."""
+
+    root_grammar = dsml_grammar("calls", prefix="｜DSML｜ ")
+    root_parser = dsml_parser("calls", prefix="｜DSML｜ ")

@@ -8,6 +8,7 @@ from triton import Config
 import triton.language as tl
 from chitu.ops.triton_ops.utils import auto_retry_triton_compilation, autotune_compat
 from chitu.lazy import single_dispatch_lazy_tensor
+from chitu.ops.deepseek_v4_decode_plan import project_fp32
 
 mhc_pre_map_configs = [
     Config(
@@ -76,11 +77,6 @@ def mhc_pre_map_kernel(
     pid = tl.program_id(0)
     token_mask = pid < n_tokens
 
-    # scales
-    sc0 = tl.load(hc_scale_ptr + 0).to(tl.float32)
-    sc1 = tl.load(hc_scale_ptr + 1).to(tl.float32)
-    sc2 = tl.load(hc_scale_ptr + 2).to(tl.float32)
-
     # offs
     offs_pre = tl.arange(0, HC)
     offs_post = tl.arange(0, HC) + HC
@@ -135,6 +131,51 @@ def mhc_pre_map_kernel(
     out_post *= inv_rms
     out_comb *= inv_rms
 
+    _split_mixes(
+        out_pre,
+        out_post,
+        out_comb,
+        hc_scale_ptr,
+        hc_base_ptr,
+        pre_mix_ptr,
+        post_mix_ptr,
+        comb_mix_ptr,
+        pid,
+        token_mask,
+        HC,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+    )
+
+
+@triton.jit
+def _split_mixes(
+    out_pre,
+    out_post,
+    out_comb,
+    hc_scale_ptr,
+    hc_base_ptr,
+    pre_mix_ptr,
+    post_mix_ptr,
+    comb_mix_ptr,
+    pid,
+    token_mask,
+    HC: tl.constexpr,
+    hc_pre_eps: tl.constexpr,
+    hc_sinkhorn_eps: tl.constexpr,
+    hc_post_mult_value: tl.constexpr,
+    sinkhorn_repeat: tl.constexpr,
+):
+    offs_pre = tl.arange(0, HC)
+    offs_post = offs_pre + HC
+    offs_comb = tl.arange(0, HC * HC) + 2 * HC
+    # scales
+    sc0 = tl.load(hc_scale_ptr + 0).to(tl.float32)
+    sc1 = tl.load(hc_scale_ptr + 1).to(tl.float32)
+    sc2 = tl.load(hc_scale_ptr + 2).to(tl.float32)
+
     # base
     base_pre = tl.load(hc_base_ptr + offs_pre).to(tl.float32)
     base_post = tl.load(hc_base_ptr + offs_post).to(tl.float32)
@@ -175,6 +216,59 @@ def mhc_pre_map_kernel(
     tl.store(
         comb_mix_ptr + pid * (HC * HC) + tl.arange(0, HC * HC), cm_flat, mask=token_mask
     )
+
+
+@triton.jit
+def _mhc_projected_mixes(
+    mixes,
+    sqrsum,
+    scale,
+    base,
+    pre,
+    post,
+    comb,
+    K: tl.constexpr,
+    HC: tl.constexpr,
+    rms_eps: tl.constexpr,
+    eps: tl.constexpr,
+    iters: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = mixes + pid * HC * (HC + 2)
+    inv_rms = tl.rsqrt(tl.load(sqrsum + pid) / K + rms_eps)
+    a = tl.load(row + tl.arange(0, HC)) * inv_rms
+    b = tl.load(row + HC + tl.arange(0, HC)) * inv_rms
+    c = tl.load(row + 2 * HC + tl.arange(0, HC * HC)) * inv_rms
+    _split_mixes(
+        a, b, c, scale, base, pre, post, comb, pid, True, HC, eps, eps, 2.0, iters
+    )
+
+
+def mhc_delayed_pre(residual, previous, fn, scale, base, rms_eps, eps, iters):
+    """V4.1 applies the previous sublayer's pre-mix and produces the next one."""
+    n, hc, dim = residual.shape
+    x = residual.flatten(1).float()
+    mixes = project_fp32(lambda t: torch.nn.functional.linear(t, fn), x)
+    sqrsum = x.square().sum(-1)
+    pre = x.new_empty(n, hc)
+    post = x.new_empty(n, hc, 1)
+    comb = x.new_empty(n, hc, hc)
+    _mhc_projected_mixes[(n,)](
+        mixes,
+        sqrsum,
+        scale,
+        base,
+        pre,
+        post,
+        comb,
+        hc * dim,
+        hc,
+        rms_eps,
+        eps,
+        iters,
+        num_warps=1,  # pyrefly: ignore[unexpected-keyword]
+    )
+    return pre, post, comb, _apply_pre_mix(residual, previous)
 
 
 mhc_pre_apply_configs = [
@@ -235,6 +329,21 @@ def mhc_pre_apply_kernel(
         acc += pre_i * x
 
     tl.store(out_ptr + pid_n * H + offs_h, acc.to(tl.bfloat16), mask=mask)
+
+
+def _apply_pre_mix(residual: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+    n, hc, dim = residual.shape
+    layer_input = residual.new_empty(n, dim)
+    mhc_pre_apply_kernel[lambda meta: (n, triton.cdiv(dim, meta["BLOCK_H"]))](
+        residual,
+        pre_mix,
+        layer_input,
+        n,
+        dim,
+        HC=hc,
+        H=dim,
+    )
+    return layer_input
 
 
 def mhc_pre_triton(
@@ -356,9 +465,6 @@ def mhc_pre_triton(
     comb_mix = torch.empty(
         (n_tokens, HC * HC), device=residual.device, dtype=torch.float32
     )
-    layer_input = torch.empty(
-        (n_tokens, H), device=residual.device, dtype=torch.bfloat16
-    )
 
     mhc_pre_map_kernel[(n_tokens,)](
         residual_vec,
@@ -379,16 +485,7 @@ def mhc_pre_triton(
         sinkhorn_repeat=sinkhorn_repeat,
     )
 
-    mhc_pre_apply_kernel[lambda meta: (n_tokens, triton.cdiv(H, meta["BLOCK_H"]))](
-        residual_flat,
-        pre_mix,
-        layer_input,
-        n_tokens,
-        H,
-        HC=HC,
-        H=H,
-    )
-
+    layer_input = _apply_pre_mix(residual_flat, pre_mix)
     post_mix = post_mix.view(*outer_shape, HC, 1)
     comb_mix = comb_mix.view(*outer_shape, HC, HC)
     layer_input = layer_input.view(*outer_shape, H)

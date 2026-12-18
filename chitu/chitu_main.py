@@ -495,6 +495,10 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
     reserve_bytes = 512 << 20
     cache_groups = {}
     for name, cache in paged_caches.items():
+        # The fixed MTP cache only exists on the last PP stage. All stages
+        # must reduce the same set of block counts.
+        if is_singleton_kv_cache(cache):
+            continue
         manager_name = getattr(cache, "manager_name", name)
         cache_groups.setdefault(manager_name, []).append((name, cache))
 
@@ -518,12 +522,20 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
                 manager_name,
                 sorted(block_sizes),
             )
+        bytes_per_block = sum(
+            int(cache.estimate_bytes_per_block()) for _, cache in caches
+        )
+        # Empty local groups still participate in the cross-stage block plan.
+        if bytes_per_block <= 0 and any(cache.num_layers for _, cache in caches):
+            logger.warning(
+                "skip DeepSeek-V4 KV resize because manager group %s has zero bytes_per_block",
+                manager_name,
+            )
+            return
+
         group_infos[manager_name] = {
-            "caches": caches,
             "blocks": min(block_counts),
-            "bytes_per_block": sum(
-                int(cache.estimate_bytes_per_block()) for _, cache in caches
-            ),
+            "bytes_per_block": bytes_per_block,
             "cap": int(cap),
             "block_size": max(block_sizes),
             "compress_ratio": _deepseek_v4_compressed_ratio_from_manager_name(
@@ -540,14 +552,6 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
             "skip DeepSeek-V4 KV resize because no paged cache groups were found"
         )
         return
-
-    for manager_name, info in group_infos.items():
-        if info["bytes_per_block"] <= 0:
-            logger.warning(
-                "skip DeepSeek-V4 KV resize because manager group %s has zero bytes_per_block",
-                manager_name,
-            )
-            return
 
     live_bytes, target_budget_bytes, allocator_debug_bytes = (
         get_peak_live_and_target_bytes(
@@ -594,9 +598,9 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
         float(allocator_debug_bytes["reserved_peak_gap_bytes"]) / 1e9,
     )
 
-    for manager_name, info in group_infos.items():
+    for manager_name, caches in cache_groups.items():
         target_blocks = int(targets[manager_name])
-        for cache_name, cache in info["caches"]:
+        for cache_name, cache in caches:
             current_blocks = int(cache.num_blocks)
             if current_blocks != target_blocks:
                 cache.realloc(target_blocks)
@@ -755,7 +759,10 @@ def _auto_set_num_blocks_after_warmup(args):
             int(effective_cap),
         )
 
-    if args.models.type == ModelType.DEEPSEEK_V4 and len(paged_caches) > 1:
+    if (
+        args.models.type in (ModelType.DEEPSEEK_V4, ModelType.DEEPSEEK_V41)
+        and len(paged_caches) > 1
+    ):
         _auto_set_deepseek_v4_num_blocks_after_warmup(
             args,
             paged_caches,
@@ -1220,12 +1227,8 @@ def _warmup_backend_direct(
 
             if args.infer.mtp_size > 1:
                 if get_pp_group().is_last_rank:
-                    # Prepare slot 0 with the accepted hidden state before drafting.
-                    # 此处的is_draft参数并不是当前是否为draft_model的语义，而是利用该参数读写正确的位置：
-                    # is_draft=False读上个step的accpet indice对应的hidden_state
-                    # is_draft=True上读到的hidden_state复制到inplace_block_0上
-                    accept_hidden = Backend.model.read_mtp_hidden_states(is_draft=False)
-                    Backend.model.update_mtp_hidden_states(accept_hidden, is_draft=True)
+                    assert Backend.model is not None
+                    Backend.model.prepare_draft_hidden_states(cur_tasks)
                 Backend.model.draft(cur_tasks, tokens[:curr_bs])
 
     if (

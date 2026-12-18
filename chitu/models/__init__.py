@@ -4,6 +4,7 @@
 
 from chitu.models import model_deepseek_v3  # NOQA
 from chitu.models import model_deepseek_v4  # NOQA
+from chitu.models import model_deepseek_v41  # NOQA
 from chitu.models import model_hf_llama  # NOQA
 from chitu.models import model_hf_qwen_3_moe  # NOQA
 from chitu.models import model_hf_qwen2_vl  # NOQA

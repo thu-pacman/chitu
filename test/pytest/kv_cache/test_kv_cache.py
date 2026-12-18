@@ -114,6 +114,20 @@ class TestPagedKVCache:
         assert len(kvcache.block_table) == 0
         assert kvcache.get_gpu_block_table() is not None
 
+    def test_cache_group_without_local_layers(self):
+        cache = PagedKVCache(
+            GlobalLocalMap.from_list([]),
+            num_hot_req=2,
+            max_seq_len=128,
+            num_blocks=2,
+            n_local_kv_heads=1,
+            head_dim=64,
+            block_size=128,
+            device="cpu",
+        )
+        assert cache.estimate_bytes_per_block() == 0
+        assert not cache.use_i64_offsets
+
     def test_paged_cache_can_decouple_page_table_seq_len(self):
         layer_id_map = GlobalLocalMap.from_range(0, 1)
         cache = PagedKVCache(

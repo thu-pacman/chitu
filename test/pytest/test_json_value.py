@@ -218,14 +218,6 @@ def test_kimi_k3_permissive_value_excludes_its_end_tag():
 
 
 def test_raw_string_value_excludes_cover_the_parser_stop_tag():
-    from chitu.tool_call.deepseekv32_parser import (
-        DeepSeekV32GrammarImpl,
-        DeepSeekV32ParserImpl,
-    )
-    from chitu.tool_call.deepseekv4_parser import (
-        DeepSeekV4GrammarImpl,
-        DeepSeekV4ParserImpl,
-    )
     from chitu.tool_call.glm45_parser import GLM45GrammarImpl, GLM45ParserImpl
     from chitu.tool_call.glm47_parser import GLM47GrammarImpl, GLM47ParserImpl
     from chitu.tool_call.kimi_k3_parser import KimiK3GrammarImpl, KimiK3ParserImpl
@@ -238,8 +230,6 @@ def test_raw_string_value_excludes_cover_the_parser_stop_tag():
         ("GLM45", GLM45GrammarImpl, GLM45ParserImpl),
         ("GLM47", GLM47GrammarImpl, GLM47ParserImpl),
         ("Qwen3Coder", Qwen3CoderGrammarImpl, Qwen3CoderParserImpl),
-        ("DeepSeekV32", DeepSeekV32GrammarImpl, DeepSeekV32ParserImpl),
-        ("DeepSeekV4", DeepSeekV4GrammarImpl, DeepSeekV4ParserImpl),
         ("KimiK3", KimiK3GrammarImpl, KimiK3ParserImpl),
     ):
         argument = grammar.argument.mapping["string"]

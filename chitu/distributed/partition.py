@@ -36,7 +36,18 @@ def compute_prefill_chunk_size_dist_in_dp(
 
 def compute_layer_dist_in_pp(pp_size: int):
     args = get_global_args()
+    assert args is not None
     num_layers = args.models.n_layers + int(args.infer.mtp_size > 1)
+    if pp_size > 1 and getattr(args.models, "type", None) == "deepseek-v4.1":
+        # This boundary keeps Engram on the first stage and starts a new
+        # shared KV and index group on the stage that also owns DSpark.
+        split = args.models.candidate_source_layer
+        partition = [split, num_layers - split]
+        if pp_size != 2 or args.infer.pp_layer_partition not in (None, partition):
+            raise ValueError(
+                f"DeepSeek-V4.1 requires PP2 with pp_layer_partition={partition}"
+            )
+        return partition
     if args.infer.pp_layer_partition is not None:
         assert (
             len(args.infer.pp_layer_partition) == pp_size

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Any, Callable, Mapping, Optional
 from typing_extensions import override
 
@@ -66,6 +66,7 @@ from chitu.ops.deepseek_compressor import (
 )
 from chitu.ops.deepseek_v4_decode_plan import (
     DeepSeekV4DecodeCompressPlan,
+    apply_per_position,
     build_decode_compress_plan,
 )
 
@@ -1183,7 +1184,7 @@ class CompressorDeepSeekV4(nn.Module):
         return self._decode_forward(x, start_pos, cache_slots, cache_seq_ids)
 
 
-class IndexerDeepSeekV4(nn.Module):
+class DeepSeekV4IndexProjections(nn.Module):
     def __init__(
         self,
         args,
@@ -1218,6 +1219,13 @@ class IndexerDeepSeekV4(nn.Module):
             checkpoint_prefix=f"{checkpoint_prefix}.weights_proj",
         )
         self.softmax_scale = self.head_dim**-0.5
+
+
+class IndexerDeepSeekV4(DeepSeekV4IndexProjections):
+    def __init__(self, args, *, checkpoint_prefix, compress_ratio: int = 4):
+        super().__init__(
+            args, checkpoint_prefix=checkpoint_prefix, compress_ratio=compress_ratio
+        )
         self.compressor = CompressorDeepSeekV4(
             args,
             compress_ratio=compress_ratio,
@@ -1603,7 +1611,7 @@ class IndexerDeepSeekV4(nn.Module):
         return topk_idxs
 
 
-class AttentionDeepSeekV4(Attention):
+class DeepSeekV4AttentionBase(Attention):
     def __init__(
         self,
         layer_id: int,
@@ -1678,21 +1686,7 @@ class AttentionDeepSeekV4(Attention):
         self.n_local_groups = args.o_groups // get_tp_size()
         self.compressed_cache = compressed_cache
 
-        if self.compress_ratio:
-            self.compressor = CompressorDeepSeekV4(
-                args,
-                compress_ratio=self.compress_ratio,
-                head_dim=self.head_dim,
-            )
-            self.indexer = (
-                IndexerDeepSeekV4(
-                    args,
-                    checkpoint_prefix=f"{checkpoint_prefix}.indexer",
-                    compress_ratio=self.compress_ratio,
-                )
-                if self.compress_ratio == 4
-                else None
-            )
+        self._init_compression(args, checkpoint_prefix)
         self.register_buffer("kv_cache", torch.empty(0), persistent=False)
 
         self.rope_original_seq_len, self.rope_theta = (
@@ -1705,6 +1699,9 @@ class AttentionDeepSeekV4(Attention):
         self.kv_block_table: Optional[torch.Tensor] = None
         self.slidingwindow_cache_accessor: Optional[Any] = None
         self.compressed_cache_accessor: Optional[Any] = None
+
+    def _init_compression(self, args, checkpoint_prefix):
+        raise NotImplementedError
 
     def _uses_skew_kv_cache(self) -> bool:
         return isinstance(self.cache, DenseKVCache) and (
@@ -1734,10 +1731,55 @@ class AttentionDeepSeekV4(Attention):
         self.kv_cache = torch.empty(0, dtype=torch.bfloat16, device=device)
         self.slidingwindow_cache_accessor = None
         self.compressed_cache_accessor = None
-        if self.compress_ratio:
-            self.compressor.reset_runtime_buffers(device)
-            if self.indexer is not None:
-                self.indexer.reset_runtime_buffers(device)
+
+    def _dequant_wo_a(self) -> torch.Tensor:
+        if isinstance(self.wo_a, NormalLinear):
+            return self.wo_a.weight
+        elif isinstance(self.wo_a, Blockfp8Linear):
+            return blockfp8_weight_dequant(
+                self.wo_a.weight,
+                self.wo_a.scale,
+                scale_block_shape=self.wo_a.scale_block_shape,
+            )
+        else:
+            assert False
+
+    def _project_output(self, output: torch.Tensor, wo_a: torch.Tensor) -> torch.Tensor:
+        # Each output group projects only its own attention heads.
+        grouped = output.reshape(-1, self.n_local_groups, wo_a.size(-1))
+        weight = wo_a.to(grouped.dtype)
+        projected = apply_per_position(
+            lambda x: torch.einsum("sgd,grd->sgr", x, weight),
+            getattr(self.runtime_context, "verify_width", 1),
+            grouped,
+        )
+        return self.wo_b(projected.flatten(1))
+
+
+class AttentionDeepSeekV4(DeepSeekV4AttentionBase):
+    def _init_compression(self, args, checkpoint_prefix):
+        if not self.compress_ratio:
+            return
+        self.compressor = CompressorDeepSeekV4(
+            args, compress_ratio=self.compress_ratio, head_dim=self.head_dim
+        )
+        self.indexer = (
+            IndexerDeepSeekV4(
+                args,
+                checkpoint_prefix=f"{checkpoint_prefix}.indexer",
+                compress_ratio=self.compress_ratio,
+            )
+            if self.compress_ratio == 4
+            else None
+        )
+
+    def reset_runtime_buffers(self, device: torch.device | str):
+        super().reset_runtime_buffers(device)
+        if not self.compress_ratio:
+            return
+        self.compressor.reset_runtime_buffers(device)
+        if self.indexer is not None:
+            self.indexer.reset_runtime_buffers(device)
 
     def _bind_runtime_kv_cache(self, is_mtp: bool = False):
         main_accessor = self.cache.get_accessor(self.layer_id, is_mtp)
@@ -1796,18 +1838,6 @@ class AttentionDeepSeekV4(Attention):
                 "indexer_pending_score_state"
             ][:, :indexer_pending_rows, :indexer_pending_width]
             self.indexer.compressor.freqs_cis = self.freqs_cis
-
-    def _dequant_wo_a(self) -> torch.Tensor:
-        if isinstance(self.wo_a, NormalLinear):
-            return self.wo_a.weight
-        elif isinstance(self.wo_a, Blockfp8Linear):
-            return blockfp8_weight_dequant(
-                self.wo_a.weight,
-                self.wo_a.scale,
-                scale_block_shape=self.wo_a.scale_block_shape,
-            )
-        else:
-            assert False
 
     def forward(
         self,
@@ -2049,10 +2079,7 @@ class AttentionDeepSeekV4(Attention):
         )
         apply_rotary_emb_v4(o, freqs_cis, rope_dim=rope_dim, inverse=True)
 
-        o = o.view(bsz, seqlen, self.n_local_groups, -1)
-        wo_a_typed = wo_a if wo_a.dtype == o.dtype else wo_a.to(o.dtype)
-        o = torch.einsum("bsgd,grd->bsgr", o, wo_a_typed)
-        return self.wo_b(o.flatten(2)).squeeze(1)
+        return self._project_output(o, wo_a)
 
     def _forward_decode_multi(
         self,
@@ -2210,10 +2237,7 @@ class AttentionDeepSeekV4(Attention):
         )
 
         apply_rotary_emb_v4(outputs, freqs_cis, rope_dim=rope_dim, inverse=True)
-        outputs = outputs.view(total_q, self.n_local_groups, -1)
-        wo_a_typed = wo_a if wo_a.dtype == outputs.dtype else wo_a.to(outputs.dtype)
-        outputs = torch.einsum("sgd,grd->sgr", outputs, wo_a_typed)
-        outputs = self.wo_b(outputs.flatten(1))
+        outputs = self._project_output(outputs, wo_a)
         if return_tensor:
             return outputs
         return list(outputs.split(seqlens_list, dim=0))
@@ -2388,10 +2412,7 @@ class AttentionDeepSeekV4(Attention):
         apply_rotary_emb_v4(
             outputs_for_rope, freqs_cis, rope_dim=rope_dim, inverse=True
         )
-        outputs = outputs_for_rope.squeeze(0).view(total_q, self.n_local_groups, -1)
-        wo_a_typed = wo_a if wo_a.dtype == outputs.dtype else wo_a.to(outputs.dtype)
-        outputs = torch.einsum("sgd,grd->sgr", outputs, wo_a_typed)
-        outputs = self.wo_b(outputs.flatten(1))
+        outputs = self._project_output(outputs_for_rope.squeeze(0), wo_a)
         if return_tensor:
             return outputs
         assert seqlens_list is not None
@@ -2568,7 +2589,11 @@ class GateDeepSeekV4(MoeGate):
             )
             return self._finalize_routing(x, weights, indices)
 
-        scores = F.linear(x, self.weight)
+        scores = apply_per_position(
+            lambda h: F.linear(h, self.weight),
+            getattr(self.runtime_context, "verify_width", 1),
+            x,
+        )
         if not self.hash:
             indices, weights = moe_gate(
                 scores,
@@ -2823,6 +2848,8 @@ class DeepSeekV4RuntimeContext:
 
 
 class TransformerBlockDeepSeekV4(TransformerBlock):
+    attention_cls: type[DeepSeekV4AttentionBase] = AttentionDeepSeekV4
+
     def __init__(
         self,
         layer_id: int,
@@ -2854,7 +2881,7 @@ class TransformerBlockDeepSeekV4(TransformerBlock):
         else:
             main_cache = cache_dict["main"]
             compressed_cache = None
-        self.attn = AttentionDeepSeekV4(
+        self.attn = self.attention_cls(
             layer_id,
             args,
             main_cache,
@@ -2999,8 +3026,8 @@ class ParallelHeadDeepSeekV4(nn.Module):
             torch.empty(self.part_vocab_size, dim), requires_grad=False
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = F.linear(x, self.weight)
+    def forward(self, x: torch.Tensor, verify_width: int = 1) -> torch.Tensor:
+        logits = apply_per_position(lambda h: F.linear(h, self.weight), verify_width, x)
         if get_tp_size() > 1:
             all_logits = [torch.empty_like(logits) for _ in range(get_tp_size())]
             torch.distributed.all_gather(
@@ -3012,6 +3039,13 @@ class ParallelHeadDeepSeekV4(nn.Module):
 
 @register_model(ModelType.DEEPSEEK_V4)
 class TransformerDeepSeekV4(Transformer):
+    block_cls = TransformerBlockDeepSeekV4
+    mtp_block_cls: type[nn.Module] = TransformerBlockDeepSeekV4MTP
+
+    @cached_property
+    def runtime_context(self) -> DeepSeekV4RuntimeContext:
+        return DeepSeekV4RuntimeContext()
+
     def __init__(
         self,
         params,
@@ -3045,7 +3079,6 @@ class TransformerDeepSeekV4(Transformer):
             params.max_seq_len = min(int(params.max_seq_len), max_position_embeddings)
         _validate_deepseek_v4_parallel_config(params)
         self._max_position_embeddings = max_position_embeddings
-        self.runtime_context = DeepSeekV4RuntimeContext()
         super().__init__(
             params,
             cache_dict,
@@ -3164,6 +3197,9 @@ class TransformerDeepSeekV4(Transformer):
 
         return checkpoint
 
+    def _layer_expert_ids(self, layer_id, local_experts):
+        return local_experts
+
     def process_state_dict_for_merging_experts(self, checkpoint: dict[str, Any]):
         n_dense_layers = int(getattr(self.params, "n_dense_layers", 0))
         local_experts = compute_expert_dist_in_ep(
@@ -3172,19 +3208,19 @@ class TransformerDeepSeekV4(Transformer):
         )[self.ep_group.rank_in_group]
         checkpoint_keys = list(checkpoint.keys())
         tensor_names_by_quant: dict[Any, list[str]] = {}
-        merged: set[tuple[int, str, str]] = set()
+        merged: set[tuple[str, str, str]] = set()
 
         for k in checkpoint_keys:
             parts = k.split(".")
             if (
                 len(parts) < 7
                 or parts[0] != "layers"
-                or parts[2] != "ffn"
-                or parts[3] != "experts"
+                or parts[-5] != "ffn"
+                or parts[-4] != "experts"
             ):
                 continue
             try:
-                expert_id = int(parts[4])
+                expert_id = int(parts[-3])
             except ValueError:
                 # Malformed/non-numeric expert id in a checkpoint key; skip this
                 # key but surface it so silent weight loss is diagnosable.
@@ -3223,16 +3259,18 @@ class TransformerDeepSeekV4(Transformer):
             moe_layer_id = global_layer_id - n_dense_layers
             if moe_layer_id < 0 or moe_layer_id >= len(local_experts):
                 continue
-            if expert_id not in local_experts[moe_layer_id]:
+            prefix = k.rsplit(".", 4)[0]
+            experts = self._layer_expert_ids(
+                global_layer_id, local_experts[moe_layer_id]
+            )
+            if expert_id not in experts:
                 continue
-            merge_key = (layer_id, weight_name, tensor_name)
+            merge_key = (prefix, weight_name, tensor_name)
             if merge_key in merged:
                 continue
 
-            prefix = f"layers.{layer_id}.ffn"
             keys = [
-                f"{prefix}.experts.{i}.{weight_name}.{tensor_name}"
-                for i in local_experts[moe_layer_id]
+                f"{prefix}.experts.{i}.{weight_name}.{tensor_name}" for i in experts
             ]
             if not all(key in checkpoint for key in keys):
                 continue
@@ -3255,9 +3293,9 @@ class TransformerDeepSeekV4(Transformer):
         self.layers = nn.ModuleList()
         for layer_id in range(self.local_begin_layer_id, self.local_end_layer_id):
             block_cls = (
-                TransformerBlockDeepSeekV4MTP
+                self.mtp_block_cls
                 if self.mtp_size > 1 and layer_id >= self.params.n_layers
-                else TransformerBlockDeepSeekV4
+                else self.block_cls
             )
             self.layers.append(
                 block_cls(
@@ -3339,7 +3377,7 @@ class TransformerDeepSeekV4(Transformer):
 
     def update_mtp_hidden_states(
         self, mtp_hidden_states: torch.Tensor, *, is_draft: bool
-    ):
+    ) -> None:
         cache_accessor = self.cache_dict["mtp"].get_accessor(self.global_n_layers - 1)
         if is_draft:
             # prefill / draft 链 / 把接受的隐藏态挪回第 0 个 in-place block：这些情况下
@@ -3442,8 +3480,9 @@ class TransformerDeepSeekV4(Transformer):
     def precompute_freqs_cis(self, max_position_embeddings, device):
         self.freqs_cis_real = torch.empty(0, device=device)
         self.freqs_cis_imag = torch.empty(0, device=device)
-        for layer in self.layers:
-            layer.attn.reset_runtime_buffers(device)
+        for module in self.modules():
+            if isinstance(module, DeepSeekV4AttentionBase):
+                module.reset_runtime_buffers(device)
 
     def prepare_freqs_cis(self) -> BatchedFreqsCis:
         self.runtime_context.input_ids = None
@@ -3556,7 +3595,10 @@ class TransformerDeepSeekV4(Transformer):
                 # loaded through the normal non-layer mappings instead.
                 if parts[2].startswith(("embed.", "head.")):
                     continue
-                name = f"layers.{self.params.n_layers + mtp_layer_id}.{parts[2]}"
+                source, target, _ = self._get_layer_mtp_prefix_mapping(
+                    self.params.n_layers + mtp_layer_id
+                )
+                name = target + name.removeprefix(source)
             if self.mtp_size > 1:
                 mtp_layer_prefix = f"layers.{self.params.n_layers}."
                 if name.startswith(mtp_layer_prefix) and name[

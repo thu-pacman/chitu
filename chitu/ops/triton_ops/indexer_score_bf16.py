@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 from chitu.batched_seq_len import BatchedSeqLenDelta
+from chitu.device_type import is_muxi
 
 
 @triton.jit
@@ -24,7 +25,7 @@ def bf16_index_score_ragged_q_paged_k_dsv32_triton_kernel(
     H: tl.constexpr,
     D: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    CHUNK_SIZE: tl.constexpr,  # CHUNK_SIZE = 2 * PAGE_SIZE
+    CHUNK_SIZE: tl.constexpr,
     N_MAX_PAGES_PER_SEQ: tl.constexpr,  # page-table width
     stride_qsq,
     stride_qh,
@@ -62,40 +63,29 @@ def bf16_index_score_ragged_q_paged_k_dsv32_triton_kernel(
     valid = n_idx < n_end
     page_off = n_idx % PAGE_SIZE  # 页内偏移
 
-    # 获取两个page的物理位置
-    page_0_idx = n_start // PAGE_SIZE
-    page_0_valid = page_0_idx < N_MAX_PAGES_PER_SEQ
-    page_id_0 = tl.load(
-        pt_ptr + pid_b * stride_ptb + page_0_idx * stride_ptp,
-        mask=page_0_valid,
-        other=-1,
+    page_idx = n_start // PAGE_SIZE
+    pages = pt_ptr + pid_b * stride_ptb
+    page_id = tl.load(
+        pages + page_idx * stride_ptp, mask=page_idx < N_MAX_PAGES_PER_SEQ, other=-1
     )
-    page_1_idx = page_0_idx + 1
-    page_1_valid = page_1_idx < N_MAX_PAGES_PER_SEQ
-    page_id_1 = tl.load(
-        pt_ptr + pid_b * stride_ptb + page_1_idx * stride_ptp,
-        mask=page_1_valid,
-        other=-1,
-    )
+    if CHUNK_SIZE > PAGE_SIZE:
+        next_page = tl.load(
+            pages + (page_idx + 1) * stride_ptp,
+            mask=page_idx + 1 < N_MAX_PAGES_PER_SEQ,
+            other=-1,
+        )
+        page_id = tl.where(tl.arange(0, CHUNK_SIZE) < PAGE_SIZE, page_id, next_page)
 
-    first_half = tl.arange(0, CHUNK_SIZE) < PAGE_SIZE
-    page_id = tl.where(
-        first_half, page_id_0, page_id_1
-    )  # 前一半是page0的物理位置，后一半是page1的物理位置
-
-    k_ptrs = (
-        k_ptr
-        + page_id[:, None] * stride_kp
-        + page_off[:, None] * stride_kps
-        + tl.arange(0, D)[None, :] * stride_kd
-    )
+    k_rows = page_id * stride_kp + page_off * stride_kps
+    k_ptrs = k_ptr + k_rows[:, None] + tl.arange(0, D)[None, :] * stride_kd
     valid = valid & (page_id >= 0)
     k = tl.load(
         k_ptrs, mask=valid[:, None], other=0.0
     )  # [CHUNK, D] bf16  ← 只读一次, 循环里复用
 
     d_range = tl.arange(0, D)
-    h_range = tl.arange(0, H)
+    # TP can leave fewer heads than the minimum tile width of tl.dot.
+    h_range = tl.arange(0, 16 if H < 16 else H)
 
     # 循环 mtp：k 常驻, 每个 query 单独 dot; K 不重读 HBM。如果每个mtp单独一个kernel，每个kernel都要重复读K
     for m in tl.static_range(MTP):
@@ -106,8 +96,10 @@ def bf16_index_score_ragged_q_paged_k_dsv32_triton_kernel(
             + h_range[:, None] * stride_qh
             + d_range[None, :] * stride_qd
         )
-        q_m = tl.load(q_ptrs)  # [H, D] bf16
-        w_m = tl.load(w_ptr + row * stride_wsq + h_range * stride_wh)  # [H] fp32
+        q_m = tl.load(q_ptrs, mask=h_range[:, None] < H, other=0.0)  # [H, D] bf16
+        w_m = tl.load(
+            w_ptr + row * stride_wsq + h_range * stride_wh, mask=h_range < H, other=0.0
+        )  # [H] fp32
 
         logits = tl.dot(k, tl.trans(q_m))  # [CHUNK, H]
         logits = tl.maximum(logits, 0.0)  # relu
@@ -141,7 +133,12 @@ def bf16_index_score_paged_kv_triton(
     )
     if batch_size == 0 or score_width == 0:
         return out
-    grid = (batch_size, triton.cdiv(score_width, 2 * page_size))
+    # Two 128-row BF16 pages at D=128 consume all 64 KiB of shared memory
+    # on MetaX, leaving no room for the query tile.
+    chunk_size = 2 * page_size
+    if is_muxi():
+        chunk_size = min(chunk_size, 128)
+    grid = (batch_size, triton.cdiv(score_width, chunk_size))
     bf16_index_score_ragged_q_paged_k_dsv32_triton_kernel[grid](
         q,
         weights,
@@ -154,7 +151,7 @@ def bf16_index_score_paged_kv_triton(
         h,
         d,
         page_size,
-        2 * page_size,
+        chunk_size,
         page_table.shape[1],
         q.stride(0),
         q.stride(1),

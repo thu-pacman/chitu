@@ -414,7 +414,7 @@ class Attention(nn.Module):
     def _run_output_linear(self, x):
         raise NotImplementedError
 
-    def forward(self, x: torch.Tensor, freqs_cis: BatchedFreqsCis):
+    def forward(self, x: torch.Tensor, freqs_cis: BatchedFreqsCis) -> torch.Tensor:
         bs_seq, _ = x.shape
         xq, xk, xv = self._run_linear(x)
         xq = xq.view(bs_seq, self.n_local_heads, self.head_dim)
@@ -1541,6 +1541,12 @@ class Transformer(nn.Module):
             self.global_embed_num_tokens = self.global_lm_head_num_tokens = None
             self.embed_tokens_cum_num_tokens = self.lm_head_cum_num_tokens = None
 
+    def prepare_draft_hidden_states(self, tasks) -> None:
+        """Select the last accepted target state as the next draft's input."""
+        self.update_mtp_hidden_states(
+            self.read_mtp_hidden_states(is_draft=False), is_draft=True
+        )
+
     def read_mtp_hidden_states(self, *, is_draft: bool) -> torch.Tensor:
         cache_accessor = self.cache_dict["mtp"].get_accessor(self.global_n_layers - 1)
         if is_draft:
@@ -1932,25 +1938,18 @@ class Transformer(nn.Module):
     def _mtp_draft_loop(self, tokens, prepare_step, forward, sample):
         """Run the K-1 MTP draft steps, returning their tokens and proposals.
 
-        Both draft paths run this loop -- `_draft_eager` calls it directly, the
-        single-graph callable from inside the captured region -- so the
-        stepping, the attention preparation, the TP broadcast and the
-        collection of the drafts are written once. Its three callbacks are the
-        only parts that differ: `prepare_step(step)` moves the MTP cache
-        position to `step` (rebuilt on the host when eager, advanced on the
-        device when captured, where step 1 is prepared outside the graph, see
-        `_prepare_mtp_draft_step1`), `forward(tokens)` runs one MTP forward, and
-        `sample(logits)` turns the logits into `(token, proposal)` (the real
-        sampler when eager, a draw from the graph-registered RNG when captured).
-        Only `prepare_step` may touch the host, which is what
-        `AttnBackend.decode_supports_prepare_in_graph` declares.
+        Eager and captured MTP prepare the cache and attention for each
+        step. DSpark projects the entire block first, so only its Markov
+        correction and sampling depend on the previous token. All paths
+        share proposal collection and TP broadcast.
         """
         token_list = []
         proposal_list = []
         for step in range(1, self.mtp_size):
-            prepare_step(step)
-            self.prepare_decoding_attn(is_mtp=True)
-            logits = forward(tokens)
+            if prepare_step is not None:
+                prepare_step(step)
+                self.prepare_decoding_attn(is_mtp=True)
+            logits = forward(step, tokens)
             token, proposal = sample(logits)
             self.tp_group.broadcast(token, src=self.tp_group.rank_list[0])
             tokens = token
@@ -1978,11 +1977,6 @@ class Transformer(nn.Module):
         attention metadata and the sampling stay outside it, on the host.
         """
 
-        def sample(logits):
-            if sampler is not None and sampler.draft_params_match(logits.shape[0]):
-                return sampler.sample_draft_tokens(logits)
-            return torch.argmax(logits, dim=-1), None
-
         forward = self.do_decode_callable_mtp
         assert forward is not None  # initialized by `_init_mtp_draft_callable`
 
@@ -1995,11 +1989,21 @@ class Transformer(nn.Module):
             # one phase per graph.
             self._reserve_decoding_indexer(is_mtp=True)
 
-        token_list, proposal_list = self._mtp_draft_loop(
+        return self._sample_draft_eager(
             tokens,
+            sampler,
+            forward=lambda step, tokens: forward(key_mtp, tokens, *extra_inputs_mtp),
             prepare_step=prepare_step,
-            forward=lambda tokens: forward(key_mtp, tokens, *extra_inputs_mtp),
-            sample=sample,
+        )
+
+    def _sample_draft_eager(self, tokens, sampler, forward, prepare_step=None):
+        def sample(logits):
+            if sampler is not None and sampler.draft_params_match(logits.shape[0]):
+                return sampler.sample_draft_tokens(logits)
+            return torch.argmax(logits, dim=-1), None
+
+        token_list, proposal_list = self._mtp_draft_loop(
+            tokens, prepare_step, forward, sample
         )
         # All-greedy batches never produce p', so proposal_list stays empty.
         draft_probs = None
@@ -2141,7 +2145,7 @@ class Transformer(nn.Module):
             token_list, proposal_list = self._mtp_draft_loop(
                 tokens,
                 prepare_step=prepare_step,
-                forward=lambda tokens: self._mtp_decode(tokens, extra_inputs_mtp),
+                forward=lambda step, tokens: self._mtp_decode(tokens, extra_inputs_mtp),
                 sample=sample,
             )
             # A graphed callable may only return a single tensor, so pack the
