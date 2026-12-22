@@ -10,5 +10,5 @@
   rules:
     - regex : '\.mlp\.(moe|experts\.)'
       weight_type : blockint4
-      kwargs:
+      weight_kwargs:
         group_size: 32

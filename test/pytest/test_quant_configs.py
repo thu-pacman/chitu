@@ -98,6 +98,75 @@ def test_set_quant_variables_requires_kv_rule_type():
     assert "must explicitly set `type`" in str(error.value)
 
 
+def test_set_quant_variables_rejects_unknown_rule_fields():
+    # An unknown rule field would otherwise be silently ignored and the rule would
+    # run with defaults: a field name from an older config revision (e.g. `kwargs`)
+    # or a typo.
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "blockfp8",
+                            "kwargs": {"round_scale_to_pow2": True},
+                        }
+                    ],
+                }
+            ]
+        )
+    assert "Unknown field(s) ['kwargs']" in str(error.value)
+    assert "the rule fields are" in str(error.value)
+
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "blockfp8",
+                            "weight_kwrags": {},
+                        }
+                    ],
+                }
+            ]
+        )
+    assert "Unknown field(s) ['weight_kwrags']" in str(error.value)
+
+
+def test_set_quant_variables_rejects_unknown_entry_fields():
+    # An unknown entry field would otherwise be silently ignored, e.g. a typo of
+    # `rules` leaving the model with no rules at all.
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(weight_act_quant=[{"model": ".", "rules": [], "rule": []}])
+    assert "Unknown field(s) ['rule']" in str(error.value)
+    assert "the entry fields are" in str(error.value)
+
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(kv_quant=[{"model": ".", "rules": [], "model_": "."}])
+    assert "Unknown field(s) ['model_']" in str(error.value)
+
+
+def test_set_quant_variables_rejects_unknown_kv_rule_fields():
+    # An unknown KV-cache rule field would otherwise be silently ignored, e.g. a
+    # typo of `regex` leaving the cache slot unquantized.
+    with pytest.raises(ValueError) as error:
+        _set_quant_variables(
+            kv_quant=[
+                {
+                    "model": ".",
+                    "rules": [{"regex": "^k$", "type": "fp8_e5m2", "layers": []}],
+                }
+            ]
+        )
+    assert "Unknown field(s) ['layers']" in str(error.value)
+    assert "the rule fields are" in str(error.value)
+
+
 def test_set_quant_variables_leaves_kv_rules_as_written():
     # KV-cache rules describe cache slots with `type`, not weights/activations with
     # `weight_type`/`act_type`: the rule normalization is weight/activation-specific
@@ -150,6 +219,217 @@ def _compose_all_models():
             cfg = compose(config_name="serve_config", overrides=[f"models={name}"])
             set_quant_variables(cfg)
             yield name, cfg.models
+
+
+def _compose_model_rules(name):
+    config_dir = os.path.join(os.path.dirname(chitu.__file__), "config")
+    with initialize_config_dir(config_dir=config_dir, version_base=None):
+        cfg = compose(config_name="serve_config", overrides=[f"models={name}"])
+    set_quant_variables(cfg)
+    return cfg.models.weight_act_quant.rules
+
+
+@pytest.mark.parametrize("name", ["MiniMax-M3-MXFP8"])
+def test_m3_requests_the_official_mxfp8_scheme(name):
+    # MiniMax-M3-MXFP8's official quantization is the OCP MXFP8 scheme: FP8-E4M3
+    # values with per-32-block E8M0 scales on the weights and on the dynamically
+    # quantized activations (vLLM's and SGLang's native MXFP8 paths compute
+    # E8M0 scales on both sides). The rule requests that scheme on both sides;
+    # platforms without an implementation for the E8M0 act variant fall back
+    # through the act-type chain.
+    rules = _compose_model_rules(name)
+    (rule,) = [rule for rule in rules if rule.regex == r"layers\."]
+    assert rule.weight_type == "blockfp8"
+    assert rule.act_type == "blockfp8"
+    assert rule.weight_kwargs.round_scale_to_pow2 is True
+    assert rule.weight_kwargs.scale_block_shape == [1, 32]
+    assert rule.act_kwargs.round_scale_to_pow2 is True
+    assert rule.act_kwargs.scale_block_size == 32
+
+
+@pytest.mark.parametrize(
+    "name, act_scale_block_size",
+    [
+        ("DeepSeek-V4-Flash", None),
+        ("DeepSeek-V4-Pro", None),
+        ("DeepSeek-V4.1-Flash", 32),
+    ],
+)
+def test_deepseek_v4_experts_request_the_official_fp8_act_scheme(
+    name, act_scale_block_size
+):
+    # DeepSeek-V4's official expert quantization is w-mxfp4-a-fp8: MXFP4 weights
+    # with FP8-e4m3 activations quantized per token in 128-wide groups along K
+    # and UE8M0 (power-of-2) scales - the same activation scheme as the model's
+    # blockfp8 layers (DeepSeek's reference inference runs `act_quant` with
+    # `scale_fmt="ue8m0"` before `fp4_gemm`). The V4.1 series uses the same
+    # scheme with 32-wide act groups (matching its [32, 32] weight blocks).
+    # The rule must request that scheme; requesting the mxfp4 (W4A4) top of the
+    # fallback chain would misdeclare the model and select W4A4 kernels once
+    # they support `swiglu_limit`. The act group is declared for V4.1 because
+    # the W4A8 fallback's default group (128) would misdeclare it; V4's
+    # undeclared group matches the fallback's default.
+    rules = _compose_model_rules(name)
+    (experts_rule,) = [rule for rule in rules if rule.regex == r"\.ffn\.experts\."]
+    assert experts_rule.weight_type == "mxfp4"
+    assert experts_rule.act_type == "blockfp8"
+    assert experts_rule.act_kwargs.round_scale_to_pow2 is True
+    if act_scale_block_size is None:
+        assert "scale_block_size" not in experts_rule.act_kwargs
+    else:
+        assert experts_rule.act_kwargs.scale_block_size == act_scale_block_size
+
+
+def test_act_kwargs_keys_are_validated_per_act_type():
+    # Act kwargs describe variants of the act scheme; a key the act type does
+    # not define (or any key on an act type without variants) is a
+    # misconfiguration and must fail at config resolution, not at runtime.
+    with pytest.raises(ValueError, match="not valid for act_type 'blockfp8'"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "mxfp4",
+                            "act_type": "blockfp8",
+                            "act_kwargs": {"no_such_key": True},
+                        }
+                    ],
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="not valid for act_type 'mxfp4'"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "mxfp4",
+                            "act_type": "mxfp4",
+                            "act_kwargs": {"round_scale_to_pow2": True},
+                        }
+                    ],
+                }
+            ]
+        )
+    # The valid form fills `act_kwargs` on every rule.
+    models = _set_quant_variables(
+        weight_act_quant=[
+            {
+                "model": ".",
+                "rules": [
+                    {
+                        "regex": r"layers\.",
+                        "weight_type": "blockfp8",
+                        "act_type": "blockfp8",
+                        "weight_kwargs": {"round_scale_to_pow2": True},
+                        "act_kwargs": {"round_scale_to_pow2": True},
+                    }
+                ],
+            }
+        ]
+    )
+    assert models.weight_act_quant.rules[0].act_kwargs.round_scale_to_pow2 is True
+    assert models.weight_act_quant.rules[0].weight_kwargs.round_scale_to_pow2 is True
+    # Absent kwargs normalize to empty mappings.
+    models = _set_quant_variables(
+        weight_act_quant=[
+            {"model": ".", "rules": [{"regex": r"layers\.", "weight_type": None}]}
+        ]
+    )
+    assert dict(models.weight_act_quant.rules[0].act_kwargs) == {}
+    assert dict(models.weight_act_quant.rules[0].weight_kwargs) == {}
+
+
+def test_act_type_requires_a_quantized_weight_type():
+    # An unquantized weight cannot carry a quantized act scheme; the request
+    # validation rejects it at config resolution.
+    with pytest.raises(ValueError, match="weight_type is null"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": None,
+                            "act_type": "blockfp8",
+                        }
+                    ],
+                }
+            ]
+        )
+
+
+def test_weight_kwargs_keys_are_validated_per_weight_type():
+    # Weight kwargs describe the weight format; a key the weight type does not
+    # define is a misconfiguration and must fail at config resolution.
+    with pytest.raises(ValueError, match="not valid for weight_type 'blockfp8'"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": "blockfp8",
+                            "act_type": "blockfp8",
+                            "weight_kwargs": {"scale_block_shap": [128, 128]},
+                        }
+                    ],
+                }
+            ]
+        )
+    # Unquantized rules accept the module construction parameters that ride
+    # the field (`bias`), but no weight-format keys.
+    with pytest.raises(ValueError, match="not valid for weight_type None"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [
+                        {
+                            "regex": r"layers\.",
+                            "weight_type": None,
+                            "weight_kwargs": {"block_size": 32},
+                        }
+                    ],
+                }
+            ]
+        )
+
+
+def test_required_weight_kwargs_are_validated():
+    # q4km has no default `ggml_type` (the GGML block type is a checkpoint
+    # property), so a q4km rule without it must fail at config resolution.
+    with pytest.raises(ValueError, match="required for weight_type 'q4km'"):
+        _set_quant_variables(
+            weight_act_quant=[
+                {
+                    "model": ".",
+                    "rules": [{"regex": r"layers\.", "weight_type": "q4km"}],
+                }
+            ]
+        )
+    models = _set_quant_variables(
+        weight_act_quant=[
+            {
+                "model": ".",
+                "rules": [
+                    {
+                        "regex": r"layers\.",
+                        "weight_type": "q4km",
+                        "weight_kwargs": {"ggml_type": "q6k"},
+                    }
+                ],
+            }
+        ]
+    )
+    assert models.weight_act_quant.rules[0].weight_kwargs.ggml_type == "q6k"
 
 
 def test_all_model_configs_resolve_quant_options():

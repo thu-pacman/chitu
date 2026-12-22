@@ -29,7 +29,7 @@ def fp4_raise_to_fp8_blockfp4_gemm_triton(
     b: Packed4BitWeightAlongK,
     b_s: torch.Tensor,
     b_s_2: torch.Tensor,
-    act_block_size: int,
+    scale_block_size: int,
 ):
     """
     Perform a matrix multiplication with FP8 dynamically casted to BF16.
@@ -40,7 +40,7 @@ def fp4_raise_to_fp8_blockfp4_gemm_triton(
         b (Packed4BitWeightAlongK): The second input matrix, must be in Packed4BitWeightAlongK layout.
         b_s (torch.Tensor): The scaling factor for the second input matrix, must be contiguous.
         b_s_2 (torch.Tensor): The scaling factor for b_s, must be contiguous.
-        act_block_size (int): The block size for activation quantization.
+        scale_block_size (int): The K-axis block size of the act scales.
 
     Returns:
         torch.Tensor: The result of the matrix multiplication.
@@ -85,7 +85,7 @@ def fp4_raise_to_fp8_blockfp4_gemm_triton(
         M,
         N,
         K,
-        group_k=act_block_size,
+        group_k=scale_block_size,
         stride_b_s=16,
         is_w1w3=(b_s_2.shape[0] == 2),
         BLOCK_SIZE_K=BLOCK_SIZE_K,

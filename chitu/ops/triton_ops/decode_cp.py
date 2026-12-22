@@ -204,60 +204,176 @@ def build_dcp_local_metadata_triton(
 
 
 @triton.jit
+def _bitwise_or(a, b):
+    return a | b
+
+
+@triton.jit
+def _bitwise_and(a, b):
+    return a & b
+
+
+@triton.jit
+def _radix_select_threshold(keys, active, remaining_quota):
+    # Select a byte-radix threshold over `keys` among `active` candidates such
+    # that the largest `remaining_quota` keys satisfy `key >= threshold`.
+    # `exact=1` means the threshold already selects exactly that many keys.
+    # `exact=0` means the boundary bucket contains more equal keys and the
+    # caller must break ties among `key == threshold`.
+    bins = tl.arange(0, 256)
+    prefix = tl.full((), 0, tl.uint32)
+    threshold = tl.full((), 0, tl.uint32)
+    exact = tl.full((), 0, tl.int32)
+    current_active = active
+    active_bits_or = tl.reduce(
+        tl.where(current_active, keys, 0), axis=0, combine_fn=_bitwise_or
+    )
+    active_bits_and = tl.reduce(
+        tl.where(current_active, keys, 0xFFFFFFFF),
+        axis=0,
+        combine_fn=_bitwise_and,
+    )
+    for shift in tl.static_range(24, -1, -8):
+        if exact == 0:
+            byte_or = (active_bits_or >> shift) & 0xFF
+            byte_and = (active_bits_and >> shift) & 0xFF
+            if byte_or == byte_and:
+                selected_digit = byte_or.to(tl.int32)
+                prefix = (prefix << 8) | selected_digit.to(tl.uint32)
+                if shift == 0:
+                    threshold = prefix
+            else:
+                digits = ((keys >> shift) & 0xFF).to(tl.int32)
+                # MACA Triton's histogram() does not accept a mask argument.
+                # Inactive lanes are mapped to bin zero and subtracted after
+                # counting.
+                counts = tl.histogram(tl.where(current_active, digits, 0), 256)
+                inactive_count = tl.sum((~current_active).to(tl.int32), axis=0)
+                counts = counts - tl.where(bins == 0, inactive_count, 0)
+                count_above_bin = tl.sum(counts, axis=0) - tl.cumsum(counts, axis=0)
+                boundary_bin = (
+                    (count_above_bin < remaining_quota)
+                    & (count_above_bin + counts >= remaining_quota)
+                    & (counts > 0)
+                )
+                selected_digit = tl.sum(tl.where(boundary_bin, bins, 0), axis=0)
+                remaining_quota -= tl.sum(
+                    tl.where(bins > selected_digit, counts, 0), axis=0
+                )
+                prefix = (prefix << 8) | selected_digit.to(tl.uint32)
+                selected_bin_count = tl.sum(
+                    tl.where(bins == selected_digit, counts, 0), axis=0
+                )
+                if selected_bin_count == remaining_quota:
+                    threshold = prefix << shift
+                    exact = 1
+                if shift == 0:
+                    threshold = prefix
+                if shift > 0:
+                    if exact == 0:
+                        current_active = current_active & ((keys >> shift) == prefix)
+                        active_bits_or = tl.reduce(
+                            tl.where(current_active, keys, 0),
+                            axis=0,
+                            combine_fn=_bitwise_or,
+                        )
+                        active_bits_and = tl.reduce(
+                            tl.where(current_active, keys, 0xFFFFFFFF),
+                            axis=0,
+                            combine_fn=_bitwise_and,
+                        )
+    return threshold, remaining_quota, exact
+
+
+@triton.jit
 def dcp_global_topk_kernel(
-    metadata_ptr,  # INT32 [C,T,LOCAL_K,2], score bits and global token ID
+    metadata_ptr,  # INT64 [C,T,LOCAL_K], packed score bits (low) and ID (high)
     out_ptr,  # INT32 [T,K], selected global token IDs
-    C: tl.constexpr,
     num_query_rows,
+    C: tl.constexpr,
     LOCAL_K: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    COMPACT_ROWS: tl.constexpr,
+    COMPACT_COLS: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    col = tl.arange(0, BLOCK)
-    c, slot = col // LOCAL_K, col % LOCAL_K
-    source = ((c * num_query_rows + row) * LOCAL_K + slot) * 2
-    bits = tl.load(metadata_ptr + source, col < C * LOCAL_K, other=0)
-    gid = tl.load(metadata_ptr + source + 1, col < C * LOCAL_K, other=-1)
-    # Signed high words preserve score order; low words break ties by token ID.
-    magnitude = bits & 0x7FFFFFFF
-    bits = tl.where(magnitude == 0, 0, bits)
-    score_key = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
-    key = (score_key << 32) | ((~gid).to(tl.uint32).to(tl.int64))
-    valid = (gid >= 0) & (magnitude <= 0x7F800000)
-    keys = key.to(tl.uint64) ^ 0x8000000000000000
-    selected = valid
-    if tl.sum(valid.to(tl.int32)) > K:
-        # Refine the K-th key one byte at a time, using a 256-bin histogram.
-        prefix = tl.full((), 0, tl.uint64)
-        threshold = tl.full((), 0, tl.uint64)
-        remaining = tl.full((), K, tl.int32)
-        bins = tl.arange(0, 256)
-        for shift in tl.static_range(56, -1, -8):
-            if remaining > 0:
-                if shift == 56:
-                    in_prefix = valid
-                else:
-                    in_prefix = valid & ((keys >> (shift + 8)) == prefix)
-                digits = ((keys >> shift) & 0xFF).to(tl.int32)
-                counts = tl.histogram(tl.where(in_prefix, digits, 0), 256)
-                # Exclude inactive lanes from bin zero after counting.
-                inactive_count = tl.sum((~in_prefix).to(tl.int32))
-                counts -= tl.where(bins == 0, inactive_count, 0)
-                above = tl.sum(counts) - tl.cumsum(counts)
-                boundary = (above < remaining) & (above + counts >= remaining)
-                digit = tl.sum(tl.where(boundary, bins, 0))
-                remaining -= tl.sum(tl.where(bins > digit, counts, 0))
-                prefix = (prefix << 8) | digit.to(tl.uint64)
-                # Stop when the entire boundary bin fits in the remaining quota.
-                if tl.sum(tl.where(bins == digit, counts, 0)) == remaining:
-                    threshold = prefix << shift
-                    remaining = 0
-        selected = valid & (keys >= threshold)
-    offsets = tl.cumsum(selected.to(tl.int32)) - 1
-    tl.store(out_ptr + row * K + col, -1, col < K)
-    tl.debug_barrier()
-    tl.store(out_ptr + row * K + offsets, gid, selected)
+    query_row = tl.program_id(0)
+    candidate_col = tl.arange(0, BLOCK)
+    owner, local_slot = candidate_col // LOCAL_K, candidate_col % LOCAL_K
+    metadata_offset = (owner * num_query_rows + query_row) * LOCAL_K + local_slot
+    packed_metadata = tl.load(
+        metadata_ptr + metadata_offset, candidate_col < C * LOCAL_K, other=-1
+    )
+    score_bits = packed_metadata.to(tl.int32)
+    token_id_raw = (packed_metadata >> 32).to(tl.int32)
+    # Unsigned sortable key: larger means a larger score. Canonicalize -0.0
+    # to +0.0 so both zeros compare equally.
+    unsigned_bits = score_bits.to(tl.uint32, bitcast=True)
+    magnitude = unsigned_bits & 0x7FFFFFFF
+    unsigned_bits = tl.where(
+        magnitude == 0, tl.zeros_like(unsigned_bits), unsigned_bits
+    )
+    score_key = tl.where(
+        (unsigned_bits & 0x80000000) != 0,
+        ~unsigned_bits,
+        unsigned_bits | 0x80000000,
+    )
+    valid = (
+        (candidate_col < C * LOCAL_K) & (token_id_raw >= 0) & (magnitude <= 0x7F800000)
+    )
+    # Valid scores (including -inf) outrank invalid IDs and NaN scores.
+    token_id = tl.where(valid, token_id_raw, -1)
+    score_key = tl.where(valid, score_key, tl.zeros_like(score_key))
+
+    score_threshold = tl.full((), 0, tl.uint32)
+    remaining_quota = tl.full((), K, tl.int32)
+    exact = tl.full((), 0, tl.int32)
+    valid_count = tl.sum(valid.to(tl.int32), axis=0)
+    if valid_count <= K:
+        # score_threshold=0 selects every valid key, since valid keys are > 0.
+        exact = 1
+    else:
+        score_threshold, remaining_quota, exact = _radix_select_threshold(
+            score_key, valid, remaining_quota
+        )
+
+    tie_key = ~token_id.to(tl.uint32, bitcast=True)
+    tie_threshold = tl.full((), 0, tl.uint32)
+    if exact == 0:
+        # Equal scores at the cutoff: prefer smaller global IDs, matching the
+        # combined-key order of the torch reference. IDs are unique, so the
+        # selected set is identical on every owner.
+        score_tie_candidates = valid & (score_key == score_threshold)
+        tie_threshold, remaining_quota, _ = _radix_select_threshold(
+            tie_key, score_tie_candidates, remaining_quota
+        )
+
+    if exact == 0:
+        selected = valid & (
+            (score_key > score_threshold)
+            | ((score_key == score_threshold) & (tie_key >= tie_threshold))
+        )
+    else:
+        selected = valid & (score_key >= score_threshold)
+
+    # Two-level prefix sum is faster than one 16K-element scan. Keep token_id
+    # in its 1D layout and flatten the offsets back, avoiding two 64 KiB shared
+    # scratch buffers from reshaping both 16K tensors.
+    selected_tile = tl.reshape(selected.to(tl.int32), (COMPACT_ROWS, COMPACT_COLS))
+    row_counts = tl.sum(selected_tile, axis=1)
+    row_offsets = tl.cumsum(row_counts, axis=0) - row_counts
+    local_offsets = tl.cumsum(selected_tile, axis=1) - 1
+    flat_offsets = tl.reshape(local_offsets + row_offsets[:, None], (BLOCK,))
+    flat_mask = tl.reshape(selected_tile > 0, (BLOCK,))
+    tl.store(out_ptr + query_row * K + flat_offsets, token_id, mask=flat_mask)
+    selected_count = tl.sum(row_counts, axis=0)
+    padding_offsets = tl.arange(0, BLOCK_K)
+    tl.store(
+        out_ptr + query_row * K + padding_offsets,
+        -1,
+        mask=(padding_offsets < K) & (padding_offsets >= selected_count),
+    )
 
 
 def dcp_global_topk_triton(
@@ -270,15 +386,22 @@ def dcp_global_topk_triton(
     c, rows, local_k, _ = gathered_metadata.shape
     ids = torch.empty((rows, k), dtype=torch.int32, device=gathered_metadata.device)
     if ids.numel():
+        # Adjacent int32 (score_bits, token_id) pairs load as one int64 each.
+        packed_metadata = gathered_metadata.view(torch.int64).reshape(c, rows, local_k)
+        block = triton.next_power_of_2(c * local_k)
+        compact_rows = min(128, block)
         dcp_global_topk_kernel[(rows,)](
-            gathered_metadata,
+            packed_metadata,
             ids,
             C=c,
             num_query_rows=rows,
             LOCAL_K=local_k,
             K=k,
-            BLOCK=triton.next_power_of_2(c * local_k),
-            num_warps=8,
+            BLOCK=block,
+            BLOCK_K=triton.next_power_of_2(k),
+            COMPACT_ROWS=compact_rows,
+            COMPACT_COLS=block // compact_rows,
+            num_warps=16 if block >= 8192 else 8,
         )
     return ids
 

@@ -24,7 +24,9 @@ def hygon_native_linear(
     return torch.matmul(x, w)
 
 
-@QuantizationRegistry.register_linear(None, when=lambda _: is_hygon(), priority=1)
+@QuantizationRegistry.register_linear(
+    None, when=lambda weight_kwargs, act_kwargs: is_hygon(), priority=1
+)
 class InXOutLinear(NativeLayoutMixin, NormalLinear):
     def init_native_layout(self):
         super().init_native_layout()

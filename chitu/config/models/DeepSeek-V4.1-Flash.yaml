@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+defaults:
+  - DeepSeek-V4-Flash
+  - override weight_act_quant: ds-blockfp8_32_ue8m0_scale_mxfp4
+  - _self_
+
+name: DeepSeek-V4.1-Flash
+type: deepseek-v4.1
+source: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"
+
+dim: 5120
+moe_inter_dim: 2304
+n_layers: 40
+n_routed_experts: 384
+n_hash_layers: 0
+q_lora_rank: 1280
+index_n_heads: 32
+norm_eps: 1.0e-20
+
+# Each source publishes its cache or selection until the next source.
+compress_ratios: [
+  0, 0, 2, 2, 2, 2, 2, 2, 2, 2,
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  0, 0, 0, # DSpark stages
+]
+kv_source_layers: [2, 8, 14, 20]
+index_source_layers: [2, 8, 14, 20, 24, 28, 32, 36]
+candidate_source_layer: 20
+candidate_topk_blocks: 2048
+candidate_block_size: 8
+
+engram_layer_ids: [1, 14]
+engram_num_embeddings: [384006168, 384016682]
+engram_max_ngram_size: 4
+engram_vocab_size: 16000000
+engram_n_heads: 8
+engram_head_dim: 256
+engram_pad_id: 2
+engram_compressed_vocab_size: 99092
+
+# One speculative step runs these stages together on the full noise block.
+dspark_n_layers: 3
+dspark_block_size: 5
+dspark_noise_token_id: 128799
+dspark_target_layer_ids: [37, 38, 39]
+dspark_markov_rank: 256
+dspark_n_routed_experts: 128
+dspark_n_activated_experts: 3

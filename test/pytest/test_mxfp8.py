@@ -13,8 +13,7 @@ from chitu.testing import assert_close
 
 from chitu.optdep import triton
 
-BLOCK_SIZE = 32
-SCALE_BLOCK_SHAPE = [1, 32]
+BLOCK_SIZE = 32  # the act/weight K-axis scale block size
 
 
 def init_mxfp8_weight(out_features, in_features):
@@ -60,7 +59,7 @@ def test_mxfp8_weight_only_dequant_is_close_to_ref(
         lambda: blockfp8_weight_dequant(
             weight,
             scale,
-            scale_block_shape=SCALE_BLOCK_SHAPE,
+            scale_block_shape=[1, BLOCK_SIZE],
             impl="triton_emulated",
         ),
         out_features=out_features,
@@ -93,7 +92,7 @@ def test_mxfp8_weight_only_gemm_is_close_to_dequantized_gemm(
             x,
             weight,
             scale,
-            scale_block_shape=SCALE_BLOCK_SHAPE,
+            scale_block_shape=[1, BLOCK_SIZE],
         ),
         bs=bs,
         out_features=out_features,
@@ -104,6 +103,7 @@ def test_mxfp8_weight_only_gemm_is_close_to_dequantized_gemm(
     assert_close(output, output_ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("act_round_scale_to_pow2", [False, True])
 @pytest.mark.parametrize("bs", [0, 1, 64])
 @pytest.mark.parametrize("out_features,in_features", [(128, 256), (256, 256)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -113,13 +113,15 @@ def test_mxfp8_weight_only_gemm_is_close_to_dequantized_gemm(
     reason="This test requires the GPU to have native FP8 support",
 )
 def test_mxfp8_gemm_is_close_to_dequantized_gemm(
-    bs, out_features, in_features, dtype, record_benchmark
+    bs, out_features, in_features, dtype, act_round_scale_to_pow2, record_benchmark
 ):
     torch.set_default_dtype(dtype)
     x = torch.randn(bs, in_features, dtype=dtype, device="cuda")
     weight, scale = init_mxfp8_weight(out_features, in_features)
     x_fp8, x_scale = blockfp8_act_quant(
-        x, scale_block_shape=SCALE_BLOCK_SHAPE, round_scale_to_pow2=False
+        x,
+        scale_block_size=BLOCK_SIZE,
+        round_scale_to_pow2=act_round_scale_to_pow2,
     )
 
     output = record_benchmark.run(
@@ -129,7 +131,7 @@ def test_mxfp8_gemm_is_close_to_dequantized_gemm(
             weight,
             scale,
             round_scale_to_pow2=True,
-            scale_block_shape=SCALE_BLOCK_SHAPE,
+            scale_block_shape=[1, BLOCK_SIZE],
         ),
         bs=bs,
         out_features=out_features,

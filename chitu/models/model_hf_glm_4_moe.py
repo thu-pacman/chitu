@@ -33,7 +33,7 @@ from chitu.models.registry import ModelType, register_model
 from chitu.global_vars import get_global_args
 from chitu.quantization import (
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     QuantizedMoeExpertsBase,
 )
 from chitu.muxi_utils import (
@@ -465,7 +465,7 @@ class TransformerHFGlm4Moe(TransformerQwen2VL):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
@@ -478,11 +478,11 @@ class TransformerHFGlm4Moe(TransformerQwen2VL):
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."

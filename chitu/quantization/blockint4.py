@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import functools
 from logging import getLogger
@@ -36,6 +36,7 @@ from chitu.native_layout import (
     BlockInt4MarlinScale,
 )
 from chitu.quantization.gptqmodel import marlin_make_empty_g_idx
+from chitu.quant_kwargs import WEIGHT_KWARGS, resolve_quant_defaults
 
 from chitu.optdep import chitu_backend, triton
 
@@ -59,13 +60,12 @@ UINT4B8_TYPE_ID = 1125899907892224
 logger = getLogger(__name__)
 
 
+@resolve_quant_defaults(WEIGHT_KWARGS["blockint4"])
 class BlockInt4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmerged):
     """blockint4 MoE experts with separated gate and up projections."""
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -73,9 +73,8 @@ class BlockInt4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnme
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # Parameters specific to this quantization
-        group_size: int = 128,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -85,7 +84,10 @@ class BlockInt4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnme
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+        group_size = self.weight_kwargs["group_size"]
         self.quant_group_size = group_size
 
         self.gate_proj_qweight = nn.Parameter(
@@ -145,13 +147,12 @@ class BlockInt4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnme
         )
 
 
+@resolve_quant_defaults(WEIGHT_KWARGS["blockint4"])
 class BlockInt4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     """blockint4 MoE experts with merged gate and up projection."""
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -159,9 +160,8 @@ class BlockInt4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # Parameters specific to this quantization
-        group_size: int = 128,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -171,7 +171,10 @@ class BlockInt4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+        group_size = self.weight_kwargs["group_size"]
         self.quant_group_size = group_size
 
         self.gate_up_proj_qweight = nn.Parameter(
@@ -296,7 +299,7 @@ class BlockInt4TritonMixin(BlockInt4ExpertBlockDispatchMixin):
     "blockint4",
     None,
     merge_gate_up=False,
-    when=lambda _: bool(triton),
+    when=lambda weight_kwargs, act_kwargs: bool(triton),
     priority=0,
 )
 class TritonBlockInt4MoeExpertsUnmerged(
@@ -377,7 +380,7 @@ class TritonBlockInt4MoeExpertsUnmerged(
     "blockint4",
     None,
     merge_gate_up=True,
-    when=lambda _: bool(triton),
+    when=lambda weight_kwargs, act_kwargs: bool(triton),
     priority=0,
 )
 class TritonBlockInt4MoeExpertsMerged(
@@ -600,7 +603,7 @@ class BlockInt4MarlinMixin(BlockInt4ExpertBlockDispatchMixin):
     "blockint4",
     None,
     merge_gate_up=False,
-    when=lambda _: has_marlin and has_marlin_moe,
+    when=lambda weight_kwargs, act_kwargs: has_marlin and has_marlin_moe,
     priority=1,
 )
 class MarlinBlockInt4MoeExpertsUnmerged(
@@ -713,7 +716,7 @@ class MarlinBlockInt4MoeExpertsUnmerged(
     "blockint4",
     None,
     merge_gate_up=True,
-    when=lambda _: has_marlin and has_marlin_moe,
+    when=lambda weight_kwargs, act_kwargs: has_marlin and has_marlin_moe,
     priority=1,
 )
 class MarlinBlockInt4MoeExpertsMerged(
@@ -796,7 +799,11 @@ class MarlinBlockInt4MoeExpertsMerged(
 
 
 @QuantizationRegistry.register_moe_experts(
-    "blockint4", None, merge_gate_up=True, when=lambda _: bool(aiter), priority=1
+    "blockint4",
+    None,
+    merge_gate_up=True,
+    when=lambda weight_kwargs, act_kwargs: bool(aiter),
+    priority=1,
 )
 class AiterBlockInt4MoeExpertsMerged(BlockInt4MoeExpertsMergedBase):
     """aiter blockint4 MoE consumes merged gate/up weights repacked to uint8 pack2."""

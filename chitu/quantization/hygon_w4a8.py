@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import functools
 import torch
@@ -22,13 +23,14 @@ if lmslim:
 
 
 @QuantizationRegistry.register_moe_experts(
-    "hygon_w4a8", "hygon_w4a8", merge_gate_up=True, when=lambda _: bool(lmslim)
+    "hygon_w4a8",
+    "hygon_w4a8",
+    merge_gate_up=True,
+    when=lambda weight_kwargs, act_kwargs: bool(lmslim),
 )
 class HygonW4A8MoeExpertsMerged(QuantizedMoeExpertsMerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -36,6 +38,9 @@ class HygonW4A8MoeExpertsMerged(QuantizedMoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -45,6 +50,8 @@ class HygonW4A8MoeExpertsMerged(QuantizedMoeExpertsMerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
         # gate_up_proj_weight shape: (group_size, moe_inter_dim * 2, dim)

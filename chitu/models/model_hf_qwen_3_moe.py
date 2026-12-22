@@ -17,7 +17,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.distributed.parallel_state import get_etp_size
 from chitu.distributed.partition import compute_expert_dist_in_ep
@@ -71,7 +71,8 @@ def Qwen3MoeExperts(
     experts_start_idx: int,
     experts_end_idx: int,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     *,
     checkpoint_prefix: str | CheckpointPrefix,
 ):
@@ -93,7 +94,8 @@ def Qwen3MoeExperts(
         base_moe_experts_class = (
             QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
                 merge_gate_up=merge_gate_up,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=gate_up_quant_prefix,
             )
         )
@@ -116,7 +118,8 @@ class ParallelMoeBlockQwen3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -126,17 +129,19 @@ class ParallelMoeBlockQwen3(ParallelMoeBlock):
         if moe_impl is None:
             moe_impl = get_moe_impl()
 
-        quant_kwargs = dict(quant_kwargs)
-        quant_kwargs.setdefault(("blockfp4", "blockfp4"), {})
-        quant_kwargs.setdefault(("blockfp4_merged", "blockfp4"), {})
+        weight_quant_kwargs = dict(weight_quant_kwargs)
+        weight_quant_kwargs.setdefault(("blockfp4", "blockfp4"), {})
+        weight_quant_kwargs.setdefault(("blockfp4_merged", "blockfp4"), {})
         if hasattr(args, "no_input_scale"):
-            quant_kwargs[("blockfp4", "blockfp4")][
+            weight_quant_kwargs[("blockfp4", "blockfp4")][
                 "no_input_scale"
             ] = args.no_input_scale
-            quant_kwargs[("blockfp4_merged", "blockfp4")][
+            weight_quant_kwargs[("blockfp4_merged", "blockfp4")][
                 "no_input_scale"
             ] = args.no_input_scale
-        quant_kwargs[("blockfp4_merged", "blockfp4")]["merged_global_scale"] = True
+        weight_quant_kwargs[("blockfp4_merged", "blockfp4")][
+            "merged_global_scale"
+        ] = True
 
         if isinstance(moe_impl, MoEImplEP):
             num_local_slots = moe_impl.load_balancer[layer_id].get_num_local_slots()
@@ -153,7 +158,7 @@ class ParallelMoeBlockQwen3(ParallelMoeBlock):
                 experts_start_idx,
                 experts_end_idx,
                 base_moe_experts_class,
-                quant_kwargs,
+                weight_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix / "experts",
             ),
             non_fused_shared_experts=None,
@@ -253,7 +258,7 @@ class TransformerHFQwen3Moe(TransformerHFLlama):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
@@ -266,11 +271,11 @@ class TransformerHFQwen3Moe(TransformerHFLlama):
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."

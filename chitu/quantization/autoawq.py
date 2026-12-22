@@ -2,9 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
+
 import torch
 
 from chitu.lazy import eval_lazy
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.base import QuantizedLinearBase
 
@@ -32,6 +35,7 @@ def _patch_transformers_activations_for_awq() -> None:
 
 
 @QuantizationRegistry.register_linear("autoawq", None)
+@resolve_quant_defaults(WEIGHT_KWARGS["autoawq"])
 class AutoAWQLinear(QuantizedLinearBase):
     """
     Auto awq 4-bit linear layer.
@@ -39,21 +43,25 @@ class AutoAWQLinear(QuantizedLinearBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
-        ############################################
-        # No parameters specific to this quantization
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
         _patch_transformers_activations_for_awq()
         from awq.modules.linear import WQLinear_GEMM
 
         wqlinear = WQLinear_GEMM(
-            w_bit=4,
-            group_size=128,
+            w_bit=self.weight_kwargs["w_bit"],
+            group_size=self.weight_kwargs["group_size"],
             in_features=in_features,
             out_features=out_features,
             bias=has_bias,

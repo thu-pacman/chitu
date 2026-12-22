@@ -1640,6 +1640,7 @@ class FlashMLABackend(TritonAttnBackend):
                     kv_cache.block_table,
                     seq_len_delta.new.position_ids_tensor_device,
                     seq_len_delta.new.seq_ids_tensor_device,
+                    use_i64_offsets=kv_cache.use_i64_offsets,
                 )
                 return ragged.to(torch.bfloat16) if self.use_e5m2_cache else ragged
             return kv_cache.kv["kv_lora_k_pe"]
@@ -1983,6 +1984,7 @@ class FlashMLABackend(TritonAttnBackend):
                     topk_indices,
                     NUM_TOPK_TOKENS=topk_indices.size(-1),
                     PAGE_SIZE=page_size,
+                    use_i64_offsets=kv_cache.use_i64_offsets,
                 )
             else:
                 # Legacy split cache fallback

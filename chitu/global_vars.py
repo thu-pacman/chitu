@@ -24,6 +24,7 @@ from chitu.device_type import has_native_fp8
 from chitu.schemas.check import check_config_types
 from chitu.schemas.serve_config import ServeConfig, StaticConfig
 from chitu.schemas.utils import ModelConfigResolver
+from chitu.quant_kwargs import validate_quant_kwargs
 
 logger = getLogger(__name__)
 
@@ -72,6 +73,32 @@ def expand_layers(spec):
     return sorted(layers)
 
 
+# The complete field sets of the quantization config structures. A field outside
+# a set is a misconfiguration - a field name from an incompatible config revision,
+# or a typo - and would otherwise be silently ignored, leaving the rule to run with
+# defaults or not at all.
+_QUANT_CONFIG_ENTRY_FIELDS = frozenset({"model", "rules"})
+# `regex` matches checkpoint prefixes; `weight_type`/`weight_kwargs` and
+# `act_type`/`act_kwargs` select the runtime quantizations; `layers` narrows a rule
+# to layers; `from_weight_type`/`from_kwargs` describe an on-load conversion's
+# source weight format; `backend` overrides the compute backend.
+_WEIGHT_ACT_QUANT_RULE_FIELDS = frozenset(
+    {
+        "regex",
+        "weight_type",
+        "weight_kwargs",
+        "act_type",
+        "act_kwargs",
+        "layers",
+        "from_weight_type",
+        "from_kwargs",
+        "backend",
+    }
+)
+# `regex` matches cache-slot names; `type` is the KV-cache quantization.
+_KV_QUANT_RULE_FIELDS = frozenset({"regex", "type"})
+
+
 def set_quant_variables(global_args=None):
     """
     Resolve the weight/activation quantization and the KV-cache quantization selected for the
@@ -85,12 +112,18 @@ def set_quant_variables(global_args=None):
     Every rule carries its own types; there is no entry-level default and no inheritance
     between rules. In a `weight_act_quant` rule, `weight_type` is the weight quantization
     format and `act_type` the activation quantization scheme; either is null/omitted when
-    that side is unquantized. KV-cache rules must explicitly set `type`.
+    that side is unquantized. `weight_kwargs` carries the weight format's parameters, and
+    `act_kwargs` declares the variant of the act scheme; both are validated against the
+    kwargs spec in `chitu.quant_kwargs`. KV-cache rules must explicitly set `type`.
+
+    The selected entry of either option, and every rule in it, is validated against its
+    complete field set: an unknown field would otherwise be silently ignored, leaving the
+    rule to run with defaults or not at all. Beyond that, the KV-cache rules are used as
+    written, with only the presence of their `type` validated.
 
     On return, `models.weight_act_quant` is `{rules}` and `models.kv_quant` is `{rules}`.
     The weight/activation rules are normalized: every rule carries `weight_type`,
-    `act_type` and an expanded `layers`. The KV-cache rules are used as written, with
-    only the presence of their `type` validated.
+    `act_type`, `weight_kwargs`, `act_kwargs` and an expanded `layers`.
     """
     if global_args is None:
         return
@@ -118,10 +151,22 @@ def set_quant_variables(global_args=None):
         OmegaConf.set_struct(models, True)
 
     def _normalize_weight_act_rule(rule):
-        """Fill absent `weight_type`/`act_type` with null, and expand `layers` if present."""
+        """Fill absent type/kwargs fields, and expand `layers` if present."""
+        unknown_fields = set(rule.keys()) - _WEIGHT_ACT_QUANT_RULE_FIELDS
+        if unknown_fields:
+            raise ValueError(
+                f"Unknown field(s) {sorted(unknown_fields)} in a "
+                f"`models.weight_act_quant` rule (regex: {rule.get('regex')!r}); "
+                f"the rule fields are {sorted(_WEIGHT_ACT_QUANT_RULE_FIELDS)}."
+            )
         OmegaConf.set_struct(rule, False)
         rule.weight_type = rule.get("weight_type", None)
         rule.act_type = rule.get("act_type", None)
+        rule.weight_kwargs = rule.get("weight_kwargs", {})
+        rule.act_kwargs = rule.get("act_kwargs", {})
+        validate_quant_kwargs(
+            rule.weight_type, rule.weight_kwargs, rule.act_type, rule.act_kwargs
+        )
         if "layers" in rule:
             rule.layers = expand_layers(rule.get("layers", []))
         OmegaConf.set_struct(rule, True)
@@ -147,6 +192,15 @@ def set_quant_variables(global_args=None):
                 f"{[e.get('model', '') for e in entries]}"
             )
 
+        unknown_fields = set(entry.keys()) - _QUANT_CONFIG_ENTRY_FIELDS
+        if unknown_fields:
+            raise ValueError(
+                f"Unknown field(s) {sorted(unknown_fields)} in the "
+                f"`models.{option_name}` entry selected for model name "
+                f"{model_name!r}; the entry fields are "
+                f"{sorted(_QUANT_CONFIG_ENTRY_FIELDS)}."
+            )
+
         return list(entry.get("rules", []))
 
     _check_is_list("weight_act_quant")
@@ -169,6 +223,14 @@ def set_quant_variables(global_args=None):
         _replace_option("kv_quant", {"rules": []})
     else:
         kv_rules = _rules_for_model("kv_quant")
+        for rule in kv_rules:
+            unknown_fields = set(rule.keys()) - _KV_QUANT_RULE_FIELDS
+            if unknown_fields:
+                raise ValueError(
+                    f"Unknown field(s) {sorted(unknown_fields)} in a "
+                    f"`models.kv_quant` rule (regex: {rule.get('regex')!r}); "
+                    f"the rule fields are {sorted(_KV_QUANT_RULE_FIELDS)}."
+                )
         if any(rule.get("type", None) is None for rule in kv_rules):
             raise ValueError(
                 f"Rules in `models.kv_quant` must explicitly set `type`: {kv_rules}"

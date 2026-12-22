@@ -33,12 +33,14 @@ def get_local_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
             QuantizationRegistry.get_quantized_linear_class_from_global_args(
-                quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+                weight_quant_kwargs=weight_quant_kwargs,
+                checkpoint_prefix=checkpoint_prefix,
             )
         )
     return base_linear_class
@@ -51,7 +53,8 @@ def LocalLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for Linear layers running on a single device.
@@ -62,13 +65,16 @@ def LocalLinear(
         has_bias: If set to True, the layer will have a bias.
         base_linear_class: The base linear class to use. Defaults to be determined by the global
             quantization method.
-        quant_kwargs: Nested mapping for additional arguments for specific
+        weight_quant_kwargs: Nested mapping of weight-format arguments for specific
             quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+        act_quant_kwargs: Nested mapping of act-scheme arguments, same shape as
+            `weight_quant_kwargs`
     """
 
     return get_local_linear_class(
         base_linear_class,
-        quant_kwargs=quant_kwargs,
+        weight_quant_kwargs=weight_quant_kwargs,
+        act_quant_kwargs=act_quant_kwargs,
         checkpoint_prefix=checkpoint_prefix,
     )(
         in_features=in_features,
@@ -81,12 +87,14 @@ def get_column_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
             QuantizationRegistry.get_quantized_linear_class_from_global_args(
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix,
             )
         )
@@ -111,7 +119,8 @@ def ColumnParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the ColumnParallelLinear class family.
@@ -122,14 +131,17 @@ def ColumnParallelLinear(
     Additional arguments:
         base_linear_class: The base linear class to use. Defaults to be determined by the global
             quantization method.
-        quant_kwargs: Nested mapping for additional arguments for specific
+        weight_quant_kwargs: Nested mapping of weight-format arguments for specific
             quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+        act_quant_kwargs: Nested mapping of act-scheme arguments, same shape as
+            `weight_quant_kwargs`
         checkpoint_prefix: Used to match whether quantization is required
     """
 
     return get_column_parallel_linear_class(
         base_linear_class,
-        quant_kwargs=quant_kwargs,
+        weight_quant_kwargs=weight_quant_kwargs,
+        act_quant_kwargs=act_quant_kwargs,
         checkpoint_prefix=checkpoint_prefix,
     )(
         in_features=in_features,
@@ -144,12 +156,14 @@ def get_row_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
             QuantizationRegistry.get_quantized_linear_class_from_global_args(
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix,
             )
         )
@@ -175,7 +189,8 @@ def RowParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the RowParallelLinear class family.
@@ -185,14 +200,17 @@ def RowParallelLinear(
     Additional arguments:
         base_linear_class: The base linear class to use. Defaults to be determined by the global
             quantization method.
-        quant_kwargs: Nested mapping for additional arguments for specific
+        weight_quant_kwargs: Nested mapping of weight-format arguments for specific
             quantization methods. E.g., `{"quant_method_x": {"arg1": value1, ...}}`
+        act_quant_kwargs: Nested mapping of act-scheme arguments, same shape as
+            `weight_quant_kwargs`
         checkpoint_prefix: Used to match whether quantization is required
     """
 
     return get_row_parallel_linear_class(
         base_linear_class,
-        quant_kwargs=quant_kwargs,
+        weight_quant_kwargs=weight_quant_kwargs,
+        act_quant_kwargs=act_quant_kwargs,
         checkpoint_prefix=checkpoint_prefix,
     )(
         in_features=in_features,
@@ -324,12 +342,14 @@ def get_lm_head_column_parallel_linear_class(
     base_linear_class: Optional[type] = None,
     *,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if base_linear_class is None:
         base_linear_class = (
             QuantizationRegistry.get_quantized_linear_class_from_global_args(
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix,
             )
         )
@@ -351,12 +371,14 @@ def LmHeadColumnParallelLinear(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_linear_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """Factory function for LmHeadColumnParallelLinear, analogous to ColumnParallelLinear."""
     return get_lm_head_column_parallel_linear_class(
         base_linear_class,
-        quant_kwargs=quant_kwargs,
+        weight_quant_kwargs=weight_quant_kwargs,
+        act_quant_kwargs=act_quant_kwargs,
         checkpoint_prefix=checkpoint_prefix,
     )(
         in_features=in_features,

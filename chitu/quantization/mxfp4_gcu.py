@@ -15,7 +15,10 @@ from chitu.quantization.registry import QuantizationRegistry
 
 
 @QuantizationRegistry.register_moe_experts(
-    "mxfp4", None, merge_gate_up=False, when=lambda _: is_enflame()
+    "mxfp4",
+    None,
+    merge_gate_up=False,
+    when=lambda weight_kwargs, act_kwargs: is_enflame(),
 )
 class Mxfp4MoeExpertsUnmergedGCU(MXFP4MoeExpertsUnmergedBase):
     """MXFP4 routed experts (unmerged gate/up) on Enflame GCU."""

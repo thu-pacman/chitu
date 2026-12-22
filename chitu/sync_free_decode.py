@@ -296,11 +296,8 @@ class SyncFreeDecodeMixin:
         if Backend.model.moe_impl is not None:
             Backend.model.moe_impl.prepare(TaskType.Decode, len(tasks.output_task_ids))
 
-        # 与基类一样：draft 只借用第 0 页，先把接受列的隐藏态复制过去当链的起点
-        # （`is_draft` 选的是读哪一处、写哪一处，不是「是不是 draft 模型」）。
-        Backend.model.update_mtp_hidden_states(
-            Backend.model.read_mtp_hidden_states(is_draft=False), is_draft=True
-        )
+        assert Backend.model is not None
+        Backend.model.prepare_draft_hidden_states(tasks)
         if self.is_sample_rank:
             # The drafts are drawn from p' on the sample rank (in-graph when the draft
             # is captured) and the verify consumes the same p' out of the step's

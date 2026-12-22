@@ -2084,9 +2084,8 @@ class Executor:
         last_tokens = create_tensor(last_tokens, device=self.device, dtype=torch.int64)
 
         with step_timer("draft.mtp_hidden_states"):
-            Backend.model.update_mtp_hidden_states(
-                Backend.model.read_mtp_hidden_states(is_draft=False), is_draft=True
-            )
+            assert Backend.model is not None
+            Backend.model.prepare_draft_hidden_states(tasks)
         if self.is_sample_rank:
             # Draft proposal params (temperature/top-k/top-p/greedy mask) must be
             # refreshed per decode step from the CURRENT batch: sample_draft_tokens

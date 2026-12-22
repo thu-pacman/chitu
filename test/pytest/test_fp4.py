@@ -111,9 +111,7 @@ def test_fp4_raise_to_fp8_gemm_is_close_to_dequanted_gemm(dim, record_benchmark)
     a = torch.randn(dim, dim, dtype=default_dtype, device="cuda")
     b, b_s, b_s_2 = init_weight_and_scales(dim, block_size)
 
-    a_fp8, a_s = blockfp8_act_quant(
-        a, scale_block_shape=[act_block_size, act_block_size]
-    )
+    a_fp8, a_s = blockfp8_act_quant(a, scale_block_size=act_block_size)
 
     # Dequant from `a_fp8` and `a_s` instead of directly using `a` in dequanted implementation,
     # so the numerical difference is controlled inside the kernels
@@ -130,10 +128,34 @@ def test_fp4_raise_to_fp8_gemm_is_close_to_dequanted_gemm(dim, record_benchmark)
 
     y = record_benchmark.run(
         lambda: fp4_raise_to_fp8_blockfp4_gemm(
-            a_fp8, a_s, preprocessed_b, b_s, b_s_2, act_block_size=act_block_size
+            a_fp8, a_s, preprocessed_b, b_s, b_s_2, scale_block_size=act_block_size
         ),
         dim=dim,
         impl="fp4_fp8_gemm",
     )
 
     assert_close(std_y, y, cos_sim_tol=0.001)
+
+
+def test_mxfp4_fused_experts_backends_require_local_expert_ids():
+    # The flashinfer/metax/blackwell backends index the local expert weights
+    # directly, so their wrappers require EP-local expert IDs. Global IDs (e.g.
+    # what the allgather dispatcher delivers) must be converted first; the
+    # Triton wrapper converts them itself via `experts_start_idx`. The guard
+    # fires before any backend call, so no backend is needed here.
+    from chitu.moe.batched_routed_activation import IndexedBatchedRoutedActivation
+    from chitu.quantization.mxfp4 import (
+        _run_blackwell_impl,
+        _run_flashinfer_impl,
+        _run_metax_impl,
+    )
+
+    global_ids = IndexedBatchedRoutedActivation(
+        activation=torch.empty(4, 8, dtype=torch.bfloat16),
+        token_to_expert_indices=torch.zeros(4, dtype=torch.int32),
+        expected_n_tokens_per_expert=1,
+        expert_ids_are_local=False,
+    )
+    for impl in (_run_flashinfer_impl, _run_metax_impl, _run_blackwell_impl):
+        with pytest.raises(AssertionError):
+            impl(global_ids, None, None)

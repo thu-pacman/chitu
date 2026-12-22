@@ -889,7 +889,10 @@ class PagedKVCache(KVCacheBase):
         self.use_i64_offsets = self.needs_i64_kv_offsets()
 
     def needs_i64_kv_offsets(self) -> bool:
-        for _, t in self.paged_kv_cache.items():
+        # A PP stage can share the block table without owning any layers in this group.
+        if self.num_layers == 0:
+            return False
+        for t in self.paged_kv_cache.values():
             kv = t[0].view(
                 t.shape[1], t.shape[2], -1
             )  # (num_blocks, block_size, other_dims_flat)

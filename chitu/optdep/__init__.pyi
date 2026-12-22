@@ -26,7 +26,7 @@ import bitsandbytes
 import boltops.fla.kda as boltops_kda
 import boltops.fla.kda.triton.fused_recurrent as boltops_kda_gate
 import boltops.generic.triton.causal_conv1d as boltops_conv
-import chitu_backend
+import chitu_backend as chitu_backend
 import cinfer_ascendc
 import cpuinfer
 import deep_ep
@@ -61,4 +61,4 @@ import tilelang
 import torch_gcu
 import torch_npu
 import torchada
-import triton
+import triton as triton

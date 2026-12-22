@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import functools
 
@@ -31,7 +31,8 @@ from chitu.optdep import triton
 @QuantizationRegistry.register_linear(
     "fp8_per_channel",
     "fp8_per_token",
-    when=lambda _: bool(triton) and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: bool(triton)
+    and fp8_hw_instructions_allowed(),
 )
 class Fp8PerChannelLinear(QuantizedLinearBase):
     """
@@ -46,8 +47,17 @@ class Fp8PerChannelLinear(QuantizedLinearBase):
         in_features: int,
         out_features: int,
         has_bias: bool = True,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
         self.weight = torch.nn.Parameter(
             torch.zeros(
@@ -107,7 +117,8 @@ def _fp8_per_channel_gemm(
     "fp8_per_channel",
     "fp8_per_token",
     merge_gate_up=True,
-    when=lambda _: bool(triton) and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: bool(triton)
+    and fp8_hw_instructions_allowed(),
 )
 class Fp8PerChannelMoeExpertsMerged(QuantizedMoeExpertsMerged):
     """
@@ -124,6 +135,9 @@ class Fp8PerChannelMoeExpertsMerged(QuantizedMoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -133,6 +147,8 @@ class Fp8PerChannelMoeExpertsMerged(QuantizedMoeExpertsMerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
         self.gate_up_proj_weight = torch.nn.Parameter(

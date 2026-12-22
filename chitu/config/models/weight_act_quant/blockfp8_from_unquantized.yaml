@@ -18,5 +18,7 @@
       # If needed, set `from_kwargs` for detailed source quant arguments
       weight_type : blockfp8  # <- this field sets the target weight quant: quant to run
       act_type    : blockfp8  # <- this field sets the target act quant: quant to run
-      kwargs:  # <- this field sets detailed target quant arguments
+      weight_kwargs:  # <- this field sets detailed target weight quant arguments
+        round_scale_to_pow2: true
+      act_kwargs:  # <- this field sets detailed target act quant arguments
         round_scale_to_pow2: true

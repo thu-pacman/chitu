@@ -19,7 +19,7 @@
       layers: ['3-77']
       weight_type : mxfp4
       act_type    : mxfp4
-      kwargs:
+      weight_kwargs:
         block_size: 32
 
     # Shared experts are partitioned by TP, independently of routed ETP shards.
@@ -28,7 +28,7 @@
       layers: ['3-77']
       weight_type : mxfp4
       act_type    : mxfp4
-      kwargs:
+      weight_kwargs:
         block_size: 32
 
     # Attention (except absorbed kv_b_proj) and dense MLP linears retain the
@@ -36,12 +36,12 @@
     - regex: '([.]self_attn|[.]mlp[.](shared_experts[.])?(gate_proj|gate_up_proj|up_proj|down_proj))'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: true
 
     # Layer-78 routed/MoE fallback. It must remain after both MXFP4 rules.
     - regex: '[.]mlp[.](moe|experts)'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: true

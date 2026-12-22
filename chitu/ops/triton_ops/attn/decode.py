@@ -56,10 +56,15 @@ def _fwd_kernel_stage1(
     logit_cap: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
     split_kv_id = tl.program_id(2)
+    if USE_I64_OFFSET:
+        cur_batch = cur_batch.to(tl.int64)
+        cur_head = cur_head.to(tl.int64)
+        split_kv_id = split_kv_id.to(tl.int64)
 
     cur_kv_head = cur_head // kv_group_num
 
@@ -91,6 +96,8 @@ def _fwd_kernel_stage1(
                 mask=offs_n < split_kv_end,
                 other=0,
             )
+            if USE_I64_OFFSET:
+                kv_page_number = kv_page_number.to(tl.int64)
             kv_loc = kv_page_number * PAGE_SIZE + offs_n % PAGE_SIZE
             offs_buf_k = (
                 kv_loc[:, None] * stride_buf_kbs
@@ -167,6 +174,7 @@ def _decode_att_m_fwd(
     sm_scale,
     page_size,
     logit_cap,
+    use_i64_offsets: bool = False,
 ):
     BLOCK = 64
     NUM_KV_SPLITS = num_kv_splits
@@ -212,6 +220,7 @@ def _decode_att_m_fwd(
         num_stages=2,
         Lk=Lk,
         Lv=Lv,
+        USE_I64_OFFSET=use_i64_offsets,  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -269,7 +278,9 @@ if os.environ.get("CHITU_TRITON_FIXED_CONFIG", "0") == "1" or (
 
 
 @autotune_compat(
-    configs=_fwd_grouped_kernel_stage1_configs, key=["batch"], cache_results=True
+    configs=_fwd_grouped_kernel_stage1_configs,
+    key=["batch", "USE_I64_OFFSET"],
+    cache_results=True,
 )
 @triton.jit
 def _fwd_grouped_kernel_stage1(
@@ -291,6 +302,7 @@ def _fwd_grouped_kernel_stage1(
     stride_mid_oh,
     stride_mid_os,
     batch: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
     kv_group_num: tl.constexpr,
     q_head_num: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
@@ -306,8 +318,12 @@ def _fwd_grouped_kernel_stage1(
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
-    cur_kv_head = cur_head_id // tl.cdiv(kv_group_num, BLOCK_H)
     split_kv_id = tl.program_id(2)
+    if USE_I64_OFFSET:
+        cur_batch = cur_batch.to(tl.int64)
+        cur_head_id = cur_head_id.to(tl.int64)
+        split_kv_id = split_kv_id.to(tl.int64)
+    cur_kv_head = cur_head_id // tl.cdiv(kv_group_num, BLOCK_H)
 
     VALID_BLOCK_H: tl.constexpr = BLOCK_H if kv_group_num > BLOCK_H else kv_group_num
     cur_head = cur_head_id * VALID_BLOCK_H + tl.arange(0, BLOCK_H)
@@ -352,6 +368,8 @@ def _fwd_grouped_kernel_stage1(
                 mask=offs_n < split_kv_end,
                 other=0,
             )
+            if USE_I64_OFFSET:
+                kv_page_number = kv_page_number.to(tl.int64)
             kv_loc = kv_page_number * PAGE_SIZE + offs_n % PAGE_SIZE
             offs_buf_k = (
                 kv_loc[None, :] * stride_buf_kbs
@@ -443,6 +461,7 @@ def _decode_grouped_att_m_fwd(
     sm_scale,
     page_size,
     logit_cap,
+    use_i64_offsets: bool = False,
 ):
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
@@ -500,6 +519,7 @@ def _decode_grouped_att_m_fwd(
         logit_cap=logit_cap,
         Lk=Lk,
         Lv=Lv,
+        USE_I64_OFFSET=use_i64_offsets,
         **extra_kargs,
     )
 
@@ -604,6 +624,7 @@ def decode_attention_fwd_normal(
     sm_scale,
     page_size,
     logit_cap=0.0,
+    use_i64_offsets: bool = False,
 ):
     _decode_att_m_fwd(
         q,
@@ -616,6 +637,7 @@ def decode_attention_fwd_normal(
         sm_scale,
         page_size,
         logit_cap,
+        use_i64_offsets=use_i64_offsets,
     )
     _decode_softmax_reducev_fwd(attn_logits, q, o, v_buffer, b_seq_len, num_kv_splits)
 
@@ -632,6 +654,7 @@ def decode_attention_fwd_grouped(
     sm_scale,
     page_size,
     logit_cap=0.0,
+    use_i64_offsets: bool = False,
 ):
     _decode_grouped_att_m_fwd(
         q,
@@ -644,6 +667,7 @@ def decode_attention_fwd_grouped(
         sm_scale,
         page_size,
         logit_cap,
+        use_i64_offsets=use_i64_offsets,
     )
     _decode_softmax_reducev_fwd(attn_logits, q, o, v_buffer, b_seq_len, num_kv_splits)
 
@@ -660,6 +684,7 @@ def decode_paged_kv_triton(
     sm_scale,
     page_size=1,
     logit_cap=0.0,
+    use_i64_offsets: bool = False,
 ):
     assert num_kv_splits == attn_logits.shape[2]
     kv_group_num = q.shape[1] // v_buffer.shape[-2]
@@ -678,6 +703,7 @@ def decode_paged_kv_triton(
             sm_scale,
             page_size,
             logit_cap,
+            use_i64_offsets=use_i64_offsets,
         )
     else:
         # GQA/MQA/MLA
@@ -693,6 +719,7 @@ def decode_paged_kv_triton(
             sm_scale,
             page_size,
             logit_cap,
+            use_i64_offsets=use_i64_offsets,
         )
 
 
@@ -709,7 +736,7 @@ triton_skew_decode_configs = [
 
 @autotune_compat(
     configs=triton_skew_decode_configs,
-    key=["batch_size", "num_heads_q", "head_dim"],
+    key=["batch_size", "num_heads_q", "head_dim", "USE_I64_OFFSET"],
     cache_results=True,
 )
 @triton.jit
@@ -748,6 +775,7 @@ def triton_skew_decode_kernel(
     num_heads_q: tl.constexpr,
     head_dim: tl.constexpr,
     group_size: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
 ):
@@ -758,6 +786,10 @@ def triton_skew_decode_kernel(
     h = pid_bh % num_heads_q
 
     t_range = pid_t * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    if USE_I64_OFFSET:
+        b = b.to(tl.int64)
+        h = h.to(tl.int64)
+        t_range = t_range.to(tl.int64)
 
     mask_t = t_range < seq_len_q
 
@@ -780,6 +812,8 @@ def triton_skew_decode_kernel(
 
     for i in range(0, seq_len_kv, BLOCK_SIZE_N):
         s_range = i + tl.arange(0, BLOCK_SIZE_N)
+        if USE_I64_OFFSET:
+            s_range = s_range.to(tl.int64)
         mask_s = s_range < seq_len_kv
 
         k_offsets = (
@@ -896,6 +930,7 @@ def decode_dense_kv_triton(
     key_leftpad=None,
     softmax_scale=None,
     local_mask=None,
+    use_i64_offsets: bool = False,
 ):
     if causal:
         window_size = (window_size[0], 0)
@@ -953,6 +988,7 @@ def decode_dense_kv_triton(
         q.shape[2],
         q.shape[3],
         group_size,
+        USE_I64_OFFSET=use_i64_offsets,
     )
 
     return o

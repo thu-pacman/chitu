@@ -229,56 +229,45 @@ def test_deepseekv31():
     run_parse(parser, data, "begin--end", std_tools)
 
 
-def test_deepseekv32():
-    parser = "DeepSeekV32ToolParser"
-    data = (
-        "begin-<｜DSML｜function_calls>\n"
-        '<｜DSML｜invoke name="test_type">\n'
-        '<｜DSML｜parameter name="ks" string="true">vs</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ko" string="false">{"kb": true}</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ka" string="false">[1, 2, 3]</｜DSML｜parameter>\n'
-        "</｜DSML｜invoke>\n"
-        '<｜DSML｜invoke name="test_empty">\n</｜DSML｜invoke>\n'
-        "</｜DSML｜function_calls>-end"
+def _string_arg_data(raw: str, prefix="｜DSML｜", calls="tool_calls") -> str:
+    return (
+        f"begin-<{prefix}{calls}>\n"
+        f'<{prefix}invoke name="test_type">\n'
+        f'<{prefix}parameter name="ks" string="true">{raw}</{prefix}parameter>\n'
+        f'<{prefix}parameter name="ko" string="false">{{"kb": true}}</{prefix}parameter>\n'
+        f'<{prefix}parameter name="ka" string="false">[1, 2, 3]</{prefix}parameter>\n'
+        f"</{prefix}invoke>\n"
+        f'<{prefix}invoke name="test_empty">\n</{prefix}invoke>\n'
+        f"</{prefix}{calls}>-end"
     )
+
+
+@pytest.mark.parametrize(
+    "parser,prefix,calls",
+    [
+        ("DeepSeekV32ToolParser", "｜DSML｜", "function_calls"),
+        ("DeepSeekV4ToolParser", "｜DSML｜", "tool_calls"),
+        ("DeepSeekV41ToolParser", "｜DSML｜ ", "calls"),
+    ],
+)
+def test_deepseek_dsml(parser, prefix, calls):
+    data = _string_arg_data("vs", prefix, calls)
     run_match(parser, data, True)
     run_parse(parser, data, "begin--end", std_tools)
 
+    # A raw string must not swallow the parser's closing tag, even when
+    # the tag isn't followed by the newline in the grammar template.
+    premature_end = _string_arg_data(f"vs</{prefix}parameter>more", prefix, calls)
+    run_match(parser, premature_end, False)
 
-def test_deepseekv4():
-    parser = "DeepSeekV4ToolParser"
-    data = (
-        "begin-<｜DSML｜tool_calls>\n"
-        '<｜DSML｜invoke name="test_type">\n'
-        '<｜DSML｜parameter name="ks" string="true">vs</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ko" string="false">{"kb": true}</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ka" string="false">[1, 2, 3]</｜DSML｜parameter>\n'
-        "</｜DSML｜invoke>\n"
-        '<｜DSML｜invoke name="test_empty">\n</｜DSML｜invoke>\n'
-        "</｜DSML｜tool_calls>-end"
-    )
-    run_match(parser, data, True)
-    run_parse(parser, data, "begin--end", std_tools)
-
+    other = "tool_calls" if calls == "function_calls" else "function_calls"
     wrong_block = (
-        "<｜DSML｜function_calls>\n"
-        '<｜DSML｜invoke name="test_empty">\n</｜DSML｜invoke>\n'
-        "</｜DSML｜function_calls>"
+        f"<{prefix}{other}>\n"
+        f'<{prefix}invoke name="test_empty">\n</{prefix}invoke>\n'
+        f"</{prefix}{other}>"
     )
     run_match(parser, wrong_block, False, tool_choice="required")
-
-
-def _string_arg_data(raw: str) -> str:
-    return (
-        "begin-<｜DSML｜tool_calls>\n"
-        '<｜DSML｜invoke name="test_type">\n'
-        f'<｜DSML｜parameter name="ks" string="true">{raw}</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ko" string="false">{"kb": true}</｜DSML｜parameter>\n'
-        '<｜DSML｜parameter name="ka" string="false">[1, 2, 3]</｜DSML｜parameter>\n'
-        "</｜DSML｜invoke>\n"
-        '<｜DSML｜invoke name="test_empty">\n</｜DSML｜invoke>\n'
-        "</｜DSML｜tool_calls>-end"
-    )
+    run_parse(parser, wrong_block, wrong_block, [])
 
 
 def test_deepseekv4_string_arg_value_escaping():

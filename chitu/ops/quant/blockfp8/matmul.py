@@ -10,7 +10,7 @@ from chitu.device_type import is_enflame
 from chitu.optdep import ensure_gcu_c_ops
 from chitu.global_vars import get_global_args
 from chitu.ops.utils import make_op_dispatcher
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
 
 
 from chitu.optdep import triton, torch_npu, cinfer_ascendc, deep_gemm, chitu_backend
@@ -34,7 +34,7 @@ def blockfp8_gemm(
     b_s: torch.Tensor,
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     impl: str = "auto",
 ):
     raise NotImplementedError
@@ -44,12 +44,12 @@ def blockfp8_gemm(
 def _auto_blockfp8_gemm(
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ):
     if is_enflame():
         return "gcu"
     if (
-        scale_block_shape == DEFAULT_SCALE_BLOCK_SHAPE
+        scale_block_shape == BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
         and deep_gemm
         and torch.get_default_dtype() == torch.bfloat16
         and (
@@ -66,12 +66,12 @@ def _auto_blockfp8_gemm(
 def blockfp8_gemm_wants_packed_ue8m0_scale(
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> bool:
     """Mirror the SM100 DeepGEMM selection in `_auto_blockfp8_gemm`."""
     return (
         round_scale_to_pow2
-        and list(scale_block_shape) == list(DEFAULT_SCALE_BLOCK_SHAPE)
+        and list(scale_block_shape) == list(BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE)
         and torch.get_default_dtype() == torch.bfloat16
         and bool(deep_gemm)
         and torch.cuda.is_available()
@@ -87,9 +87,9 @@ def blockfp8_gemm_deep_gemm(
     b_s: torch.Tensor,
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ):
-    if scale_block_shape != DEFAULT_SCALE_BLOCK_SHAPE:
+    if scale_block_shape != BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE:
         raise NotImplementedError("deep_gemm only supports 128x128 blockfp8 scales")
     if torch.cuda.get_device_capability()[0] == 10 and not round_scale_to_pow2:
         raise NotImplementedError(
@@ -131,11 +131,11 @@ def _gcu_blockfp8_gemm(
     b_s: torch.Tensor,
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     """Vendor block-FP8 GEMM over the already-quantized activation + scales."""
     assert not round_scale_to_pow2
-    assert scale_block_shape == DEFAULT_SCALE_BLOCK_SHAPE
+    assert scale_block_shape == BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
     ensure_gcu_c_ops()
     if isinstance(a_s, DeepGemmScale):
         raise NotImplementedError("GCU blockfp8 gemm: unsupported DeepGemmScale a_s")
@@ -168,7 +168,7 @@ def weight_only_blockfp8_gemm(
     weight: torch.Tensor,
     scale: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     impl: str = "auto",
 ):
     """
@@ -215,7 +215,7 @@ def weight_only_blockfp8_gemm_npu(
     weight: torch.Tensor,
     scale: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     if get_global_args().models.name in ["Qwen3-32B-FP8"]:
         # To adapt the operator, treat the dense model as a 1 expert.

@@ -66,7 +66,7 @@ from chitu.quantization import QuantTypes
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.utils import (
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.tensor_parallel import ColumnParallelLinear, LocalLinear, RowParallelLinear
 
@@ -228,6 +228,7 @@ class MiniMaxM3VLIndexer(nn.Module):
             idx_k,
             seq_len_delta.delta_position_ids_tensor_device,
             seq_len_delta.delta_seq_ids_tensor_device,
+            use_i64_offsets=cache_accessor.use_i64_offsets,
         )
 
     @staticmethod
@@ -589,7 +590,8 @@ def MoeExpertsMiniMaxM3(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ) -> QuantizedMoeExpertsBase:
     checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
     gate_up_quant_prefix = _minimax_m3_moe_quant_prefixes(
@@ -604,7 +606,8 @@ def MoeExpertsMiniMaxM3(
         base_moe_experts_class = (
             QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
                 merge_gate_up=merge_gate_up,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=gate_up_quant_prefix,
             )
         )
@@ -647,7 +650,8 @@ class ParallelMoeBlockMiniMaxM3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -695,7 +699,8 @@ class ParallelMoeBlockMiniMaxM3(ParallelMoeBlock):
                 experts_end_idx=experts_end_idx,
                 checkpoint_prefix=checkpoint_prefix,
                 base_moe_experts_class=base_moe_experts_class,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
             ),
             non_fused_shared_experts=non_fused_shared_experts,
             layer_id=layer_id,
@@ -761,12 +766,14 @@ def _append_main_kv_dense(
         k,
         seq_len_delta.delta_position_ids_tensor_device,
         seq_len_delta.delta_seq_ids_tensor_device,
+        use_i64_offsets=cache_accessor.use_i64_offsets,
     )
     append_to_dense_kv_cache(
         cache_accessor.v,
         v,
         seq_len_delta.delta_position_ids_tensor_device,
         seq_len_delta.delta_seq_ids_tensor_device,
+        use_i64_offsets=cache_accessor.use_i64_offsets,
     )
     if seq_len_delta.old.max_len > 0:
         pos = seq_len_delta.new.position_ids_tensor_device
@@ -1241,16 +1248,18 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 name, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 name, self.params.weight_act_quant.rules
             )
             suffix = name.split(".")[-1]
-            if suffix in self._get_1d_out_tensor_names(weight_type, quant_kwargs):
+            if suffix in self._get_1d_out_tensor_names(
+                weight_type, weight_quant_kwargs
+            ):
                 param = param.view([index_n_heads, -1])
                 param = param.repeat_interleave(repeats, dim=0)
                 checkpoint[name] = param.view(-1)
             elif suffix in self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_quant_kwargs
             ):
                 dim = param.shape[1]
                 param = param.view([index_n_heads, -1, dim])
@@ -1351,7 +1360,7 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
@@ -1370,11 +1379,11 @@ class TransformerMiniMaxM3VL(TransformerHFLlama):
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{local_layer_id}.mlp."

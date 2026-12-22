@@ -8,8 +8,8 @@ to the target (runtime) quantization format while the checkpoint is being loaded
 A quant rule with an explicit ``from_weight_type`` field requests the conversion (see
 ``chitu/config/models/weight_act_quant/*.yaml``). Both ends of the conversion are defined
 in config: ``from_weight_type``/``from_kwargs`` describe the source (checkpoint) weight
-quantization and ``weight_type``/``kwargs`` the target (runtime) quantization, with
-omitted kwargs meaning the same defaults as in the quant module constructors. The source
+quantization and ``weight_type``/``weight_kwargs`` the target (runtime) quantization,
+with omitted kwargs meaning the same defaults as in the quant module constructors. The source
 tensors are validated against the claimed config; a property is read from the tensors
 only when no config field expresses it (e.g. the scale storage dtype - blockfp8
 checkpoints store pow2 scales either as plain FP32 values or as UE8M0 exponent bytes).
@@ -33,12 +33,9 @@ from typing import Any, Optional
 import torch
 from omegaconf import ListConfig, OmegaConf
 
-from chitu.blockfp8_shape import (
-    DEFAULT_ROUND_SCALE_TO_POW2,
-    DEFAULT_SCALE_BLOCK_SHAPE,
-    blockfp8_scale_dtype,
-    blockfp8_scale_shape,
-)
+from chitu.quant_kwargs import WEIGHT_KWARGS
+from chitu.blockfp8_shape import blockfp8_scale_dtype, blockfp8_scale_shape
+from chitu.global_vars import get_global_args
 from chitu.ops.quant.blockfp8.convert import (
     blockfp8_weight_dequant,
     blockfp8_weight_quant,
@@ -76,11 +73,6 @@ _SOURCE_SCALE_TENSOR_NAMES: dict[Optional[str], tuple[str, ...]] = {
     "blockfp8": ("scale",),
 }
 
-# The kwargs that define the blockfp8 checkpoint format, for `from_kwargs`/`kwargs`
-# default resolution and equality. Other kwargs of the blockfp8 modules (e.g.
-# `bias_dtype`) are runtime module details, not checkpoint format properties.
-_BLOCKFP8_FORMAT_KWARGS = ("scale_block_shape", "round_scale_to_pow2")
-
 
 def _display_quant_name(quant: Optional[str]) -> str:
     return "none" if quant is None else str(quant)
@@ -95,10 +87,14 @@ def _resolved_blockfp8_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     return {
         "scale_block_shape": list(
-            kwargs.get("scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE)
+            kwargs.get(
+                "scale_block_shape", WEIGHT_KWARGS["blockfp8"]["scale_block_shape"]
+            )
         ),
         "round_scale_to_pow2": bool(
-            kwargs.get("round_scale_to_pow2", DEFAULT_ROUND_SCALE_TO_POW2)
+            kwargs.get(
+                "round_scale_to_pow2", WEIGHT_KWARGS["blockfp8"]["round_scale_to_pow2"]
+            )
         ),
     }
 
@@ -123,17 +119,16 @@ def validate_quant_on_load_rules(rules: list | ListConfig) -> None:
             continue
         source = rule["from_weight_type"]
         target = rule.get("weight_type")
-        if source == "blockfp8":
-            unknown = set(_plain_rule_kwargs(rule, "from_kwargs")) - set(
-                _BLOCKFP8_FORMAT_KWARGS
+        source_kwargs = _plain_rule_kwargs(rule, "from_kwargs")
+        source_spec = WEIGHT_KWARGS.get(source, {})
+        unknown = set(source_kwargs) - set(source_spec)
+        if unknown:
+            raise ValueError(
+                f"Quant rule (regex: {rule.get('regex')}) sets unknown "
+                f"`from_kwargs` keys {sorted(unknown)} for a "
+                f"{_display_quant_name(source)} source; source detail arguments "
+                f"are {sorted(source_spec)}."
             )
-            if unknown:
-                raise ValueError(
-                    f"Quant rule (regex: {rule.get('regex')}) sets unknown "
-                    f"`from_kwargs` keys {sorted(unknown)} for a blockfp8 source; "
-                    f"blockfp8 source detail arguments are "
-                    f"{list(_BLOCKFP8_FORMAT_KWARGS)}."
-                )
         if (source, target) not in _IMPLEMENTED_PAIRS:
             raise NotImplementedError(
                 f"Not implemented to convert from quantization "
@@ -208,7 +203,7 @@ def _decode_ue8m0_scales(scale: torch.Tensor) -> torch.Tensor:
 
 
 def _dequantize_blockfp8_source(
-    group: dict[str, torch.Tensor], source_kwargs: dict[str, Any], key: str
+    group: dict[str, torch.Tensor], source_kwargs: dict[str, Any]
 ) -> torch.Tensor:
     # Called after `_validate_blockfp8_source_group` checked the group against the
     # claimed config.
@@ -247,7 +242,7 @@ def _dequantize_source(
             )
         return weight
     if source == "blockfp8":
-        return _dequantize_blockfp8_source(group, source_kwargs, key)
+        return _dequantize_blockfp8_source(group, source_kwargs)
     raise NotImplementedError(
         f"Not implemented to convert from quantization {_display_quant_name(source)} "
         f"on load"
@@ -346,7 +341,7 @@ def _plain_rule_kwargs(rule, field: str) -> dict[str, Any]:
     kwargs = rule.get(field) or {}
     if OmegaConf.is_config(kwargs):
         # Plain Python containers, not `ListConfig`/`DictConfig`, matching what
-        # `get_quant_kwargs_from_checkpoint_prefix` produces.
+        # `get_weight_quant_kwargs_from_checkpoint_prefix` produces.
         kwargs = OmegaConf.to_container(kwargs, resolve=True)
     return dict(kwargs)
 
@@ -395,7 +390,7 @@ def convert_state_dict_quantization_on_load(
             source,
             source_kwargs,
             target,
-            _plain_rule_kwargs(rule, "kwargs"),
+            _plain_rule_kwargs(rule, "weight_kwargs"),
             key,
         )
         if new_tensors is None:

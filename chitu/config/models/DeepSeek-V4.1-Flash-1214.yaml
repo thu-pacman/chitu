@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+defaults:
+  - DeepSeek-V4.1-Flash
+  - _self_
+
+name: DeepSeek-V4.1-Flash-1214
+source: "https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+chatformat_type: hf
+tool_parser: DeepSeekV41ToolParser
+quantize_wo_a_input: true

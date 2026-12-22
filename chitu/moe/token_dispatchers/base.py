@@ -52,7 +52,7 @@ class MoETokenDispatcher(ABC):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         """
@@ -64,7 +64,10 @@ class MoETokenDispatcher(ABC):
             topk_weights: Routing weight of selected experts
             may_fuse_quant: A quantization method. The implementation may fuse activation
                 quantization during communication, but it's not guaranteed.
-            may_fuse_quant_kwargs: Keyword arguments for the quantization method.
+            may_fuse_quant_act_kwargs: The act quantization parameters of the selected
+                experts implementation (e.g. the blockfp8 scale block shape and
+                rounding); the communication carries activations only, so no weight
+                parameters take part in the fusion.
             layer_id: Layer id. Only for profiling purposes.
 
         Returns:
@@ -79,7 +82,7 @@ class MoETokenDispatcher(ABC):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -93,7 +96,10 @@ class MoETokenDispatcher(ABC):
             topk_weights: Routing weight of selected experts
             may_fuse_quant: A quantization method. The implementation may fuse activation
                 quantization during communication, but it's not guaranteed.
-            may_fuse_quant_kwargs: Keyword arguments for the quantization method.
+            may_fuse_quant_act_kwargs: The act quantization parameters of the selected
+                experts implementation (e.g. the blockfp8 scale block shape and
+                rounding); the communication carries activations only, so no weight
+                parameters take part in the fusion.
             layer_id: Layer id. Only for profiling purposes.
 
         Returns:
@@ -105,7 +111,7 @@ class MoETokenDispatcher(ABC):
             x,
             topk_weights,
             may_fuse_quant=may_fuse_quant,
-            may_fuse_quant_kwargs=may_fuse_quant_kwargs,
+            may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
             layer_id=layer_id,
         )
         return result[0], result[1], None

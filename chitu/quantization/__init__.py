@@ -17,7 +17,8 @@ from chitu.quantization.utils import (
     QuantTypes,
     get_quant_types_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
+    get_act_quant_kwargs_from_checkpoint_prefix,
     get_layer_id_from_checkpoint_prefix,
     get_on_load_source_weight_type_from_checkpoint_prefix,
 )

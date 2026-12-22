@@ -13,7 +13,7 @@ from chitu.lazy import eval_lazy
 from chitu.device_type import is_hygon
 from chitu.global_vars import get_global_args
 from chitu.utils import ceil_div
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
 
 from chitu.distributed.comm_group import CommGroup
 from chitu.moe.token_dispatchers.base import MoETokenDispatcher
@@ -87,7 +87,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -101,7 +101,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         dispatch_use_fp8 = False
@@ -112,13 +112,13 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         # dispatches bf16: those experts quantize activations inside their kernels.
         if (
             may_fuse_quant == "blockfp8"
-            and may_fuse_quant_kwargs.get(
-                "scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE
+            and may_fuse_quant_act_kwargs.get(
+                "scale_block_size", BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
             )
-            == DEFAULT_SCALE_BLOCK_SHAPE
+            == BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
         ):
             dispatch_use_fp8 = True
-            round_scale_to_pow2 = may_fuse_quant_kwargs.get(
+            round_scale_to_pow2 = may_fuse_quant_act_kwargs.get(
                 "round_scale_to_pow2", False
             )
         if dispatch_use_fp8:
@@ -126,7 +126,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
 
             hidden_states_fp8, scale = blockfp8_act_quant(
                 x.activation,
-                scale_block_shape=DEFAULT_SCALE_BLOCK_SHAPE,
+                scale_block_size=BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
                 round_scale_to_pow2=round_scale_to_pow2,
             )
             return self.enter_moe(
@@ -140,7 +140,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
                 ),
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
-                may_fuse_quant_kwargs=may_fuse_quant_kwargs,
+                may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
                 layer_id=layer_id,
             )
 
@@ -272,7 +272,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[
         IndexedBatchedRoutedActivationWithScaleAndPaddedPerExpertCnt,

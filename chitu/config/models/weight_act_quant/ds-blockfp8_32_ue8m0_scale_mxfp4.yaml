@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# DeepSeek-V4.1's official quantization (reference inference): the routed
+# experts are w-mxfp4-a-fp8 and the dense layers w-blockfp8 - both with FP8-E4M3
+# activations quantized per token in 32-wide groups along K with UE8M0
+# (power-of-2) scales, and [32, 32] weight scale blocks (the V4 series uses
+# [128, 128] blocks and 128-wide act groups).
+
+- model: "deepseek"
+  rules:
+    - regex: '\.ffn\.experts\.'
+      weight_type: mxfp4
+      act_type: blockfp8
+      act_kwargs:
+        round_scale_to_pow2: true
+        scale_block_size: 32
+    - regex: '(\.attn\.(wq_a|wq_b|wkv|wo_a|wo_b)\.|\.attn\.indexer\.wq_b\.|\.ffn\.shared_experts\.|\.engram\.wkv\.|\.main_proj\.)'
+      weight_type: blockfp8
+      act_type: blockfp8
+      weight_kwargs:
+        round_scale_to_pow2: true
+        scale_block_shape: [32, 32]
+      act_kwargs:
+        round_scale_to_pow2: true
+        scale_block_size: 32

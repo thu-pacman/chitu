@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
+
 import torch
 
 from chitu.quantization.registry import QuantizationRegistry
@@ -20,16 +22,21 @@ from chitu.native_layout import (
 class HygonW4G128SymmA8Linear(NativeLayoutMixin, QuantizedLinearBase):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
-        ############################################
-        # No parameters specific to this quantization
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
 
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
         self.group_size = 128
 

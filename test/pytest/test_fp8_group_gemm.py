@@ -97,7 +97,15 @@ def test_expert_scale_update_after_cuda_graph_capture(impl):
     torch.set_default_dtype(torch.bfloat16)
     with torch.device("meta"):
         experts = Blockfp8MoeExpertsMerged(
-            640, 128, 2, 0, 2, 1, "experts", round_scale_to_pow2=True
+            640,
+            128,
+            2,
+            0,
+            2,
+            1,
+            "experts",
+            weight_kwargs={"round_scale_to_pow2": True},
+            act_kwargs={"round_scale_to_pow2": True},
         )
         init_native_layout(experts)
     scales = torch.exp2(torch.arange(10, dtype=torch.float32, device="cuda"))

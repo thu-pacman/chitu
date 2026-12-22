@@ -798,6 +798,7 @@ class FlashInferBackend(TritonAttnBackend):
                 seq_len_delta.old.lens_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_paged_kv_cache(
                 kv_cache.v,
@@ -806,6 +807,7 @@ class FlashInferBackend(TritonAttnBackend):
                 seq_len_delta.old.lens_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
 
         q = pad_tensor(q, batch_size)

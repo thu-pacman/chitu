@@ -2,13 +2,21 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+# DeepSeek-V4's routed experts are w-mxfp4-a-fp8 in the official checkpoints:
+# MXFP4 weights with FP8-e4m3 activations, per-token 128-wide groups along K,
+# UE8M0 (power-of-2) scales - the same activation scheme as the blockfp8 layers
+# below.
 - model: "deepseek"
   rules:
     - regex : '\.ffn\.experts\.'
       weight_type : mxfp4
-      act_type    : mxfp4
+      act_type    : blockfp8
+      act_kwargs:
+        round_scale_to_pow2: true
     - regex : '(\.attn\.(wq_a|wq_b|wkv|wo_a|wo_b)\.|\.attn\.indexer\.wq_b\.|\.ffn\.shared_experts\.)'
       weight_type : blockfp8
       act_type    : blockfp8
-      kwargs:
+      weight_kwargs:
+        round_scale_to_pow2: true
+      act_kwargs:
         round_scale_to_pow2: true

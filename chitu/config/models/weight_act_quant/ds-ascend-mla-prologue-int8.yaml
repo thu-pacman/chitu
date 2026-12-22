@@ -13,46 +13,46 @@
     - regex: 'q_b_proj'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_dtype: float32
         weight_scale_has_singleton_last_dim: True
     - regex: '\.self_attn'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.moe'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.experts\.'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.shared_experts'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.gate_proj'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.gate_up_proj'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.up_proj'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True
     - regex: '\.mlp.down_proj'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_has_singleton_last_dim: True

@@ -59,8 +59,10 @@ def _match_rule_for_checkpoint_prefix(checkpoint_prefix: str, rules):
     return None
 
 
-def _get_quant_kwargs_from_single_checkpoint_prefix(
-    checkpoint_prefix: str, rules: Optional[list | ListConfig] = None
+def _get_rule_kwargs_from_single_checkpoint_prefix(
+    checkpoint_prefix: str,
+    field_name: str,
+    rules: Optional[list | ListConfig] = None,
 ) -> dict[str, Any]:
     if not rules:
         rules = get_global_args().models.weight_act_quant.rules
@@ -68,7 +70,7 @@ def _get_quant_kwargs_from_single_checkpoint_prefix(
     rule = _match_rule_for_checkpoint_prefix(checkpoint_prefix, rules)
     if rule is None:
         return {}
-    kwargs = rule.get("kwargs") or {}
+    kwargs = rule.get(field_name) or {}
     if OmegaConf.is_config(kwargs):
         # Plain Python containers, not `ListConfig`/`DictConfig`: the Cython
         # build turns a `scale_block_shape: list` annotation into an *exact*
@@ -77,18 +79,45 @@ def _get_quant_kwargs_from_single_checkpoint_prefix(
     return dict(kwargs)
 
 
-def get_quant_kwargs_from_checkpoint_prefix(
-    checkpoint_prefix: str | CheckpointPrefix, rules: Optional[list | ListConfig] = None
+def _get_rule_kwargs_from_checkpoint_prefix(
+    checkpoint_prefix: str | CheckpointPrefix,
+    field_name: str,
+    query_name: str,
+    rules: Optional[list | ListConfig] = None,
 ) -> dict[str, Any]:
     if not rules:
         rules = get_global_args().models.weight_act_quant.rules
 
     return _get_consistent_checkpoint_prefix_value(
         checkpoint_prefix,
-        query_name="quant kwargs",
-        getter=lambda path: _get_quant_kwargs_from_single_checkpoint_prefix(
-            path, rules
+        query_name=query_name,
+        getter=lambda path: _get_rule_kwargs_from_single_checkpoint_prefix(
+            path, field_name, rules
         ),
+    )
+
+
+def get_weight_quant_kwargs_from_checkpoint_prefix(
+    checkpoint_prefix: str | CheckpointPrefix, rules: Optional[list | ListConfig] = None
+) -> dict[str, Any]:
+    """Resolve the weight-format parameters (`weight_kwargs`) a rule declares."""
+    return _get_rule_kwargs_from_checkpoint_prefix(
+        checkpoint_prefix,
+        field_name="weight_kwargs",
+        query_name="weight quant kwargs",
+        rules=rules,
+    )
+
+
+def get_act_quant_kwargs_from_checkpoint_prefix(
+    checkpoint_prefix: str | CheckpointPrefix, rules: Optional[list | ListConfig] = None
+) -> dict[str, Any]:
+    """Resolve the act-scheme variant parameters (`act_kwargs`) a rule declares."""
+    return _get_rule_kwargs_from_checkpoint_prefix(
+        checkpoint_prefix,
+        field_name="act_kwargs",
+        query_name="act quant kwargs",
+        rules=rules,
     )
 
 

@@ -38,8 +38,10 @@ def deepgemm_contiguous_fused_expert(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -58,8 +60,10 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -72,8 +76,12 @@ def _(
         assert block_shape[0] == block_shape[1]
         hidden_states_fp8, scale = blockfp8_act_quant(
             hidden_states.activation,
-            scale_block_shape=block_shape,
-            round_scale_to_pow2=round_scale_to_pow2,
+            scale_block_size=(
+                act_scale_block_size
+                if act_scale_block_size is not None
+                else block_shape[1]
+            ),
+            round_scale_to_pow2=act_round_scale_to_pow2,
         )
         return deepgemm_contiguous_fused_expert(
             IndexedBatchedRoutedActivationWithScaleAndPaddedPerExpertCnt(
@@ -93,7 +101,9 @@ def _(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             block_shape=block_shape,
-            round_scale_to_pow2=round_scale_to_pow2,
+            act_scale_block_size=act_scale_block_size,
+            weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=act_round_scale_to_pow2,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
@@ -128,8 +138,10 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -205,8 +217,10 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -231,7 +245,9 @@ def _(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         block_shape=block_shape,
-        round_scale_to_pow2=round_scale_to_pow2,
+        act_scale_block_size=act_scale_block_size,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
@@ -248,8 +264,10 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -260,9 +278,12 @@ def _(
         raise NotImplementedError(
             f"deep_gemm only supports 128x128 quantization block, but got {block_shape}"
         )
-    if torch.cuda.get_device_capability()[0] == 10 and not round_scale_to_pow2:
+    if torch.cuda.get_device_capability()[0] == 10 and not (
+        weight_round_scale_to_pow2 and act_round_scale_to_pow2
+    ):
         raise NotImplementedError(
-            "deep_gemm does not support round_scale_to_pow2==False on sm_10x"
+            "deep_gemm requires UE8M0 (power-of-2) scales on both the weights "
+            "and the activations on sm_10x"
         )
     if torch.get_default_dtype() != torch.bfloat16:
         raise NotImplementedError(
@@ -320,12 +341,14 @@ def _(
 
     qintermediate_cache2, a2q_scale = blockfp8_act_quant(
         intermediate_cache2,
-        scale_block_shape=block_shape,
-        round_scale_to_pow2=round_scale_to_pow2,
+        scale_block_size=(
+            act_scale_block_size if act_scale_block_size is not None else block_shape[1]
+        ),
+        round_scale_to_pow2=act_round_scale_to_pow2,
         # `m_grouped_fp8_gemm_nt_contiguous` transforms the (ungrouped) sfa just
         # like the dense GEMM, so the packed UE8M0 layout is passed through.
         packed_ue8m0=blockfp8_gemm_wants_packed_ue8m0_scale(
-            round_scale_to_pow2=round_scale_to_pow2,
+            round_scale_to_pow2=weight_round_scale_to_pow2,
             scale_block_shape=block_shape,
         ),
     )
@@ -357,8 +380,10 @@ def _(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -381,8 +406,12 @@ def _(
         else:
             hidden_states_fp8, scale = blockfp8_act_quant(
                 hidden_states.activation,
-                scale_block_shape=block_shape,
-                round_scale_to_pow2=round_scale_to_pow2,
+                scale_block_size=(
+                    act_scale_block_size
+                    if act_scale_block_size is not None
+                    else block_shape[1]
+                ),
+                round_scale_to_pow2=act_round_scale_to_pow2,
             )
         hidden_states = IndexedBatchedRoutedActivationWithScale(
             activation=hidden_states_fp8,
@@ -405,7 +434,9 @@ def _(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             block_shape=block_shape,
-            round_scale_to_pow2=round_scale_to_pow2,
+            act_scale_block_size=act_scale_block_size,
+            weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=act_round_scale_to_pow2,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,

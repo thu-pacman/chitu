@@ -61,7 +61,7 @@ def _make_experts_module(
         experts_end_idx=n_experts,
         n_activated_experts=2,
         checkpoint_prefix="test",
-        group_size=group_size,
+        weight_kwargs={"group_size": group_size},
     )
 
     module = module.to("meta")

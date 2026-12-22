@@ -57,13 +57,14 @@ from chitu.models.registry import ModelType, get_model_class
 from chitu.native_layout import init_native_layout
 from chitu.native_layout.base import TensorWithNativeLayout
 from chitu.native_layout.npu import NpuFractalNzTensor, NpuFractalZnTensor
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE, blockfp8_scale_dtype
+from chitu.quant_kwargs import WEIGHT_KWARGS
+from chitu.blockfp8_shape import blockfp8_scale_dtype
 from chitu.quantization import (
     QuantizationRegistry,
     QuantizedMoeExpertsBase,
     get_quant_types_from_checkpoint_prefix,
     get_on_load_source_weight_type_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     utils,
 )
 from chitu.quantization.on_load import validate_quant_on_load_rules
@@ -576,6 +577,7 @@ class Backend:
                 return HopperMixedBackend
             elif args.models.type in [
                 ModelType.DEEPSEEK_V3,
+                ModelType.DEEPSEEK_V41,
                 ModelType.KIMI_K2_5,
                 ModelType.KIMI_K3,
                 ModelType.GLM_5_2,
@@ -949,15 +951,19 @@ class Backend:
                     # payload. Decode them while they are still on CPU;
                     # viewing them as uint8 would later turn 2**(e-127)
                     # into the numeric byte value e.
-                    quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
-                        k, args.models.weight_act_quant.rules
+                    weight_quant_kwargs = (
+                        get_weight_quant_kwargs_from_checkpoint_prefix(
+                            k, args.models.weight_act_quant.rules
+                        )
                     )
                     scale_dtype = blockfp8_scale_dtype(
-                        round_scale_to_pow2=quant_kwargs.get(
-                            "round_scale_to_pow2", False
+                        round_scale_to_pow2=weight_quant_kwargs.get(
+                            "round_scale_to_pow2",
+                            WEIGHT_KWARGS["blockfp8"]["round_scale_to_pow2"],
                         ),
-                        scale_block_shape=quant_kwargs.get(
-                            "scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE
+                        scale_block_shape=weight_quant_kwargs.get(
+                            "scale_block_shape",
+                            WEIGHT_KWARGS["blockfp8"]["scale_block_shape"],
                         ),
                     )
                     if scale_dtype == torch.float32:
@@ -1047,6 +1053,7 @@ class Backend:
                 ModelType.HF_QWEN3_5,
                 ModelType.LLADA2,
                 ModelType.DEEPSEEK_V4,
+                ModelType.DEEPSEEK_V41,
                 ModelType.MINIMAX_M3_VL,
                 ModelType.KIMI_K3,
             }:
@@ -1097,6 +1104,11 @@ class Backend:
                 and k.endswith(".weight_offset")
             ):
                 return False
+            if args.models.type == ModelType.DEEPSEEK_V41:
+                if k.startswith(("vision.", "aligner.", "image_")) or k.endswith(
+                    (".bias_vl", ".confidence_head.proj.weight")
+                ):
+                    return False
             if args.infer.mtp_size == 1:
                 if args.models.type in [
                     ModelType.DEEPSEEK_V3,
@@ -1113,7 +1125,10 @@ class Backend:
                     and "mtp." in k
                 ):
                     return False
-                if args.models.type == ModelType.DEEPSEEK_V4 and k.startswith("mtp."):
+                if args.models.type in (
+                    ModelType.DEEPSEEK_V4,
+                    ModelType.DEEPSEEK_V41,
+                ) and k.startswith("mtp."):
                     return False
             if args.infer.language_model_only and k.startswith("model.visual"):
                 return False
@@ -1379,7 +1394,8 @@ class Backend:
 
         has_separate_mtp_layer = (
             args.infer.mtp_size > 1
-            and args.models.type in {ModelType.HF_QWEN3_5, ModelType.DEEPSEEK_V4}
+            and args.models.type
+            in {ModelType.HF_QWEN3_5, ModelType.DEEPSEEK_V4, ModelType.DEEPSEEK_V41}
             and model.local_begin_layer_id
             <= args.models.n_layers
             < model.local_end_layer_id

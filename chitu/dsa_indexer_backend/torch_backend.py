@@ -49,6 +49,7 @@ class TorchIndexer(DSAIndexer):
                 delta_seq,
                 get_page_ids=cache_accessor.get_page_ids,
                 get_offs_in_page=cache_accessor.get_offs_in_page,
+                use_i64_offsets=cache_accessor.use_i64_offsets,
             )
             append_to_paged_kv_cache(
                 cache_accessor.kv["indexer_ks"],
@@ -58,13 +59,22 @@ class TorchIndexer(DSAIndexer):
                 delta_seq,
                 get_page_ids=cache_accessor.get_page_ids,
                 get_offs_in_page=cache_accessor.get_offs_in_page,
+                use_i64_offsets=cache_accessor.use_i64_offsets,
             )
         elif isinstance(cache_accessor, DenseKVCacheAccessor):
             append_to_dense_kv_cache(
-                cache_accessor.kv["indexer_k"], k_fp8, delta_pos, delta_seq
+                cache_accessor.kv["indexer_k"],
+                k_fp8,
+                delta_pos,
+                delta_seq,
+                use_i64_offsets=cache_accessor.use_i64_offsets,
             )
             append_to_dense_kv_cache(
-                cache_accessor.kv["indexer_ks"], k_scale, delta_pos, delta_seq
+                cache_accessor.kv["indexer_ks"],
+                k_scale,
+                delta_pos,
+                delta_seq,
+                use_i64_offsets=cache_accessor.use_i64_offsets,
             )
         else:
             raise NotImplementedError()

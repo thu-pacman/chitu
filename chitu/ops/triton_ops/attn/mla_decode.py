@@ -51,7 +51,9 @@ else:
     ]
 
 
-@autotune_compat(configs=_mla_attn_kernel_configs, key=[], cache_results=True)
+@autotune_compat(
+    configs=_mla_attn_kernel_configs, key=["USE_I64_OFFSET"], cache_results=True
+)
 @triton.jit
 def _mla_attn_kernel(
     Q_nope,
@@ -75,6 +77,7 @@ def _mla_attn_kernel(
     stride_o_s: tl.constexpr,
     stride_topk_indices_bs: tl.constexpr,
     N_HEADS: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_KV_SPLITS: tl.constexpr,
@@ -86,6 +89,10 @@ def _mla_attn_kernel(
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
     split_kv_id = tl.program_id(2)
+    if USE_I64_OFFSET:
+        cur_batch = cur_batch.to(tl.int64)
+        cur_head_id = cur_head_id.to(tl.int64)
+        split_kv_id = split_kv_id.to(tl.int64)
 
     cur_batch_seq_len = tl.load(B_seq_len + cur_batch)
     if INDEX_TOPK is not None:
@@ -144,6 +151,9 @@ def _mla_attn_kernel(
                 offs_n_mask_maybe_topk = offs_n < split_kv_end
                 block_valid = True
 
+            if USE_I64_OFFSET:
+                offs_n_maybe_topk = offs_n_maybe_topk.to(tl.int64)
+
             if block_valid:
                 any_block_valid = True
 
@@ -154,6 +164,8 @@ def _mla_attn_kernel(
                     mask=offs_n_mask_maybe_topk,
                     other=0,
                 )
+                if USE_I64_OFFSET:
+                    kv_page_number = kv_page_number.to(tl.int64)
                 kv_loc = kv_page_number * PAGE_SIZE + offs_n_maybe_topk % PAGE_SIZE
                 offs_k_c = kv_loc[None, :] * stride_kv_c_bs + offs_d_ckv[:, None]
                 k_c = tl.load(
@@ -218,6 +230,7 @@ def _mla_attn(
     sm_scale,
     page_size,
     topk_indices,
+    use_i64_offsets: bool = False,
 ):
     batch_size, n_heads = q_nope.shape[0], q_nope.shape[1]
     head_dim_ckv = q_nope.shape[-1]
@@ -253,10 +266,13 @@ def _mla_attn(
         HEAD_DIM_CKV=head_dim_ckv,
         HEAD_DIM_KPE=head_dim_kpe,
         INDEX_TOPK=topk_indices.shape[-1] if topk_indices is not None else None,
+        USE_I64_OFFSET=use_i64_offsets,
     )
 
 
-@autotune_compat(configs=_mla_attn_kernel_configs, key=[], cache_results=True)
+@autotune_compat(
+    configs=_mla_attn_kernel_configs, key=["USE_I64_OFFSET"], cache_results=True
+)
 @triton.jit
 def _mla_attn_non_paged_kernel(
     Q_nope,
@@ -280,6 +296,7 @@ def _mla_attn_non_paged_kernel(
     stride_o_s: tl.constexpr,
     stride_topk_indices_bs: tl.constexpr,
     N_HEADS: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_KV_SPLITS: tl.constexpr,
@@ -290,6 +307,10 @@ def _mla_attn_non_paged_kernel(
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
     split_kv_id = tl.program_id(2)
+    if USE_I64_OFFSET:
+        cur_batch = cur_batch.to(tl.int64)
+        cur_head_id = cur_head_id.to(tl.int64)
+        split_kv_id = split_kv_id.to(tl.int64)
 
     cur_batch_seq_len = tl.load(B_seq_len + cur_batch)
     if INDEX_TOPK is not None:
@@ -347,6 +368,9 @@ def _mla_attn_non_paged_kernel(
                 offs_n_maybe_topk = offs_n
                 offs_n_mask_maybe_topk = offs_n < split_kv_end
                 block_valid = True
+
+            if USE_I64_OFFSET:
+                offs_n_maybe_topk = offs_n_maybe_topk.to(tl.int64)
 
             if block_valid:
                 any_block_valid = True
@@ -420,6 +444,7 @@ def _mla_attn_non_paged(
     num_kv_splits,
     sm_scale,
     topk_indices,
+    use_i64_offsets: bool = False,
 ):
     batch_size, n_heads = q_nope.shape[0], q_nope.shape[1]
     head_dim_ckv = q_nope.shape[-1]
@@ -454,6 +479,7 @@ def _mla_attn_non_paged(
         HEAD_DIM_CKV=head_dim_ckv,
         HEAD_DIM_KPE=head_dim_kpe,
         INDEX_TOPK=topk_indices.shape[-1] if topk_indices is not None else None,
+        USE_I64_OFFSET=use_i64_offsets,
     )
 
 
@@ -477,7 +503,7 @@ def _mla_softmax_reducev_kernel(
     HAS_B_LAST_POS_ID: tl.constexpr,
     INDEX_DTYPE: tl.constexpr,
 ):
-    cur_batch = tl.program_id(0)
+    cur_batch = tl.program_id(0).to(INDEX_DTYPE)
     cur_head = tl.program_id(1)
     if HAS_B_SEQ_LEN:
         cur_batch_seq_len = tl.load(B_seq_len + cur_batch)
@@ -496,7 +522,6 @@ def _mla_softmax_reducev_kernel(
     e_max = -float("inf")
     acc = tl.zeros([HEAD_DIM_CKV], dtype=tl.float32)
 
-    stride_l_b = tl.cast(stride_l_b, INDEX_DTYPE)
     offs_l = cur_batch * stride_l_b + cur_head * stride_l_h + offs_d_ckv
     offs_l_1 = cur_batch * stride_l_b + cur_head * stride_l_h + HEAD_DIM_CKV
 
@@ -588,8 +613,14 @@ def mla_decode_paged_kv_triton(
     sm_scale,
     page_size,
     topk_indices,
+    use_i64_offsets: bool = False,
 ):
     assert num_kv_splits == attn_logits.shape[2]
+    INDEX_DTYPE = (
+        tl.int64
+        if attn_logits.stride(0) * attn_logits.shape[0] > 2**31 - 1
+        else tl.int32
+    )
     _mla_attn(
         q_nope,
         q_pe,
@@ -602,6 +633,7 @@ def mla_decode_paged_kv_triton(
         sm_scale,
         page_size,
         topk_indices,
+        use_i64_offsets=use_i64_offsets,
     )
     _mla_softmax_reducev(
         attn_logits,
@@ -610,6 +642,7 @@ def mla_decode_paged_kv_triton(
         None,
         num_kv_splits,
         topk_indices,
+        INDEX_DTYPE=INDEX_DTYPE,
     )
 
 
@@ -624,8 +657,14 @@ def mla_decode_dense_kv_triton(
     num_kv_splits,
     sm_scale,
     topk_indices,
+    use_i64_offsets: bool = False,
 ):
     assert num_kv_splits == attn_logits.shape[2]
+    INDEX_DTYPE = (
+        tl.int64
+        if attn_logits.stride(0) * attn_logits.shape[0] > 2**31 - 1
+        else tl.int32
+    )
     _mla_attn_non_paged(
         q_nope,
         q_pe,
@@ -636,6 +675,7 @@ def mla_decode_dense_kv_triton(
         num_kv_splits,
         sm_scale,
         topk_indices,
+        use_i64_offsets=use_i64_offsets,
     )
     _mla_softmax_reducev(
         attn_logits,
@@ -644,6 +684,7 @@ def mla_decode_dense_kv_triton(
         None,
         num_kv_splits,
         topk_indices,
+        INDEX_DTYPE=INDEX_DTYPE,
     )
 
 
@@ -681,7 +722,7 @@ def _mla_decode_topk_ragged_qkvo_kernel(
     INDEX_TOPK: tl.constexpr,
     INDEX_DTYPE: tl.constexpr,
 ):
-    cur_token = tl.program_id(0)
+    cur_token = tl.program_id(0).to(INDEX_DTYPE)
     cur_head_id = tl.program_id(1)
     split_kv_id = tl.program_id(2)
 
@@ -731,18 +772,17 @@ def _mla_decode_topk_ragged_qkvo_kernel(
             if block_valid:
                 any_block_valid = True
 
-                offs_k_c = (
-                    cur_seq_prefix_len + offs_n_topk[None, :]
-                ) * stride_kv_c_bs + offs_d_ckv[:, None]
+                kv_loc = cur_seq_prefix_len.to(INDEX_DTYPE) + offs_n_topk.to(
+                    INDEX_DTYPE
+                )
+                offs_k_c = kv_loc[None, :] * stride_kv_c_bs + offs_d_ckv[:, None]
                 k_c = tl.load(
                     Kv_c_cache + offs_k_c, mask=offs_n_mask_topk[None, :], other=0.0
                 )
 
                 qk = tl.dot(q_nope, k_c.to(q_nope.dtype))
 
-                offs_k_pe = (
-                    cur_seq_prefix_len + offs_n_topk[None, :]
-                ) * stride_k_pe_bs + offs_d_kpe[:, None]
+                offs_k_pe = kv_loc[None, :] * stride_k_pe_bs + offs_d_kpe[:, None]
                 k_pe = tl.load(
                     K_pe_cache + offs_k_pe, mask=offs_n_mask_topk[None, :], other=0.0
                 )
@@ -762,7 +802,6 @@ def _mla_decode_topk_ragged_qkvo_kernel(
 
                 e_sum = e_sum * re_scale + tl.sum(p, 1)
                 e_max = n_e_max
-    stride_o_b = tl.cast(stride_o_b, INDEX_DTYPE)
     if any_block_valid:
         offs_o = (
             cur_token * stride_o_b
@@ -862,10 +901,18 @@ def mla_decode_topk_ragged_qkvo_triton(
     topk_indices,
 ):
     assert num_kv_splits == attn_logits.shape[2]
-    if attn_logits.stride()[0] * q_nope.shape[0] > 2147483647:
-        INDEX_DTYPE = tl.int64
-    else:
-        INDEX_DTYPE = tl.int32
+    max_logits_offset = attn_logits.stride()[0] * q_nope.shape[0]
+    INDEX_DTYPE = (
+        tl.int64
+        if max(
+            max_logits_offset,
+            kv_c_cache.shape[0] * kv_c_cache.stride(0),
+            k_pe_cache.shape[0] * k_pe_cache.stride(0),
+        )
+        > 2**31 - 1
+        else tl.int32
+    )
+    LOGITS_INDEX_DTYPE = tl.int64 if max_logits_offset > 2**31 - 1 else tl.int32
     _mla_decode_topk_ragged_qkvo(
         q_nope,
         q_pe,
@@ -887,5 +934,5 @@ def mla_decode_topk_ragged_qkvo_triton(
         delta_position_ids,
         num_kv_splits,
         topk_indices,
-        INDEX_DTYPE,
+        INDEX_DTYPE=LOGITS_INDEX_DTYPE,
     )

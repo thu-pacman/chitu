@@ -10,6 +10,7 @@ from chitu.kv_cache import (
     DeepSeekV4SlidingWindowPagedKVCache,
     DeepSeekV4CompressedKVCacheManager,
     DeepSeekV4SlidingKVCacheManager,
+    GlobalLocalMap,
 )
 from chitu.kv_cache.builders import (
     CacheBuildBundle,
@@ -30,6 +31,7 @@ from chitu.models.registry import ModelType
 from chitu.utils import ceil_div, max_alloc_seq_len
 
 _DEEPSEEK_V4_FLASHMLA_TOKEN_BYTES = 584
+_V4_MODELS = [ModelType.DEEPSEEK_V4, ModelType.DEEPSEEK_V41]
 
 
 def _is_deepseek_v4_flash_mla_backend(attn_backend_type) -> bool:
@@ -43,7 +45,7 @@ def _uses_deepseek_v4_flashmla_packed_cache(args, attn_backend_type) -> bool:
     )
 
 
-@register_kv_cache_spec(model_types=[ModelType.DEEPSEEK_V4], priority=2)
+@register_kv_cache_spec(model_types=_V4_MODELS, priority=2)
 def deepseek_v4_pre_compress_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     if _uses_deepseek_v4_flashmla_packed_cache(args, attn_backend_type):
         return KVCacheSpec(
@@ -70,9 +72,7 @@ def deepseek_v4_pre_compress_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     )
 
 
-@register_kv_cache_spec(
-    model_types=[ModelType.DEEPSEEK_V4], priority=2, cache_name="compressed"
-)
+@register_kv_cache_spec(model_types=_V4_MODELS, priority=2, cache_name="compressed")
 def deepseek_v4_compressed_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     use_flashmla_packed = _uses_deepseek_v4_flashmla_packed_cache(
         args, attn_backend_type
@@ -92,7 +92,9 @@ def deepseek_v4_compressed_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     kv_keys = ["compressed"]
     index_head_dim = getattr(args.models, "index_head_dim", None)
     compress_ratios = [int(ratio) for ratio in args.models.compress_ratios if ratio]
-    if index_head_dim is not None and 4 in compress_ratios:
+    if index_head_dim is not None and (
+        4 in compress_ratios or hasattr(args.models, "index_source_layers")
+    ):
         shape_per_token_dict["indexer_compressed"] = (int(index_head_dim),)
         dtype_dict["indexer_compressed"] = torch.bfloat16
         kv_keys.append("indexer_compressed")
@@ -105,9 +107,7 @@ def deepseek_v4_compressed_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     )
 
 
-@register_kv_cache_spec(
-    model_types=[ModelType.DEEPSEEK_V4], priority=2, cache_name="mtp"
-)
+@register_kv_cache_spec(model_types=_V4_MODELS, priority=2, cache_name="mtp")
 def deepseek_v4_mtp_cache_spec(args, attn_backend_type) -> KVCacheSpec:
     return KVCacheSpec(
         kvargs={
@@ -151,7 +151,7 @@ def _layer_filter_for_compress_ratio(args, compress_ratio: int):
 
 
 def _compressed_kvargs_for_ratio(kvargs: dict, ratio: int) -> dict:
-    if ratio == 4:
+    if ratio in (1, 2, 4):
         return kvargs
     ratio_kvargs = dict(kvargs)
     for key in ("shape_per_token_dict", "dtype_dict"):
@@ -210,7 +210,7 @@ def _deepseek_v4_compress_ratios(args) -> list[int]:
     return compress_ratios
 
 
-@register_cache_manager_builder(model_types=[ModelType.DEEPSEEK_V4], priority=4)
+@register_cache_manager_builder(model_types=_V4_MODELS, priority=4)
 def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
     if _dcp_size(args) > 1:
         raise ValueError("Decode CP does not support CSA/HCA caches")
@@ -222,15 +222,29 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
             "DeepSeek-V4 FlashMLA backend requires paged KV cache"
         )
 
+    use_flashmla_packed = _uses_deepseek_v4_flashmla_packed_cache(
+        args, attn_backend_type
+    )
+    if args.models.type == ModelType.DEEPSEEK_V41:
+        if not use_flashmla_packed:
+            raise NotImplementedError("DeepSeek-V4.1 requires paged FlashMLA")
+        infer = args.infer
+        if args.multi_inst.role in ("prefill", "decode"):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 PD transfer does not cover Engram history and pending compressor states"
+            )
+        if infer.mtp_size > 1 + args.models.dspark_block_size:
+            raise ValueError(
+                "DeepSeek-V4.1 mtp_size exceeds the DSpark block size plus the anchor"
+            )
+        if any(size != 1 for size in (infer.dp_size, infer.ep_size, infer.pcp_size)):
+            raise NotImplementedError("DeepSeek-V4.1 supports TP and PP only")
     full_layer_id_map = build_layer_id_map(
         args,
         layer_filter_fn=_layer_filter_for_compress_ratios(args, compressed=False),
     )
     device = _device_from_args(args)
     spec = get_kv_cache_spec(args, attn_backend_type, cache_name="main")
-    use_flashmla_packed = _uses_deepseek_v4_flashmla_packed_cache(
-        args, attn_backend_type
-    )
     if use_flashmla_packed:
         kvargs = spec.kvargs
     else:
@@ -412,7 +426,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
             cache_dict[MAIN_CACHE_NAME].allocatable_max_num_blocks = main_num_blocks_cap
         index_head_dim = getattr(args.models, "index_head_dim", None)
         for ratio in unique_compress_ratios:
-            compress_layer_id_map = build_layer_id_map(
+            sliding_layer_id_map = build_layer_id_map(
                 args,
                 layer_filter_fn=_layer_filter_for_compress_ratio(args, ratio),
             )
@@ -439,7 +453,7 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
                 request_dtype_dict["indexer_pending_score_state"] = torch.float32
 
             sliding_cache = DeepSeekV4SlidingWindowPagedKVCache(
-                compress_layer_id_map,
+                sliding_layer_id_map,
                 max_seq_len=args.infer.max_seq_len,
                 window_size=sliding_block_size,
                 num_hot_req=num_hot_req,
@@ -458,6 +472,14 @@ def build_deepseek_v4_cache_managers(args, attn_backend_type) -> CacheBuildBundl
                 1, compressed_storage_len_by_ratio[ratio]
             )
 
+            # V4.1 shares compressed KV between layers. Sliding windows and
+            # their request slots remain private to each layer.
+            source_layers = getattr(args.models, "kv_source_layers", None)
+            compress_layer_id_map = sliding_layer_id_map
+            if source_layers is not None:
+                compress_layer_id_map = GlobalLocalMap.from_list(
+                    layer for layer in source_layers if layer in sliding_layer_id_map
+                )
             compressed_cache = DeepSeekV4PagedKVCache(
                 compress_layer_id_map,
                 max_seq_len=args.infer.max_seq_len,

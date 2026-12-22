@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 from logging import getLogger
 
@@ -31,6 +31,7 @@ from chitu.utils import (
     parse_dtype,
 )
 from chitu.global_vars import get_global_args
+from chitu.quant_kwargs import ACT_KWARGS, resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.native_layout import (
     NativeLayoutMixin,
     BlackwellMXFP4MOEPadWeight,
@@ -123,7 +124,7 @@ def blockfp8_act_linear_blockfp4(
     weight: Packed4BitWeightAlongK,
     weight_scale: torch.Tensor,
     weight_scale_2: torch.Tensor,
-    act_block_size: int,
+    scale_block_size: int,
     bias: Optional[torch.Tensor] = None,
     *,
     x_scale: Optional[torch.Tensor] = None,
@@ -131,16 +132,16 @@ def blockfp8_act_linear_blockfp4(
     """
     Quantized linear with blockfp4 weights and blockfp8-quantized activations (W4A8).
 
-    The activations are quantized to blockfp8 with `[act_block_size,
-    act_block_size]` scale blocks (or taken pre-quantized with `x_scale`), and
-    the weights are decoded from fp4 to fp8 inside the GEMM.
+    The activations are quantized to blockfp8 with `scale_block_size`-wide
+    K-axis scale groups (or taken pre-quantized with `x_scale`), and the
+    weights are decoded from fp4 to fp8 inside the GEMM.
 
     Args:
         x (torch.Tensor): The input tensor (fp16/bf16, or fp8 with `x_scale`).
         weight (Packed4BitWeightAlongK): The weight tensor.
         weight_scale (torch.Tensor): The first-level scale tensor.
         weight_scale_2 (torch.Tensor): The second-level scale tensor.
-        act_block_size (int): The block size for activation quantization.
+        scale_block_size (int): The K-axis block size of the act scales.
         bias (Optional[torch.Tensor]): The bias tensor to be added. Default is None.
         x_scale: The scale of the input tensor, if the input tensor is quantized.
 
@@ -150,9 +151,7 @@ def blockfp8_act_linear_blockfp4(
     x_shape = x.shape
     if x.dtype in {torch.float16, torch.bfloat16}:
         x = x.view(-1, x_shape[-1])
-        x, x_scale = blockfp8_act_quant(
-            x, scale_block_shape=[act_block_size, act_block_size]
-        )
+        x, x_scale = blockfp8_act_quant(x, scale_block_size=scale_block_size)
     elif x.dtype == torch.float8_e4m3fn:
         assert x_scale is not None
         x = x.view(-1, x_shape[-1])
@@ -166,7 +165,7 @@ def blockfp8_act_linear_blockfp4(
         weight,
         weight_scale,
         weight_scale_2,
-        act_block_size=act_block_size,
+        scale_block_size=scale_block_size,
     )
     if bias is not None:
         y = (y + bias).to(y.dtype)
@@ -215,6 +214,31 @@ def weight_only_linear_blockfp4(
         # FIXME: Use a dequant-then-compute approach
 
 
+# The blockfp4 weight defaults: the union of the served types' entries (the
+# classes serve both `blockfp4` and `blockfp4_merged`; the shared keys agree,
+# and `merged_global_scale` is owned by `blockfp4_merged`). `block_shape_2`'s
+# default is None (one second-level scale for the whole matrix), which the
+# decorator leaves unfilled - the classes read it with `.get`.
+_BLOCKFP4_WEIGHT_KWARGS_DEFAULTS = {
+    **WEIGHT_KWARGS["blockfp4"],
+    **WEIGHT_KWARGS["blockfp4_merged"],
+}
+# The blockfp4 chain's act-group default: the W4A8 GEMM's act group, owned by
+# the blockfp4 act entry - not the registered act type's entry (the blockfp8
+# act entry's `scale_block_size` is weight-relative).
+_BLOCKFP4_ACT_KWARGS_DEFAULTS = {
+    "scale_block_size": ACT_KWARGS["blockfp4"]["scale_block_size"]
+}
+# The W4A8 fused-experts selection's act defaults: the act scale rounding,
+# owned by the registered act type's entry (blockfp8). The act group is left
+# out: the fused kernel derives it from the weight's K block (the linear
+# W4A8 GEMM, by contrast, reads the group from the act kwargs).
+_W4A8_FUSED_EXPERTS_ACT_KWARGS_DEFAULTS = {
+    "round_scale_to_pow2": ACT_KWARGS["blockfp8"]["round_scale_to_pow2"]
+}
+
+
+@resolve_quant_defaults(_BLOCKFP4_WEIGHT_KWARGS_DEFAULTS, _BLOCKFP4_ACT_KWARGS_DEFAULTS)
 class Blockfp4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
     """
     block 4-bit weight and activation quantized linear layer.
@@ -224,35 +248,39 @@ class Blockfp4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
         out_features: size of each output sample
         has_bias: If set to True, the layer will have a bias.
         bias_dtype: The desired data type of the bias.
-        block_shape: The block shape (in, out) of first-level scaling. Defaults to
-            (16, 1).
-        block_shape_2: The block shape (in, out) of second-level scaling. Defaults
-            to the same shape as the full weight tensor.
-        act_block_size: The block size for activation quantization.
+        weight_kwargs: `block_shape` is the block shape (in, out) of first-level
+            scaling (default (16, 1)); `block_shape_2` is the block shape (in, out)
+            of second-level scaling (default: the full weight tensor);
+            `no_input_scale` drops the checkpoint's activation global scale.
+        act_kwargs: `scale_block_size` is the K-axis block size of the act
+            the W4A8 fallback of the blockfp4 chain.
     """
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = False,
         *,
-        ############################################
-        # Parameters specific to this quantization
         bias_dtype=None,
-        block_shape: tuple[int, int] = (16, 1),
-        block_shape_2: Optional[tuple[int, int]] = None,
-        act_block_size: int = 128,
-        no_input_scale: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
+        block_shape = self.weight_kwargs["block_shape"]
+        block_shape_2 = self.weight_kwargs.get("block_shape_2")
         if block_shape_2 is None:
             block_shape_2 = (in_features, out_features)
+        no_input_scale = self.weight_kwargs["no_input_scale"]
 
-        self.act_block_size = act_block_size
+        self.act_scale_block_size = self.act_kwargs["scale_block_size"]
 
         self.weight = torch.nn.Parameter(
             torch.empty(
@@ -339,12 +367,14 @@ class Blockfp4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
 @QuantizationRegistry.register_linear(
     "blockfp4",
     "blockfp8",
-    when=lambda _: is_nvidia() and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_nvidia()
+    and fp8_hw_instructions_allowed(),
 )
 @QuantizationRegistry.register_linear(
     "blockfp4_merged",
     "blockfp8",
-    when=lambda _: is_nvidia() and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_nvidia()
+    and fp8_hw_instructions_allowed(),
 )
 class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
     """
@@ -363,7 +393,7 @@ class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
             self.get_native_layout_weight(),
             self.weight_scale,
             self.weight_scale_2,
-            act_block_size=self.act_block_size,
+            scale_block_size=self.act_scale_block_size,
             bias=self.bias,
         )
 
@@ -374,9 +404,11 @@ class Blockfp4LinearPackKStride64(Blockfp4LinearBase):
 # this class serves the requests that fall through to the no-activation-
 # quantization selection - including rules that explicitly request it on
 # FP8-capable platforms.
-@QuantizationRegistry.register_linear("blockfp4", None, when=lambda _: is_nvidia())
 @QuantizationRegistry.register_linear(
-    "blockfp4_merged", None, when=lambda _: is_nvidia()
+    "blockfp4", None, when=lambda weight_kwargs, act_kwargs: is_nvidia()
+)
+@QuantizationRegistry.register_linear(
+    "blockfp4_merged", None, when=lambda weight_kwargs, act_kwargs: is_nvidia()
 )
 class Blockfp4LinearPackKStride64WeightOnly(Blockfp4LinearPackKStride64):
     """
@@ -401,13 +433,15 @@ class Blockfp4LinearPackKStride64WeightOnly(Blockfp4LinearPackKStride64):
 @QuantizationRegistry.register_linear(
     "blockfp4",
     "blockfp4",
-    when=lambda _: is_blackwell() and fp4_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_blackwell()
+    and fp4_hw_instructions_allowed(),
     priority=1,
 )
 @QuantizationRegistry.register_linear(
     "blockfp4_merged",
     "blockfp4",
-    when=lambda _: is_blackwell() and fp4_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_blackwell()
+    and fp4_hw_instructions_allowed(),
     priority=1,
 )
 class Blockfp4LinearPackKStride1(Blockfp4LinearBase):
@@ -452,7 +486,7 @@ class Blockfp4LinearPackKStride1(Blockfp4LinearBase):
 
 
 @QuantizationRegistry.register_linear(
-    "blockfp4", None, when=lambda _: bool(torch_npu), priority=2
+    "blockfp4", None, when=lambda weight_kwargs, act_kwargs: bool(torch_npu), priority=2
 )
 class Blockfp4LinearPackNPUNative(Blockfp4LinearBase):
     """
@@ -503,7 +537,7 @@ def fused_experts_no_sum_blockfp4_indexed(
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ): ...
@@ -529,7 +563,7 @@ def _fused_experts_no_sum_blockfp4_indexed_triton(
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ):
@@ -544,7 +578,7 @@ def _fused_experts_no_sum_blockfp4_indexed_triton(
         w2_scale2=w2_scale_2,
         block_shape=block_shape,
         weight_only=weight_only,
-        round_scale_to_pow2=round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         experts_start_idx=experts_start_idx,
     )
@@ -566,7 +600,7 @@ def fused_experts_sum_blockfp4_indexed(
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ): ...
@@ -594,7 +628,7 @@ def _fused_experts_sum_blockfp4_indexed_triton(
     w2_scale_2: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
     impl: str,
@@ -611,7 +645,7 @@ def _fused_experts_sum_blockfp4_indexed_triton(
         w2_scale_2=w2_scale_2,
         block_shape=block_shape,
         weight_only=weight_only,
-        round_scale_to_pow2=round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         experts_start_idx=experts_start_idx,
     )
@@ -620,6 +654,7 @@ def _fused_experts_sum_blockfp4_indexed_triton(
     )
 
 
+@resolve_quant_defaults(_BLOCKFP4_WEIGHT_KWARGS_DEFAULTS, _BLOCKFP4_ACT_KWARGS_DEFAULTS)
 class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmerged):
     """
     blockfp4 quantized MoeExperts with weights in Packed4BitWeightAlongK (k_stride=1) layout,
@@ -628,8 +663,6 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -637,10 +670,8 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # No parameters specific to this quantization
-        no_input_scale: bool = False,
-        merged_global_scale: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -650,7 +681,10 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+        no_input_scale = self.weight_kwargs["no_input_scale"]
 
         quant_scale_stride = 16
 
@@ -835,6 +869,7 @@ class Blockfp4MoeExpertsUnmergedBase(NativeLayoutMixin, QuantizedMoeExpertsUnmer
         )
 
 
+@resolve_quant_defaults(_BLOCKFP4_WEIGHT_KWARGS_DEFAULTS, _BLOCKFP4_ACT_KWARGS_DEFAULTS)
 class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     """
     blockfp4 quantized MoeExperts with weights in Packed4BitWeightAlongK (k_stride=1) layout,
@@ -843,8 +878,6 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -852,10 +885,8 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # No parameters specific to this quantization
-        no_input_scale: bool = False,
-        merged_global_scale: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -865,7 +896,11 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+        no_input_scale = self.weight_kwargs["no_input_scale"]
+        merged_global_scale = self.weight_kwargs["merged_global_scale"]
 
         quant_scale_stride = 16
 
@@ -1002,7 +1037,7 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
     "blockfp4",
     "blockfp4",
     merge_gate_up=True,
-    when=lambda _: is_blackwell()
+    when=lambda weight_kwargs, act_kwargs: is_blackwell()
     and bool(hard_fp4_kernels)
     and fp4_hw_instructions_allowed(),
     priority=1,
@@ -1011,7 +1046,7 @@ class Blockfp4MoeExpertsMergedBase(NativeLayoutMixin, QuantizedMoeExpertsMerged)
     "blockfp4_merged",
     "blockfp4",
     merge_gate_up=True,
-    when=lambda _: is_blackwell()
+    when=lambda weight_kwargs, act_kwargs: is_blackwell()
     and bool(hard_fp4_kernels)
     and fp4_hw_instructions_allowed(),
     priority=1,
@@ -1129,13 +1164,24 @@ class Blockfp4MoeExpertsBlackwell(Blockfp4MoeExpertsMergedBase):
     "blockfp4",
     "blockfp8",
     merge_gate_up=True,
-    when=lambda _: is_nvidia() and bool(triton) and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_nvidia()
+    and bool(triton)
+    and fp8_hw_instructions_allowed(),
 )
 @QuantizationRegistry.register_moe_experts(
     "blockfp4_merged",
     "blockfp8",
     merge_gate_up=True,
-    when=lambda _: is_nvidia() and bool(triton) and fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: is_nvidia()
+    and bool(triton)
+    and fp8_hw_instructions_allowed(),
+)
+# The re-declaration replaces the base's fill (see `resolve_quant_defaults`),
+# so the weight defaults are re-declared for the base's reads; the act side
+# swaps the base's act-group default for this selection's rounding default.
+@resolve_quant_defaults(
+    _BLOCKFP4_WEIGHT_KWARGS_DEFAULTS,
+    _W4A8_FUSED_EXPERTS_ACT_KWARGS_DEFAULTS,
 )
 class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
     """
@@ -1171,6 +1217,7 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
             w2_scale_2=self.down_proj_weight_scale_2,
             block_shape=[128, 128],
             weight_only=self._weight_only,
+            act_round_scale_to_pow2=self.act_kwargs["round_scale_to_pow2"],
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
@@ -1197,6 +1244,7 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
             w2_scale_2=self.down_proj_weight_scale_2,
             block_shape=[128, 128],
             weight_only=self._weight_only,
+            act_round_scale_to_pow2=self.act_kwargs["round_scale_to_pow2"],
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
@@ -1210,13 +1258,16 @@ class Blockfp4MoeExpertsPackKStride64(Blockfp4MoeExpertsMergedBase):
 # quantization selection - including rules that explicitly request it on
 # FP8-capable platforms.
 @QuantizationRegistry.register_moe_experts(
-    "blockfp4", None, merge_gate_up=True, when=lambda _: is_nvidia() and bool(triton)
+    "blockfp4",
+    None,
+    merge_gate_up=True,
+    when=lambda weight_kwargs, act_kwargs: is_nvidia() and bool(triton),
 )
 @QuantizationRegistry.register_moe_experts(
     "blockfp4_merged",
     None,
     merge_gate_up=True,
-    when=lambda _: is_nvidia() and bool(triton),
+    when=lambda weight_kwargs, act_kwargs: is_nvidia() and bool(triton),
 )
 class Blockfp4MoeExpertsPackKStride64WeightOnly(Blockfp4MoeExpertsPackKStride64):
     """
@@ -1244,7 +1295,7 @@ class Blockfp4MoeExpertsPackKStride64WeightOnly(Blockfp4MoeExpertsPackKStride64)
     "blockfp4",
     None,
     merge_gate_up=False,
-    when=lambda _: bool(torch_npu),
+    when=lambda weight_kwargs, act_kwargs: bool(torch_npu),
     priority=2,
 )
 class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
@@ -1294,7 +1345,7 @@ class Blockfp4MoeExpertsUnmergedPackNPUNative(Blockfp4MoeExpertsUnmergedBase):
     "blockfp4",
     None,
     merge_gate_up=True,
-    when=lambda _: bool(torch_npu),
+    when=lambda weight_kwargs, act_kwargs: bool(torch_npu),
     priority=2,
 )
 class Blockfp4MoeExpertsMergedPackNPUNative(Blockfp4MoeExpertsMergedBase):

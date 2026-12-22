@@ -11,7 +11,10 @@ from chitu.lazy import single_dispatch_lazy_tensor
 from chitu.device_type import is_enflame
 from chitu.optdep import ensure_gcu_c_ops
 from chitu.ops.utils import make_op_dispatcher
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import (
+    BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
+    BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
+)
 from chitu.utils import ceil_div, fp8_hw_instructions_allowed
 
 from chitu.optdep import triton
@@ -171,7 +174,7 @@ def _blockfp8_weight_quant(
 @make_op_dispatcher
 def blockfp8_weight_quant(
     w: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     *,
     round_scale_to_pow2: bool = False,
     rows_per_chunk: int = 4096,
@@ -217,7 +220,7 @@ def _auto_blockfp8_weight_quant():
 @blockfp8_weight_quant.register("torch")
 def blockfp8_weight_quant_torch(
     w: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     *,
     round_scale_to_pow2: bool = False,
     rows_per_chunk: int = 4096,
@@ -235,7 +238,7 @@ def blockfp8_weight_quant_torch(
 @blockfp8_weight_quant.register("torch_emulated")
 def blockfp8_weight_quant_emulated_torch(
     w: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     *,
     round_scale_to_pow2: bool = False,
     rows_per_chunk: int = 4096,
@@ -261,7 +264,7 @@ def blockfp8_weight_quant_emulated_torch(
 def blockfp8_weight_dequant(
     x: torch.Tensor,
     s: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     impl: str = "auto",
 ) -> torch.Tensor:
     """
@@ -320,7 +323,7 @@ if triton:
 def blockfp8_weight_dequant_emulated_torch(
     x: torch.Tensor,
     s: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     """FP8-E4M3FN weight dequantization by software emulation, in pure torch.
 
@@ -412,7 +415,7 @@ def pack_ue8m0_scale_to_deepgemm_layout(s: torch.Tensor) -> torch.Tensor:
 def blockfp8_act_quant(
     x: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
@@ -424,8 +427,8 @@ def blockfp8_act_quant(
     Args:
         x (torch.Tensor): The input tensor to be quantized. Must be contiguous and its last
             dimension size must be divisible by the K-axis scale block size.
-        scale_block_shape (list, optional): Scale block shape ``[out_blk, in_blk]``.
-            Activation quantization uses ``in_blk``. Defaults to ``[128, 128]``.
+        scale_block_size (int, optional): The K-axis block size of the act scales.
+            Defaults to 128.
         round_scale_to_pow2: Round scale to powers of 2, which is equivalent to ue8m0
             mathematically, but it does not necessarily mean the result tensor is stored in
             an int8 tensor.
@@ -458,16 +461,15 @@ def _auto_blockfp8_act_quant():
 def blockfp8_act_quant_torch(
     x: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    block_size = scale_block_shape[1]
-    assert x.shape[-1] % block_size == 0
+    assert x.shape[-1] % scale_block_size == 0
     if packed_ue8m0 and not round_scale_to_pow2:
         raise ValueError("packed_ue8m0 scales require round_scale_to_pow2=True")
-    x_blocked = x.view(*x.shape[:-1], x.shape[-1] // block_size, block_size)
+    x_blocked = x.view(*x.shape[:-1], x.shape[-1] // scale_block_size, scale_block_size)
     s = torch.maximum(
         torch.amax(torch.abs(x_blocked), dim=-1, keepdim=True).to(torch.float32),
         torch.tensor(eps, device=x.device, dtype=torch.float32),
@@ -492,7 +494,7 @@ if triton:
 def _gcu_blockfp8_act_quant(
     x: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
@@ -504,16 +506,15 @@ def _gcu_blockfp8_act_quant(
     assert not round_scale_to_pow2
     assert not packed_ue8m0
     ensure_gcu_c_ops()
-    block_size = scale_block_shape[1]
-    assert x.shape[-1] % block_size == 0
+    assert x.shape[-1] % scale_block_size == 0
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     x_q = torch.empty_like(x2, dtype=torch.float8_e4m3fn)
     x_s = torch.empty(
-        x2.shape[:-1] + (x2.shape[-1] // block_size,),
+        x2.shape[:-1] + (x2.shape[-1] // scale_block_size,),
         device=x2.device,
         dtype=torch.float32,
     )
-    torch.ops._C.dynamic_per_token_group_fp8_quant(x_q, x_s, x2, block_size)
+    torch.ops._C.dynamic_per_token_group_fp8_quant(x_q, x_s, x2, scale_block_size)
     return x_q.view(x.shape), x_s
 
 
@@ -544,7 +545,7 @@ def silu_and_mul_and_blockfp8_act_quant(
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: Optional[float] = None,
     swiglu_beta: Optional[float] = None,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,

@@ -11,7 +11,7 @@
     - regex : 'o_proj'
       weight_type : ascend_w8a8
       act_type    : ascend_w8a8
-      kwargs:
+      weight_kwargs:
         is_rpl: true
     - regex : 'layers\.'
       weight_type : ascend_w8a8

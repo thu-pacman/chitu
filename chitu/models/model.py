@@ -84,7 +84,7 @@ from chitu.quantization import (
     QuantizedAbsorbGemmBase,
     is_lossless_dtype_upcast,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
@@ -414,7 +414,7 @@ class Attention(nn.Module):
     def _run_output_linear(self, x):
         raise NotImplementedError
 
-    def forward(self, x: torch.Tensor, freqs_cis: BatchedFreqsCis):
+    def forward(self, x: torch.Tensor, freqs_cis: BatchedFreqsCis) -> torch.Tensor:
         bs_seq, _ = x.shape
         xq, xk, xv = self._run_linear(x)
         xq = xq.view(bs_seq, self.n_local_heads, self.head_dim)
@@ -619,7 +619,7 @@ class Transformer(nn.Module):
         raise NotImplementedError
 
     def _get_2d_out_x_in_tensor_names(
-        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], weight_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["weight"]
         if weight_type == "blockfp8" or weight_type == "q4km":
@@ -635,7 +635,7 @@ class Transformer(nn.Module):
             ret += ["qweight"]
         elif weight_type == "mixq":
             ret += ["fp_weight"]
-        elif weight_type == "w8a8_per_token_per_channel_dyn" and quant_kwargs.get(
+        elif weight_type == "w8a8_per_token_per_channel_dyn" and weight_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale", "weight_offset"]
@@ -660,10 +660,10 @@ class Transformer(nn.Module):
         return ret
 
     def _get_1d_out_tensor_names(
-        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], weight_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["bias"]
-        if weight_type == "w8a8_per_token_per_channel_dyn" and not quant_kwargs.get(
+        if weight_type == "w8a8_per_token_per_channel_dyn" and not weight_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale"]
@@ -815,7 +815,7 @@ class Transformer(nn.Module):
 
         for name, param in checkpoint.items():
             weight_type, _ = get_quant_types_from_checkpoint_prefix(name)
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(name)
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(name)
             backend = get_backend_from_checkpoint_prefix(name)
             is_moe_expert_tensor = ".experts." in name or (
                 get_global_args().infer.fuse_shared_experts
@@ -832,7 +832,7 @@ class Transformer(nn.Module):
                     partial_checkpoint[name] = param
             elif any(is_layer(s, name) for s in cpl_names):
                 if name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -853,7 +853,7 @@ class Transformer(nn.Module):
                     if get_tp_group().rank_in_group == 0:
                         partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -901,7 +901,7 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 elif name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -911,7 +911,7 @@ class Transformer(nn.Module):
                             continue
                     partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -1121,16 +1121,16 @@ class Transformer(nn.Module):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
             _1d_out_tensor_names = self._get_1d_out_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
@@ -1208,16 +1208,16 @@ class Transformer(nn.Module):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
             _1d_out_tensor_names = self._get_1d_out_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
@@ -1540,6 +1540,12 @@ class Transformer(nn.Module):
         if tasks.task_type == TaskType.Decode:
             self.global_embed_num_tokens = self.global_lm_head_num_tokens = None
             self.embed_tokens_cum_num_tokens = self.lm_head_cum_num_tokens = None
+
+    def prepare_draft_hidden_states(self, tasks) -> None:
+        """Select the last accepted target state as the next draft's input."""
+        self.update_mtp_hidden_states(
+            self.read_mtp_hidden_states(is_draft=False), is_draft=True
+        )
 
     def read_mtp_hidden_states(self, *, is_draft: bool) -> torch.Tensor:
         cache_accessor = self.cache_dict["mtp"].get_accessor(self.global_n_layers - 1)
@@ -1932,25 +1938,18 @@ class Transformer(nn.Module):
     def _mtp_draft_loop(self, tokens, prepare_step, forward, sample):
         """Run the K-1 MTP draft steps, returning their tokens and proposals.
 
-        Both draft paths run this loop -- `_draft_eager` calls it directly, the
-        single-graph callable from inside the captured region -- so the
-        stepping, the attention preparation, the TP broadcast and the
-        collection of the drafts are written once. Its three callbacks are the
-        only parts that differ: `prepare_step(step)` moves the MTP cache
-        position to `step` (rebuilt on the host when eager, advanced on the
-        device when captured, where step 1 is prepared outside the graph, see
-        `_prepare_mtp_draft_step1`), `forward(tokens)` runs one MTP forward, and
-        `sample(logits)` turns the logits into `(token, proposal)` (the real
-        sampler when eager, a draw from the graph-registered RNG when captured).
-        Only `prepare_step` may touch the host, which is what
-        `AttnBackend.decode_supports_prepare_in_graph` declares.
+        Eager and captured MTP prepare the cache and attention for each
+        step. DSpark projects the entire block first, so only its Markov
+        correction and sampling depend on the previous token. All paths
+        share proposal collection and TP broadcast.
         """
         token_list = []
         proposal_list = []
         for step in range(1, self.mtp_size):
-            prepare_step(step)
-            self.prepare_decoding_attn(is_mtp=True)
-            logits = forward(tokens)
+            if prepare_step is not None:
+                prepare_step(step)
+                self.prepare_decoding_attn(is_mtp=True)
+            logits = forward(step, tokens)
             token, proposal = sample(logits)
             self.tp_group.broadcast(token, src=self.tp_group.rank_list[0])
             tokens = token
@@ -1978,11 +1977,6 @@ class Transformer(nn.Module):
         attention metadata and the sampling stay outside it, on the host.
         """
 
-        def sample(logits):
-            if sampler is not None and sampler.draft_params_match(logits.shape[0]):
-                return sampler.sample_draft_tokens(logits)
-            return torch.argmax(logits, dim=-1), None
-
         forward = self.do_decode_callable_mtp
         assert forward is not None  # initialized by `_init_mtp_draft_callable`
 
@@ -1995,11 +1989,21 @@ class Transformer(nn.Module):
             # one phase per graph.
             self._reserve_decoding_indexer(is_mtp=True)
 
-        token_list, proposal_list = self._mtp_draft_loop(
+        return self._sample_draft_eager(
             tokens,
+            sampler,
+            forward=lambda step, tokens: forward(key_mtp, tokens, *extra_inputs_mtp),
             prepare_step=prepare_step,
-            forward=lambda tokens: forward(key_mtp, tokens, *extra_inputs_mtp),
-            sample=sample,
+        )
+
+    def _sample_draft_eager(self, tokens, sampler, forward, prepare_step=None):
+        def sample(logits):
+            if sampler is not None and sampler.draft_params_match(logits.shape[0]):
+                return sampler.sample_draft_tokens(logits)
+            return torch.argmax(logits, dim=-1), None
+
+        token_list, proposal_list = self._mtp_draft_loop(
+            tokens, prepare_step, forward, sample
         )
         # All-greedy batches never produce p', so proposal_list stays empty.
         draft_probs = None
@@ -2141,7 +2145,7 @@ class Transformer(nn.Module):
             token_list, proposal_list = self._mtp_draft_loop(
                 tokens,
                 prepare_step=prepare_step,
-                forward=lambda tokens: self._mtp_decode(tokens, extra_inputs_mtp),
+                forward=lambda step, tokens: self._mtp_decode(tokens, extra_inputs_mtp),
                 sample=sample,
             )
             # A graphed callable may only return a single tensor, so pack the
@@ -2961,7 +2965,9 @@ class ParallelMoeBlock(nn.Module):
                     routed_x,
                     weights,
                     may_fuse_quant=self.experts_act_type,
-                    may_fuse_quant_kwargs=getattr(self.experts, "quant_kwargs", {}),
+                    may_fuse_quant_act_kwargs=getattr(
+                        self.experts, "act_quant_kwargs", {}
+                    ),
                     layer_id=self.layer_id,
                 )
             )
@@ -3110,7 +3116,8 @@ class ParallelMoeBlock(nn.Module):
 def get_linear_layout_native_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
         weight_type, act_type = get_quant_types_from_checkpoint_prefix(
@@ -3118,13 +3125,15 @@ def get_linear_layout_native_y(
         )
         if weight_type is None:
             assert (
-                len(quant_kwargs.get((None, None), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get((None, None), {})) == 0
+                and len(act_quant_kwargs.get((None, None), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return LinearMuxiLayoutNativeY
         elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+                and len(act_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             # Blockfp8LinearMuxiLayoutNativeY is not implemented. Fall back.
             return Blockfp8LinearMuxiLayoutContigY
         else:
@@ -3134,14 +3143,17 @@ def get_linear_layout_native_y(
 
     else:
         return QuantizationRegistry.get_quantized_linear_class_from_global_args(
-            quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
+            checkpoint_prefix=checkpoint_prefix,
         )
 
 
 def get_linear_layout_contig_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
         weight_type, act_type = get_quant_types_from_checkpoint_prefix(
@@ -3149,13 +3161,15 @@ def get_linear_layout_contig_y(
         )
         if weight_type is None:
             assert (
-                len(quant_kwargs.get((None, None), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get((None, None), {})) == 0
+                and len(act_quant_kwargs.get((None, None), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return LinearMuxiLayoutContigY
         elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+                and len(act_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return Blockfp8LinearMuxiLayoutContigY
         else:
             raise NotImplementedError(
@@ -3164,5 +3178,7 @@ def get_linear_layout_contig_y(
 
     else:
         return QuantizationRegistry.get_quantized_linear_class_from_global_args(
-            quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
+            checkpoint_prefix=checkpoint_prefix,
         )

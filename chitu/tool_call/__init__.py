@@ -34,5 +34,5 @@ if not DOC_GENERATION:
     from .glm47_parser import GLM47ToolParser
     from .glm45_parser import GLM45ToolParser
     from .deepseekv32_parser import DeepSeekV32ToolParser
-    from .deepseekv4_parser import DeepSeekV4ToolParser
+    from .deepseekv4_parser import DeepSeekV4ToolParser, DeepSeekV41ToolParser
     from .kimi_k3_parser import KimiK3ToolParser

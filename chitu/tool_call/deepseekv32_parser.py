@@ -31,13 +31,13 @@ from .parse import (
 )
 
 
-class DeepSeekV32GrammarImpl(GrammarImplBase):
+def dsml_grammar(calls: str, prefix: str = "｜DSML｜") -> TriggeredMultipleToolsGrammar:
     argument_string = ArgumentGrammar(
-        '<｜DSML｜parameter name="{}" string="true">{}</｜DSML｜parameter>\n',
+        f'<{prefix}parameter name="{{}}" string="true">{{}}</{prefix}parameter>\n',
         arg_value=PlainTextArgValueGrammar(),
     )
     argument_json = ArgumentGrammar(
-        '<｜DSML｜parameter name="{}" string="false">{}</｜DSML｜parameter>\n',
+        f'<{prefix}parameter name="{{}}" string="false">{{}}</{prefix}parameter>\n',
         arg_value=JsonArgValueGrammar(),
     )
     argument = TypeDispatchArgumentGrammar(
@@ -45,18 +45,16 @@ class DeepSeekV32GrammarImpl(GrammarImplBase):
     )
     arguments = ArgumentsGrammar(argument=argument, separator="")
     tool = ToolGrammar(
-        '<｜DSML｜invoke name="{}">\n{}</｜DSML｜invoke>',
+        f'<{prefix}invoke name="{{}}">\n{{}}</{prefix}invoke>',
         arguments=arguments,
     )
-    tools = TriggeredMultipleToolsGrammar(
-        "<｜DSML｜function_calls>\n{}\n{}\n</｜DSML｜function_calls>",
-        tool=tool,
-        trigger="<｜DSML｜function_calls>",
+    tag = prefix + calls
+    return TriggeredMultipleToolsGrammar(
+        f"<{tag}>\n{{}}\n{{}}\n</{tag}>", tool=tool, trigger=f"<{tag}>"
     )
-    root_grammar = tools
 
 
-class DeepSeekV32ParserImpl(ToolParserImplBase):
+def dsml_parser(calls: str, prefix: str = "｜DSML｜") -> FallbackTriggeredParser:
     arg_type = TypeDispatchParser(
         {"string": SequenceParser("true")}, default=SequenceParser("false")
     )
@@ -69,19 +67,28 @@ class DeepSeekV32ParserImpl(ToolParserImplBase):
     )
 
     arguments = TriggeredParser(
-        "<｜DSML｜parameter {}</｜DSML｜parameter>",
+        f"<{prefix}parameter {{}}</{prefix}parameter>",
         parser=argument,
     )
     tool = SequenceParser('name="{}">\n{}', parsers=[NameParser(), arguments])
     tools = TriggeredParser(
-        "<｜DSML｜invoke {}</｜DSML｜invoke>",
+        f"<{prefix}invoke {{}}</{prefix}invoke>",
         parser=FunctionParser(parser=tool),
     )
-    root_parser = FallbackTriggeredParser(
-        "<｜DSML｜function_calls>{}</｜DSML｜function_calls>",
-        parser=tools,
-        outside_parser=ContentParser(),
+    tag = prefix + calls
+    return FallbackTriggeredParser(
+        f"<{tag}>{{}}</{tag}>", parser=tools, outside_parser=ContentParser()
     )
+
+
+class DeepSeekV32GrammarImpl(GrammarImplBase):
+    root_grammar = dsml_grammar("function_calls")
+    tool = root_grammar.tool
+
+
+class DeepSeekV32ParserImpl(ToolParserImplBase):
+    root_parser = dsml_parser("function_calls")
+    tools = root_parser.parser
 
 
 @register

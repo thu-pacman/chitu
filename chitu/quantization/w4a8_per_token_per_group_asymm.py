@@ -2,8 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
+
 import torch
 
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.base import QuantizedLinearBase
 from chitu.ops.quant import w4a8_gemm_per_token_per_group_asymm, a8_per_token_act_quant
@@ -12,24 +15,28 @@ from chitu.ops.quant import w4a8_gemm_per_token_per_group_asymm, a8_per_token_ac
 @QuantizationRegistry.register_linear(
     "w4a8_per_token_per_group_asymm", "w4a8_per_token_per_group_asymm"
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["w4a8_per_token_per_group_asymm"])
 class W4A8PerTokenPerGroupAsymmLinear(
     QuantizedLinearBase,
 ):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
-        ############################################
-        # No parameters specific to this quantization
-        group_size: int = 128,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
 
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
-        self.group_size = group_size
+        self.group_size = self.weight_kwargs["group_size"]
 
         assert self.in_features % 2 == 0, "in_features must be even for int4 packing"
         self.qweight = torch.nn.Parameter(

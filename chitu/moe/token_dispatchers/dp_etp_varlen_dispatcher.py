@@ -114,7 +114,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         if not isinstance(x, IndexedBatchedRoutedActivation):
@@ -125,7 +125,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
             x,
             topk_weights,
             may_fuse_quant=may_fuse_quant,
-            may_fuse_quant_kwargs=may_fuse_quant_kwargs,
+            may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
             layer_id=layer_id,
         )
 
@@ -135,7 +135,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[IndexedBatchedRoutedActivation, Optional[torch.Tensor]]:
         if not self.enabled_for_step:

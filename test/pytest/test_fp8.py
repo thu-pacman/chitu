@@ -20,7 +20,7 @@ from chitu.utils import ceil_div
 from chitu.global_vars import set_global_args
 from chitu.testing import assert_close, AssertOpCalled
 
-from chitu.optdep import triton
+from chitu.optdep import triton, deep_gemm
 
 
 def init_b_and_b_s(dim, block_size):
@@ -60,7 +60,7 @@ def test_blockfp8_act_quant(
     a_fp8, a_s = record_benchmark.run(
         lambda: blockfp8_act_quant(
             a,
-            scale_block_shape=[block_size, block_size],
+            scale_block_size=block_size,
             round_scale_to_pow2=round_scale_to_pow2,
             impl=impl,
         ),
@@ -71,7 +71,7 @@ def test_blockfp8_act_quant(
     a_fp8_ref, a_s_ref = record_benchmark.run(
         lambda: blockfp8_act_quant(
             a,
-            scale_block_shape=[block_size, block_size],
+            scale_block_size=block_size,
             round_scale_to_pow2=round_scale_to_pow2,
             impl="torch",
         ),
@@ -126,7 +126,7 @@ def test_silu_and_mul_and_blockfp8_act_quant(
         ):
             return blockfp8_act_quant(
                 silu_and_mul(a, swiglu_limit=swiglu_limit, impl=impl),
-                scale_block_shape=[block_size, block_size],
+                scale_block_size=block_size,
                 impl=impl,
             )
 
@@ -135,7 +135,7 @@ def test_silu_and_mul_and_blockfp8_act_quant(
     # Reference: explicitly non-fused op
     a_fp8_ref, a_s_ref = blockfp8_act_quant(
         eval_lazy(silu_and_mul(a, swiglu_limit=swiglu_limit, impl="torch")),
-        scale_block_shape=[block_size, block_size],
+        scale_block_size=block_size,
         impl="torch",
     )
 
@@ -187,7 +187,7 @@ def test_silu_and_mul_oai_and_blockfp8_act_quant_lazy_fusion(
                     swiglu_beta=swiglu_beta,
                     impl="triton",
                 ),
-                scale_block_shape=[block_size, block_size],
+                scale_block_size=block_size,
                 impl="triton",
             )
 
@@ -203,7 +203,7 @@ def test_silu_and_mul_oai_and_blockfp8_act_quant_lazy_fusion(
                 impl="torch",
             )
         ),
-        scale_block_shape=[block_size, block_size],
+        scale_block_size=block_size,
         impl="torch",
     )
 
@@ -240,7 +240,7 @@ def test_silu_and_mul_and_blockfp8_act_quant_with_expert_mask(
         lambda: silu_and_mul_and_blockfp8_act_quant(
             a,
             expert_n_tokens=expert_n_tokens,
-            scale_block_shape=[block_size, block_size],
+            scale_block_size=block_size,
             swiglu_limit=swiglu_limit,
         ),
         N=N,
@@ -250,7 +250,7 @@ def test_silu_and_mul_and_blockfp8_act_quant_with_expert_mask(
         eval_lazy(
             silu_and_mul(a, expert_n_tokens=expert_n_tokens, swiglu_limit=swiglu_limit)
         ),
-        scale_block_shape=[block_size, block_size],
+        scale_block_size=block_size,
     )
 
     # fp8 does not support masked_fill, so cast them to bf16 to check
@@ -287,7 +287,7 @@ def test_dequanted_gemm_is_close_to_fp8_gemm(
     a = torch.randn(bs, dim, dtype=dtype, device="cuda")
     b, b_s = init_b_and_b_s(dim, block_size)
 
-    a_fp8, a_s = blockfp8_act_quant(a, scale_block_shape=[block_size, block_size])
+    a_fp8, a_s = blockfp8_act_quant(a, scale_block_size=block_size)
 
     std_y = record_benchmark.run(
         lambda: blockfp8_gemm(a_fp8, a_s, b, b_s),
@@ -443,10 +443,10 @@ def test_blockfp8_index_score_dense_dsv32(
     b, m, n, h, d, block_size, causal, impl, record_benchmark
 ):
     q_bf16 = torch.randn(b, m, h, d, dtype=torch.bfloat16, device="cuda")
-    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_shape=[block_size, block_size])
+    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_size=block_size)
 
     k_bf16 = torch.randn(b, n, d, dtype=torch.bfloat16, device="cuda")
-    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_shape=[block_size, block_size])
+    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_size=block_size)
 
     output = record_benchmark.run(
         lambda: blockfp8_index_score_dense_dsv32(
@@ -492,12 +492,12 @@ def test_blockfp8_index_score_ragged_q_dense_k_dsv32(
     q_bf16 = torch.randn(
         seq_len_delta.delta_total_len, h, d, dtype=torch.bfloat16, device="cuda"
     )
-    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_shape=[block_size, block_size])
+    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_size=block_size)
 
     k_bf16 = torch.randn(
         b, seq_len_delta.new.max_len, d, dtype=torch.bfloat16, device="cuda"
     )
-    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_shape=[block_size, block_size])
+    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_size=block_size)
 
     output = record_benchmark.run(
         lambda: blockfp8_index_score_ragged_q_dense_k_dsv32(
@@ -554,10 +554,10 @@ def test_blockfp8_index_score_ragged_q_paged_k_dsv32(
     q_bf16 = torch.randn(
         seq_len_delta.delta_total_len, h, d, dtype=torch.bfloat16, device="cuda"
     )
-    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_shape=[block_size, block_size])
+    q_fp8, q_s = blockfp8_act_quant(q_bf16, scale_block_size=block_size)
 
     k_bf16 = torch.randn(n_pages, page_size, d, dtype=torch.bfloat16, device="cuda")
-    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_shape=[block_size, block_size])
+    k_fp8, k_s = blockfp8_act_quant(k_bf16, scale_block_size=block_size)
 
     page_table = torch.randperm(n_pages, device="cuda", dtype=torch.int32).view(
         b, page_cnt_per_sample
@@ -715,3 +715,63 @@ def test_blockfp8_weight_quant_auto_selects_impl_by_raise_lower_bit_float_to():
     with AssertOpCalled("blockfp8_weight_quant", "torch"):
         torch_q, _ = blockfp8_weight_quant(w)
     assert torch_q.dtype == torch.float8_e4m3fn
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not deep_gemm, reason="deep_gemm is not available")
+@pytest.mark.skipif(not triton, reason="triton is not available")
+def test_blockfp8_moe_auto_selects_impl_by_deepgemm_requirements(monkeypatch):
+    # The DeepGEMM fused-experts implementations require a bf16 default dtype
+    # and UE8M0 (power-of-2) scales on both the weights and the activations on
+    # sm_10x. The auto selection must resolve an input violating a requirement
+    # to Triton - or refuse, for the DeepGEMM-only per-expert-dense shape -
+    # instead of selecting DeepGEMM and failing its runtime check.
+    from chitu.quantization.blockfp8 import (
+        fused_experts_no_sum_blockfp8_indexed,
+        fused_experts_no_sum_blockfp8_per_expert_dense,
+    )
+
+    set_global_args(
+        OmegaConf.create({"infer": {"raise_lower_bit_float_to": "float8_e4m3fn"}}),
+        need_ensure=False,
+        need_preprocess=False,
+    )
+    # The DeepGEMM requirement checks read the default dtype; pin it instead of
+    # depending on whatever the preceding tests left.
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+
+    def resolve(weight_round, act_round):
+        return fused_experts_no_sum_blockfp8_indexed.resolve_impl(
+            block_shape=[128, 128],
+            weight_round_scale_to_pow2=weight_round,
+            act_round_scale_to_pow2=act_round,
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 0))
+
+    # Pow2 scales on both sides keep DeepGEMM eligible on sm_10x.
+    assert resolve(True, True) == "deepgemm"
+    # A non-pow2 scale on either side resolves to Triton.
+    assert resolve(False, True) == "triton"
+    assert resolve(True, False) == "triton"
+    assert resolve(False, False) == "triton"
+
+    # A non-bf16 default dtype resolves to Triton as well.
+    with monkeypatch.context() as m:
+        m.setattr(torch, "get_default_dtype", lambda: torch.float32)
+        assert resolve(True, True) == "triton"
+
+    # On sm_9x DeepGEMM runs FP32 scales: the round flags are irrelevant.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (9, 0))
+    assert resolve(False, False) == "deepgemm"
+
+    # The per-expert-dense shape has no Triton implementation, so an input
+    # DeepGEMM cannot run is refused; the caller falls back to the per-expert
+    # path.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 0))
+    with pytest.raises(NotImplementedError):
+        fused_experts_no_sum_blockfp8_per_expert_dense.resolve_impl(
+            block_shape=[128, 128],
+            weight_round_scale_to_pow2=False,
+            act_round_scale_to_pow2=True,
+        )

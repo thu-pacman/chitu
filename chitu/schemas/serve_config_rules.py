@@ -117,6 +117,7 @@ class ServeConfigRules(Callback):
             if model_type not in [
                 "deepseek-v3",
                 "deepseek-v4",
+                "deepseek-v4.1",
                 "kimi-k2-5",
                 "kimi-k3",
                 "glm-5-2",

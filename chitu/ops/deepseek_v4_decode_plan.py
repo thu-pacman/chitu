@@ -17,6 +17,36 @@ from typing import Optional
 import torch
 
 
+def project_fp32(fn, x: torch.Tensor, width: int = 1):
+    """Keep FP32 reductions on the GEMM path when a batch shrinks to one.
+
+    A singleton switches cuBLAS to GEMV. Its different reduction order can
+    change the mHC residual and, after quantization, the greedy token.
+    """
+    if x.size(0) == 1:
+        return fn(x.expand(2, -1).contiguous())[:1]
+    if x.size(0) == width:
+        # All rows belong to one request. Splitting would reintroduce GEMV.
+        return fn(x)
+    return apply_per_position(fn, width, x)
+
+
+def apply_per_position(fn, width: int, *rows):
+    """Preserve the ordinary decode batch shape for numerically sensitive ops.
+
+    Verify packs [request, position] into one axis. Larger GEMMs and FlashMLA
+    batches can choose different reduction orders, changing greedy decisions.
+    Keep the expensive quantized projections and expert dispatch batched.
+    """
+    if width == 1:
+        return fn(*rows)
+    outputs = [
+        fn(*(row[i::width].contiguous() if row is not None else None for row in rows))
+        for i in range(width)
+    ]
+    return torch.stack(outputs, dim=1).flatten(0, 1)
+
+
 @dataclass(frozen=True)
 class DeepSeekV4DecodeCompressPlan:
     """Per-request facts needed by decode compression and cache writeback."""
