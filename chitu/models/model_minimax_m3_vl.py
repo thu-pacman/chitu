@@ -228,6 +228,7 @@ class MiniMaxM3VLIndexer(nn.Module):
             idx_k,
             seq_len_delta.delta_position_ids_tensor_device,
             seq_len_delta.delta_seq_ids_tensor_device,
+            use_i64_offsets=cache_accessor.use_i64_offsets,
         )
 
     @staticmethod
@@ -765,12 +766,14 @@ def _append_main_kv_dense(
         k,
         seq_len_delta.delta_position_ids_tensor_device,
         seq_len_delta.delta_seq_ids_tensor_device,
+        use_i64_offsets=cache_accessor.use_i64_offsets,
     )
     append_to_dense_kv_cache(
         cache_accessor.v,
         v,
         seq_len_delta.delta_position_ids_tensor_device,
         seq_len_delta.delta_seq_ids_tensor_device,
+        use_i64_offsets=cache_accessor.use_i64_offsets,
     )
     if seq_len_delta.old.max_len > 0:
         pos = seq_len_delta.new.position_ids_tensor_device

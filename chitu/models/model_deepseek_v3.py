@@ -1047,6 +1047,7 @@ class AttentionDeepSeekV3(Attention):
                 seq_len_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache_accessor.get_page_ids,
                 get_offs_in_page=kv_cache_accessor.get_offs_in_page,
+                use_i64_offsets=kv_cache_accessor.use_i64_offsets,
             )
         elif "kv_lora" in kv_cache_accessor.kv and "k_pe" in kv_cache_accessor.kv:
             append_to_paged_kv_cache(
@@ -1057,6 +1058,7 @@ class AttentionDeepSeekV3(Attention):
                 seq_len_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache_accessor.get_page_ids,
                 get_offs_in_page=kv_cache_accessor.get_offs_in_page,
+                use_i64_offsets=kv_cache_accessor.use_i64_offsets,
             )
             append_to_paged_kv_cache(
                 kv_cache_accessor.kv["k_pe"],
@@ -1066,6 +1068,7 @@ class AttentionDeepSeekV3(Attention):
                 seq_len_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache_accessor.get_page_ids,
                 get_offs_in_page=kv_cache_accessor.get_offs_in_page,
+                use_i64_offsets=kv_cache_accessor.use_i64_offsets,
             )
         else:
             raise ValueError(
@@ -1085,6 +1088,7 @@ class AttentionDeepSeekV3(Attention):
                     kv_cache_accessor.block_table,
                     new_pos,
                     new_seq,
+                    use_i64_offsets=kv_cache_accessor.use_i64_offsets,
                 )
                 total_len = latent_full.shape[0]
                 if latent_full.dtype == torch.float8_e5m2:
@@ -1095,12 +1099,14 @@ class AttentionDeepSeekV3(Attention):
                     kv_cache_accessor.block_table,
                     new_pos,
                     new_seq,
+                    use_i64_offsets=kv_cache_accessor.use_i64_offsets,
                 )
                 k_pe_full = read_from_paged_kv_cache(
                     kv_cache_accessor.kv["k_pe"],
                     kv_cache_accessor.block_table,
                     new_pos,
                     new_seq,
+                    use_i64_offsets=kv_cache_accessor.use_i64_offsets,
                 )
                 total_len = kv_lora_full.shape[0]
                 latent_full = torch.cat(

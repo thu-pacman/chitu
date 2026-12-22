@@ -48,10 +48,15 @@ def _fwd_kernel(
     IS_CAUSAL: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
     start_m = tl.program_id(2)
+    if USE_I64_OFFSET:
+        cur_batch = cur_batch.to(tl.int64)
+        cur_head = cur_head.to(tl.int64)
+        start_m = start_m.to(tl.int64)
 
     cur_kv_head = cur_head // kv_group_num
 
@@ -60,6 +65,9 @@ def _fwd_kernel(
     cur_batch_qo_offset = cur_batch_kv_seq_len - cur_batch_qo_seq_len
     cur_batch_in_all_qo_start_index = tl.load(QO_Start_Loc + cur_batch)
     cur_batch_in_all_kv_start_index = tl.load(KV_Start_Loc + cur_batch)
+    if USE_I64_OFFSET:
+        cur_batch_in_all_qo_start_index = cur_batch_in_all_qo_start_index.to(tl.int64)
+        cur_batch_in_all_kv_start_index = cur_batch_in_all_kv_start_index.to(tl.int64)
     block_start_loc = BLOCK_M * start_m
 
     # initialize offsets
@@ -225,6 +233,14 @@ def prefill_ragged_qkvo_triton(
     assert v.stride(-1) == 1
     assert o.stride(-1) == 1
 
+    max_offset = max(
+        max(t.shape[0] - 1, 0) * t.stride(0)
+        + max(t.shape[1] - 1, 0) * t.stride(1)
+        + max(t.shape[2] - 1, 0) * t.stride(2)
+        for t in (q, k, v, o)
+    )
+    use_i64 = max_offset > 2**31 - 1
+
     _fwd_kernel[grid](
         q,
         k,
@@ -253,4 +269,5 @@ def prefill_ragged_qkvo_triton(
         num_stages=1,
         Lk=Lk,
         Lv=Lv,
+        USE_I64_OFFSET=use_i64,
     )

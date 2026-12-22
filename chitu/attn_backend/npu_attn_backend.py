@@ -622,6 +622,7 @@ class NpuAttnBackend(RefAttnBackend):
                 k,
                 seq_len_delta.delta_position_ids_tensor_device,
                 seq_len_delta.delta_seq_ids_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
                 impl="torch" if self.args.models.type == "deepseek-v3" else "torch_npu",
             )
         if v is not None:
@@ -630,6 +631,7 @@ class NpuAttnBackend(RefAttnBackend):
                 v,
                 seq_len_delta.delta_position_ids_tensor_device,
                 seq_len_delta.delta_seq_ids_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
                 impl="torch" if self.args.models.type == "deepseek-v3" else "torch_npu",
             )
 
@@ -728,6 +730,7 @@ class NpuAttnBackend(RefAttnBackend):
                 seq_len_delta.old.lens_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
         if v is not None:
             append_to_paged_kv_cache(
@@ -737,6 +740,7 @@ class NpuAttnBackend(RefAttnBackend):
                 seq_len_delta.old.lens_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
 
         if softmax_scale is None:
@@ -837,6 +841,7 @@ class NpuAttnBackend(RefAttnBackend):
             seq_len_delta.old.lens_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         append_to_paged_kv_cache(
             kv_cache.kv["k_pe"],
@@ -845,6 +850,7 @@ class NpuAttnBackend(RefAttnBackend):
             seq_len_delta.old.lens_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         c_kv_cache = kv_cache.kv["kv_lora"]
         k_rope_cache = kv_cache.kv["k_pe"]
@@ -944,6 +950,7 @@ class NpuAttnBackend(RefAttnBackend):
             seq_len_delta.old.lens_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         append_to_paged_kv_cache(
             kv_cache.kv["k_pe"],
@@ -952,6 +959,7 @@ class NpuAttnBackend(RefAttnBackend):
             seq_len_delta.old.lens_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
 
         c_kv_cache = kv_cache.kv["kv_lora"]  # [n_pages, block_size, kv_lora_rank]

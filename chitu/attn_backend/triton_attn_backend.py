@@ -125,6 +125,7 @@ def _append_mla_kv_to_paged_cache(
             append_seq_ids,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         return packed[..., :kv_lora_rank], packed[..., kv_lora_rank:]
 
@@ -138,6 +139,7 @@ def _append_mla_kv_to_paged_cache(
             append_seq_ids,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         append_to_paged_kv_cache(
             k_pe,
@@ -147,6 +149,7 @@ def _append_mla_kv_to_paged_cache(
             append_seq_ids,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
         return kv_lora, k_pe
 
@@ -353,7 +356,10 @@ class TritonAttnBackend(RefAttnBackend):
 
         if "kv_lora_k_pe" in kv_cache.kv:
             append_to_dense_kv_cache(
-                kv_cache.kv["kv_lora_k_pe"], kv, seq_len_delta.old.lens_tensor_device
+                kv_cache.kv["kv_lora_k_pe"],
+                kv,
+                seq_len_delta.old.lens_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             assert kv_cache.kv["kv_lora_k_pe"].ndim == 3  # (batch_size, seq_len, dim)
             k_pe_cache = kv_cache.kv["kv_lora_k_pe"][..., kv_lora_rank:]
@@ -363,11 +369,13 @@ class TritonAttnBackend(RefAttnBackend):
                 kv_cache.kv["kv_lora"],
                 kv[..., :kv_lora_rank],
                 seq_len_delta.old.lens_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_dense_kv_cache(
                 kv_cache.kv["k_pe"],
                 kv[..., kv_lora_rank:],
                 seq_len_delta.old.lens_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             assert kv_cache.kv["kv_lora"].ndim == 3  # (batch_size, seq_len, dim)
             assert kv_cache.kv["k_pe"].ndim == 3  # (batch_size, seq_len, dim)
@@ -414,6 +422,7 @@ class TritonAttnBackend(RefAttnBackend):
             num_kv_splits,
             softmax_scale,
             topk_indices,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
 
         return o.view(B, local_n_heads, kv_lora_rank)
@@ -496,6 +505,7 @@ class TritonAttnBackend(RefAttnBackend):
             softmax_scale,
             PAGE_SIZE,
             topk_indices,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
 
         return o.view(B, local_n_heads, kv_lora_rank)
@@ -560,10 +570,16 @@ class TritonAttnBackend(RefAttnBackend):
         if k is not None:
             assert v is not None
             append_to_dense_kv_cache(
-                kv_cache.k, k.contiguous(), seq_len_delta.old.lens_tensor_device
+                kv_cache.k,
+                k.contiguous(),
+                seq_len_delta.old.lens_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_dense_kv_cache(
-                kv_cache.v, v.contiguous(), seq_len_delta.old.lens_tensor_device
+                kv_cache.v,
+                v.contiguous(),
+                seq_len_delta.old.lens_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
 
         arange = einops.rearrange(
@@ -601,6 +617,7 @@ class TritonAttnBackend(RefAttnBackend):
             softmax_scale=softmax_scale,
             causal=True,
             local_mask=local_mask,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
 
         # Legacy shape change. TODO: Remve this
@@ -665,6 +682,7 @@ class TritonAttnBackend(RefAttnBackend):
                 append_seq_ids,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_paged_kv_cache(
                 kv_cache.v,
@@ -674,6 +692,7 @@ class TritonAttnBackend(RefAttnBackend):
                 append_seq_ids,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
         else:
             assert False
@@ -713,6 +732,7 @@ class TritonAttnBackend(RefAttnBackend):
             softmax_scale,
             PAGE_SIZE,
             logit_cap=softcap,
+            use_i64_offsets=kv_cache.use_i64_offsets,
         )
 
         # Legacy shape change. TODO: Remve this

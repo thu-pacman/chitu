@@ -972,6 +972,7 @@ class AttnBackend(abc.ABC):
                 cache_accessor.block_table,
                 positions.contiguous(),
                 cache_seq_ids.contiguous(),
+                use_i64_offsets=cache_accessor.use_i64_offsets,
             )
 
         if isinstance(cache_accessor, DenseKVCacheAccessor):
@@ -1358,6 +1359,7 @@ class AttnBackend(abc.ABC):
                     kv_cache.block_table,
                     seq_len_delta.new.position_ids_tensor_device,
                     seq_len_delta.new.seq_ids_tensor_device,
+                    use_i64_offsets=kv_cache.use_i64_offsets,
                 )
         if v is not None:
             assert kv_cache.v is not None
@@ -1377,6 +1379,7 @@ class AttnBackend(abc.ABC):
                     kv_cache.block_table,
                     seq_len_delta.new.position_ids_tensor_device,
                     seq_len_delta.new.seq_ids_tensor_device,
+                    use_i64_offsets=kv_cache.use_i64_offsets,
                 )
         descales = {}
         if any(s is not None for s in (q_descale, k_descale, v_descale)):
@@ -1766,6 +1769,7 @@ class AttnBackend(abc.ABC):
                 kv,
                 append_delta.delta_position_ids_tensor_device,
                 append_delta.delta_seq_ids_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             if seq_len_delta.old.max_len > 0:  # The >1st chunks in chunked prefill
                 kv = read_from_dense_kv_cache(
@@ -1779,12 +1783,14 @@ class AttnBackend(abc.ABC):
                 kv[..., :kv_lora_rank],
                 append_delta.delta_position_ids_tensor_device,
                 append_delta.delta_seq_ids_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_dense_kv_cache(
                 kv_cache.kv["k_pe"],
                 kv[..., kv_lora_rank:],
                 append_delta.delta_position_ids_tensor_device,
                 append_delta.delta_seq_ids_tensor_device,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             if seq_len_delta.old.max_len > 0:  # The >1st chunks in chunked prefill
                 kv = torch.cat(
@@ -1852,6 +1858,7 @@ class AttnBackend(abc.ABC):
                 append_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             if seq_len_delta.old.max_len > 0:  # The >1st chunks in chunked prefilling
                 kv = read_from_paged_kv_cache(
@@ -1859,6 +1866,7 @@ class AttnBackend(abc.ABC):
                     kv_cache.block_table,
                     seq_len_delta.new.position_ids_tensor_device,
                     seq_len_delta.new.seq_ids_tensor_device,
+                    use_i64_offsets=kv_cache.use_i64_offsets,
                 )
         elif "kv_lora" in kv_cache.kv and "k_pe" in kv_cache.kv:
             append_to_paged_kv_cache(
@@ -1869,6 +1877,7 @@ class AttnBackend(abc.ABC):
                 append_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             append_to_paged_kv_cache(
                 kv_cache.kv["k_pe"],
@@ -1878,6 +1887,7 @@ class AttnBackend(abc.ABC):
                 append_delta.delta_seq_ids_tensor_device,
                 get_page_ids=kv_cache.get_page_ids,
                 get_offs_in_page=kv_cache.get_offs_in_page,
+                use_i64_offsets=kv_cache.use_i64_offsets,
             )
             if seq_len_delta.old.max_len > 0:  # The >1st chunks in chunked prefilling
                 kv = torch.cat(
@@ -1887,12 +1897,14 @@ class AttnBackend(abc.ABC):
                             kv_cache.block_table,
                             seq_len_delta.new.position_ids_tensor_device,
                             seq_len_delta.new.seq_ids_tensor_device,
+                            use_i64_offsets=kv_cache.use_i64_offsets,
                         ),
                         read_from_paged_kv_cache(
                             kv_cache.kv["k_pe"],
                             kv_cache.block_table,
                             seq_len_delta.new.position_ids_tensor_device,
                             seq_len_delta.new.seq_ids_tensor_device,
+                            use_i64_offsets=kv_cache.use_i64_offsets,
                         ),
                     ],
                     dim=-1,
