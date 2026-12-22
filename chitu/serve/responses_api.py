@@ -742,6 +742,9 @@ def responses_input_to_internal(
             )
             continue
 
+        if item_type == "reasoning":
+            continue
+
         flush_tool_calls()
 
         if item_type in {"function_call_output", "custom_tool_call_output"}:
@@ -756,9 +759,6 @@ def responses_input_to_internal(
             results.append(
                 {"role": "tool", "tool_call_id": call_id, "content": output_text}
             )
-            continue
-
-        if item_type == "reasoning":
             continue
 
         if item_type == "message" or "role" in item:

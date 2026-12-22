@@ -97,6 +97,43 @@ def test_responses_input_to_internal_supports_tool_roundtrip_items():
     ]
 
 
+def test_responses_input_to_internal_reasoning_between_tool_calls():
+    call_a = {
+        "type": "function_call",
+        "call_id": "call_a",
+        "name": "get_val",
+        "arguments": '{"k":"a"}',
+    }
+    call_b = {
+        "type": "function_call",
+        "call_id": "call_b",
+        "name": "get_val",
+        "arguments": '{"k":"b"}',
+    }
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": []}
+    out_a = {"type": "function_call_output", "call_id": "call_a", "output": "1"}
+    out_b = {"type": "function_call_output", "call_id": "call_b", "output": "2"}
+    user = {"type": "message", "role": "user", "content": "Check a and b."}
+
+    baseline = responses_input_to_internal([user, call_a, call_b, out_a, out_b])
+    with_reasoning_between = responses_input_to_internal(
+        [user, call_a, reasoning, call_b, out_a, out_b]
+    )
+    with_reasoning_before = responses_input_to_internal(
+        [user, reasoning, call_a, call_b, out_a, out_b]
+    )
+
+    assert with_reasoning_between == baseline
+    assert with_reasoning_before == baseline
+    assert [m["role"] for m in with_reasoning_between] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+    ]
+    assert len(with_reasoning_between[1]["tool_calls"]) == 2
+
+
 def test_normalize_response_tools_accepts_flat_shape():
     tools = [
         {
