@@ -18,6 +18,7 @@ if not DOC_GENERATION:
     from .utils import (
         get_tool_parser_cls,
         parse_stream_by_parser,
+        safe_parse_string,
         adjust_message_for_tool_calls,
         patch_chat_template,
         build_grammar,

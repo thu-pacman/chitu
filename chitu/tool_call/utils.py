@@ -59,6 +59,7 @@ class StreamAdapter:
         self.stream = aiter(stream)
         self.chunk = None
         self.not_end = True
+        self.delivered = False  # current chunk already handed to a consumer
 
     async def filtered(self, states: Collection[OutputState]):
         """Yield the text of chunks classified in ``states``.
@@ -76,10 +77,12 @@ class StreamAdapter:
                 chunk_state = self.chunk[1]
                 if chunk_state not in states and chunk_state not in DELIMITER_STATES:
                     return
-                if self.chunk[0]:
+                if self.chunk[0] and not self.delivered:
+                    self.delivered = True
                     yield self.chunk[0]
             try:
                 self.chunk = await anext(self.stream)
+                self.delivered = False
             except StopAsyncIteration:
                 self.not_end = False
 
@@ -150,22 +153,43 @@ async def parse_stream_by_parser(
             parser_states = (OutputState.TOOL,)
         else:
             parser_states = (OutputState.OUTPUT_OR_TOOL,)
-        async for item in parser.parse_stream(adapter.filtered(parser_states)):
-            if isinstance(item, ChoiceDelta):
-                warn_plain_text(item)
-                yield adapter.wrap(item)
-            else:
-                async for chunk in item:
-                    warn_plain_text(chunk)
-                    yield adapter.wrap(chunk)
+        try:
+            async for item in parser.parse_stream(adapter.filtered(parser_states)):
+                if isinstance(item, ChoiceDelta):
+                    warn_plain_text(item)
+                    yield adapter.wrap(item)
+                else:
+                    async for chunk in item:
+                        warn_plain_text(chunk)
+                        yield adapter.wrap(chunk)
+        except Exception:
+            # A tool-call parse failure must never drop the response (and its
+            # usage): log it and pass the rest of the output through as content.
+            logger.exception(
+                "tool parser %s failed; passing remaining output through as content",
+                type(parser).__name__,
+            )
+            async for chunk in adapter.filtered(parser_states):
+                yield adapter.wrap(ChoiceDelta(content=chunk))
+
+
+def safe_parse_string(parser: AbstractToolParser, content: str):
+    """``parser.parse_string`` that falls back to plain content on failure."""
+    try:
+        return parser.parse_string(content)
+    except Exception:
+        logger.exception(
+            "tool parser %s failed on a full response; returning it as content",
+            type(parser).__name__,
+        )
+        return content, []
 
 
 class InvalidToolCallArgumentsError(ValueError):
     """Raised when a tool call in the message history cannot be rendered.
 
-    Parsers mixing in ``JsonMessageToolParserMixin`` use chat templates that
-    iterate ``tool_calls[].function.arguments`` as a *mapping* (``arguments|items``),
-    so the OpenAI-format JSON *string* must be parsed into an object before
+    Chat templates may iterate ``tool_calls[].function.arguments`` as a mapping,
+    so the OpenAI-format JSON string must be parsed into an object before
     templating. A tool call whose ``function`` is not an object cannot be
     rendered and is rejected as an invalid request (HTTP 400) instead of a
     server error (HTTP 500). Unparsable ``arguments`` are replayed instead of
@@ -205,6 +229,15 @@ def _arguments_as_mapping(arguments: Any) -> dict:
 
 
 def adjust_message_for_tool_calls(message: list):
+    """Make assistant ``tool_calls[].function.arguments`` a mapping for templates.
+
+    The OpenAI API carries ``arguments`` as a JSON string, but chat templates
+    for ``JsonMessageToolParserMixin`` parsers (e.g. GLM-5.x calls
+    ``tc.arguments.items()``) expect a mapping. Parse the string for those
+    parsers. Other parsers, such as DeepSeek's DSV32/DSV4 encoders, expect the
+    original JSON string. A dict is kept as is; invalid text is replayed as
+    ``{"_raw": ...}`` so a truncated history does not break the request.
+    """
     parser_cls = get_tool_parser_cls()
     if not issubclass(parser_cls, JsonMessageToolParserMixin):
         return message
