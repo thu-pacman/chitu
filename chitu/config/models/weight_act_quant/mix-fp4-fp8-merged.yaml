@@ -10,7 +10,7 @@
     - regex : '\.gate\.'
       weight_type : blockfp8
       act_type    : blockfp8
-      kwargs:
+      weight_kwargs:
         scale_block_shape: [128, 128]
     - regex : '\.layers\.'
       weight_type : blockfp4_merged

@@ -19,7 +19,7 @@ weight_act_quant:
     - regex: '^\.(?:model\.language_model\.)?layers\.\d+\.mlp\.(?:(?:shared_experts\.)?(?:gate_proj|gate_up_proj|up_proj|down_proj)|experts|moe)\.'
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_dtype: bfloat16
         weight_scale_has_singleton_last_dim: true
     # Full-attention layers plus MTP layer 45; KDA o_proj stays BF16.
@@ -27,6 +27,6 @@ weight_act_quant:
       layers: [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 45]
       weight_type : w8a8_per_token_per_channel_dyn
       act_type    : w8a8_per_token_per_channel_dyn
-      kwargs:
+      weight_kwargs:
         weight_scale_dtype: bfloat16
         weight_scale_has_singleton_last_dim: true

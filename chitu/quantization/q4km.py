@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import torch
 import ctypes
@@ -32,8 +33,6 @@ class MoeExpertsDeepSeekV3CPUInfer(QuantizedMoeExpertsUnmerged):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -42,9 +41,8 @@ class MoeExpertsDeepSeekV3CPUInfer(QuantizedMoeExpertsUnmerged):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
-        ggml_type: str,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -54,7 +52,13 @@ class MoeExpertsDeepSeekV3CPUInfer(QuantizedMoeExpertsUnmerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+
+        # The GGML block type of the checkpoint (e.g. q4k, q6k); rules must set
+        # it in `weight_kwargs` (the kwargs spec marks it required).
+        ggml_type = self.weight_kwargs["ggml_type"]
 
         self.max_batch_size = get_global_args().infer.max_batch_size
 

@@ -146,23 +146,6 @@ def _moe_fp8_candidate_configs(
     return [dict(cfg) for cfg in _build_block_shape_kernel_configs(block_shape)]
 
 
-def _moe_fp8_activation_round_scale_to_pow2(
-    *,
-    round_scale_to_pow2: bool,
-    weight_scale: Optional[torch.Tensor],
-    block_shape: Optional[list[int]],
-) -> bool:
-    if (
-        weight_scale is not None
-        and weight_scale.dtype == torch.uint8
-        and block_shape is not None
-    ):
-        # MXFP8 weights use E8M0 scales, but activation scales can stay FP32
-        # while still using W8A8 tensor-core GEMM.
-        return False
-    return round_scale_to_pow2
-
-
 def _prepend_default_config_candidate(
     default_config: dict[str, Any],
     candidates: list[dict[str, Any]],
@@ -844,8 +827,10 @@ def fused_experts_fp8_key(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -858,7 +843,7 @@ def fused_experts_fp8_key(
         activation,
         _safe_block_shape_tuple(block_shape),
         weight_only,
-        round_scale_to_pow2,
+        act_round_scale_to_pow2,
     )
     return _build_moe_autotune_key(hidden_states, w1, w2, m_bucket, key_extra)
 
@@ -873,8 +858,10 @@ def fused_experts_fp8_config_candidates(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -901,8 +888,10 @@ def fused_experts_fp8(
     a1_scale: Optional[torch.Tensor] = None,
     a2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -913,6 +902,10 @@ def fused_experts_fp8(
     n_local_experts = w1.shape[0]
     M, _ = hidden_states.activation.shape
     E, N, _ = w1.shape
+    # The act quant's K-group: the act scheme's, defaulting to the weight's
+    # (the classes validate the two are equal).
+    if act_scale_block_size is None:
+        act_scale_block_size = block_shape[1]
     has_pre_quantized_activation_scale = isinstance(
         hidden_states, IndexedBatchedRoutedActivationWithScale
     )
@@ -973,12 +966,8 @@ def fused_experts_fp8(
         block_n, block_k = block_shape
         hidden_states_activation, a1_scale = blockfp8_act_quant(
             hidden_states.activation,
-            scale_block_shape=block_shape,
-            round_scale_to_pow2=_moe_fp8_activation_round_scale_to_pow2(
-                round_scale_to_pow2=round_scale_to_pow2,
-                weight_scale=w1_scale,
-                block_shape=block_shape,
-            ),
+            scale_block_size=act_scale_block_size,
+            round_scale_to_pow2=act_round_scale_to_pow2,
         )
     else:
         hidden_states_activation = hidden_states.activation
@@ -1013,12 +1002,8 @@ def fused_experts_fp8(
         block_n, block_k = block_shape
         intermediate_cache2, a2_scale = blockfp8_act_quant(
             intermediate_cache2,
-            scale_block_shape=block_shape,
-            round_scale_to_pow2=_moe_fp8_activation_round_scale_to_pow2(
-                round_scale_to_pow2=round_scale_to_pow2,
-                weight_scale=w2_scale,
-                block_shape=block_shape,
-            ),
+            scale_block_size=act_scale_block_size,
+            round_scale_to_pow2=act_round_scale_to_pow2,
         )
     else:
         a2_scale = None
@@ -1159,7 +1144,7 @@ def fused_experts_blockfp4_key(
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
     experts_start_idx: int = 0,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
 ):
     M = int(hidden_states.activation.shape[0])
@@ -1168,7 +1153,7 @@ def fused_experts_blockfp4_key(
         activation,
         _safe_block_shape_tuple(block_shape),
         weight_only,
-        round_scale_to_pow2,
+        act_round_scale_to_pow2,
     )
     return _build_moe_autotune_key(hidden_states, w1, w2, m_bucket, key_extra)
 
@@ -1187,7 +1172,7 @@ def fused_experts_blockfp4_config_candidates(
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
     experts_start_idx: int = 0,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
 ):
     M = int(hidden_states.activation.shape[0])
@@ -1209,7 +1194,7 @@ def fused_experts_blockfp4_default_config(
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
     experts_start_idx: int = 0,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
 ):
     # Keep historical behavior: when block shape is known, align tile K/N with it.
@@ -1242,7 +1227,7 @@ def fused_experts_blockfp4(
     block_shape: Optional[list[int]] = None,
     weight_only: bool = False,
     experts_start_idx: int = 0,
-    round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     config: Optional[dict[str, Any]] = None,
 ) -> PerTokenBatchedExpertResult:
@@ -1291,12 +1276,8 @@ def fused_experts_blockfp4(
         block_n, block_k = block_shape
         hidden_states_activation, a1_scale = blockfp8_act_quant(
             hidden_states.activation,
-            scale_block_shape=block_shape,
-            round_scale_to_pow2=_moe_fp8_activation_round_scale_to_pow2(
-                round_scale_to_pow2=round_scale_to_pow2,
-                weight_scale=w1_scale,
-                block_shape=block_shape,
-            ),
+            scale_block_size=block_k,
+            round_scale_to_pow2=act_round_scale_to_pow2,
         )
     else:
         hidden_states_activation = hidden_states.activation
@@ -1331,12 +1312,8 @@ def fused_experts_blockfp4(
         block_n, block_k = block_shape
         intermediate_cache2, a2_scale = blockfp8_act_quant(
             intermediate_cache2,
-            scale_block_shape=block_shape,
-            round_scale_to_pow2=_moe_fp8_activation_round_scale_to_pow2(
-                round_scale_to_pow2=round_scale_to_pow2,
-                weight_scale=w2_scale,
-                block_shape=block_shape,
-            ),
+            scale_block_size=block_k,
+            round_scale_to_pow2=act_round_scale_to_pow2,
         )
     fused_moe_kernel_wrapper_blockfp4(
         intermediate_cache2,

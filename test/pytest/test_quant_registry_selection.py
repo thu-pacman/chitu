@@ -45,7 +45,13 @@ from chitu.quantization.registry import QuantizationRegistry
 _TEST_BACKEND = "registry_selection_test"
 
 
-def _register_linear(weight_type, act_type, name, priority=0, when=lambda _: True):
+def _register_linear(
+    weight_type,
+    act_type,
+    name,
+    priority=0,
+    when=lambda weight_kwargs, act_kwargs: True,
+):
     impl = type(name, (QuantizedLinearBase,), {})
     QuantizationRegistry.register_linear(
         weight_type,
@@ -58,12 +64,13 @@ def _register_linear(weight_type, act_type, name, priority=0, when=lambda _: Tru
     return impl
 
 
-def _select_linear(weight_type, act_type, quant_kwargs={}):
+def _select_linear(weight_type, act_type, weight_quant_kwargs={}, act_quant_kwargs={}):
     return QuantizationRegistry._get_quantized_class(
         "linear",
         weight_type,
         act_type,
-        quant_kwargs=quant_kwargs,
+        weight_quant_kwargs=weight_quant_kwargs,
+        act_quant_kwargs=act_quant_kwargs,
         backend_type=_TEST_BACKEND,
     )
 
@@ -131,18 +138,31 @@ class TestActTypeFallbackChain:
         _register_linear("blockfp8", None, "_SyntheticForErrorProbes")
         with pytest.raises(ValueError, match="Unknown weight_type"):
             _select_linear("no_such_weight_type", "blockfp8")
-        with pytest.raises(ValueError, match="not in the fallback chain"):
-            _select_linear("blockfp8", "mxfp4")
+        # An act type outside the fallback chain is served exactly (like the
+        # chainless legacy types), so an unknown one surfaces as "no available
+        # implementation" naming it.
+        with pytest.raises(ValueError, match="No available implementation"):
+            _select_linear("blockfp8", "no_such_act_type")
 
-    def test_kwargs_apply_to_the_requested_pair_even_after_fallback(self):
-        # The user quant_kwargs are keyed by the *requested* (weight_type, act_type)
-        # pair and injected into whatever implementation the chain walk selects, so
-        # a fallback implementation still receives the rule's kwargs.
+    def test_an_unsupported_act_type_falls_back_through_the_chain(self):
+        # The chain is a property of the act schemes alone; which (weight,
+        # act) pairs have implementations comes from the registry. A request
+        # whose exact pair has none - here blockfp8 weights with an mxfp4 act
+        # - proceeds toward less-quantized act schemes, and the blockfp8-act
+        # step serves it (the selection log shows `act=mxfp4 -> blockfp8`).
+        blockfp8_act = _register_linear("blockfp8", "blockfp8", "_SyntheticW8A8")
+        selected = _select_linear("blockfp8", "mxfp4")
+        assert issubclass(selected, blockfp8_act)
+
+    def test_weight_kwargs_apply_to_the_requested_pair_even_after_fallback(self):
+        # The model weight kwargs are keyed by the *requested* (weight_type,
+        # act_type) pair and injected into whatever implementation the chain walk
+        # selects, so a fallback implementation still receives them.
         received = {}
 
         class _SyntheticKwargs(QuantizedLinearBase):
-            def __init__(self, *args, marker=None, **kwargs):
-                received["marker"] = marker
+            def __init__(self, *args, weight_kwargs=None, act_kwargs=None):
+                received["weight_kwargs"] = weight_kwargs
 
         QuantizationRegistry.register_linear(
             "mxfp4",
@@ -153,11 +173,264 @@ class TestActTypeFallbackChain:
         selected = _select_linear(
             "mxfp4",
             "mxfp4",
-            quant_kwargs={("mxfp4", "mxfp4"): {"marker": "injected"}},
+            weight_quant_kwargs={("mxfp4", "mxfp4"): {"block_size": 64}},
         )
         assert selected is not _SyntheticKwargs  # wrapped to inject the kwargs
         selected(2, 2, False)
-        assert received["marker"] == "injected"
+        assert received["weight_kwargs"] == {"block_size": 64}
+
+    def test_act_kwargs_of_the_requested_pair_reach_the_selected_variant(self):
+        # The model act kwargs are keyed by the requested pair like the weight
+        # kwargs; the chain resolves them into the act kwargs of the selected
+        # fallback step.
+        received = {}
+
+        class _SyntheticActKwargs(QuantizedLinearBase):
+            def __init__(self, *args, weight_kwargs=None, act_kwargs=None):
+                received["act_kwargs"] = act_kwargs
+
+        QuantizationRegistry.register_linear(
+            "blockfp4",
+            None,
+            _SyntheticActKwargs,
+            backend_type=_TEST_BACKEND,
+        )
+        selected = _select_linear(
+            "blockfp4",
+            "blockfp4",
+            act_quant_kwargs={("blockfp4", "blockfp4"): {"scale_block_size": 64}},
+        )
+        selected(2, 2, False)
+        # The `none` fallback step drops the act kwargs: no activation
+        # quantization happens there.
+        assert received["act_kwargs"] == {}
+
+
+class TestActVariantFallbackChain:
+    """Variant semantics within one act type of the fallback chains.
+
+    The relaxable act kwargs describe variants of the act scheme (e.g. UE8M0
+    vs FP32 scales, 128- vs 32-wide scale groups). The chain tries the
+    requested variant first and relaxes each declared relaxable key toward
+    the more precise values, enumerating the combinations in descending
+    lexicographic order (the first-declared key varies slowest); it never
+    selects a more aggressively quantizing value of a key.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _drop_test_backend_registrations(self):
+        # The registry is global class state; drop everything this test class
+        # registered so tests cannot see each other's synthetic implementations.
+        yield
+        QuantizationRegistry._linear_registry.pop(_TEST_BACKEND, None)
+
+    def test_variant_fallback_within_the_requested_act_type(self):
+        # A class serving only the FP32-scale variant serves a UE8M0 request
+        # after the chain relaxes the variant.
+        fp32_variant = _register_linear(
+            "blockfp8",
+            "blockfp8",
+            "_SyntheticFp32Var",
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is not True
+            ),
+        )
+        selected = _select_linear(
+            "blockfp8",
+            "blockfp8",
+            act_quant_kwargs={("blockfp8", "blockfp8"): {"round_scale_to_pow2": True}},
+        )
+        assert issubclass(selected, fp32_variant)
+
+    def test_variant_fallback_never_selects_a_stricter_variant(self):
+        # A class serving only the UE8M0 variant must not serve a request for
+        # the default (FP32-scale) variant, even when nothing else is
+        # registered: the fallback only moves toward more precise variants.
+        _register_linear(
+            "blockfp8",
+            "blockfp8",
+            "_SyntheticUe8m0Var",
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is True
+            ),
+        )
+        with pytest.raises(ValueError, match="No available implementation"):
+            _select_linear("blockfp8", "blockfp8")
+
+    def test_requested_variant_is_preferred_over_the_relaxed_one(self):
+        # Priority ranks implementations of one variant only; the relaxed
+        # variant is tried strictly after the requested one, whatever the
+        # priorities are.
+        _register_linear(
+            "blockfp8",
+            "blockfp8",
+            "_SyntheticRelaxedHighPrio",
+            priority=100,
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is not True
+            ),
+        )
+        ue8m0 = _register_linear(
+            "blockfp8",
+            "blockfp8",
+            "_SyntheticUe8m0LowPrio",
+            priority=0,
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is True
+            ),
+        )
+        selected = _select_linear(
+            "blockfp8",
+            "blockfp8",
+            act_quant_kwargs={("blockfp8", "blockfp8"): {"round_scale_to_pow2": True}},
+        )
+        assert issubclass(selected, ue8m0)
+
+    def test_incomparable_fallback_variants_are_tried_in_lexicographic_order(self):
+        # From (round=True, size=128), the incomparable fallbacks (True, 32)
+        # and (False, 128) get a deterministic try order: the later-declared
+        # key relaxes first, so (True, 32) is tried before (False, 128). A
+        # class serving only the (True, 32) combination is selected without
+        # relaxing round.
+        received = {}
+
+        class _SyntheticTrueVar32Size(QuantizedLinearBase):
+            def __init__(self, *args, weight_kwargs=None, act_kwargs=None):
+                received["act_kwargs"] = act_kwargs
+
+        QuantizationRegistry.register_linear(
+            "blockfp8",
+            "blockfp8",
+            _SyntheticTrueVar32Size,
+            backend_type=_TEST_BACKEND,
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is True
+                and act_kwargs.get("scale_block_size") == 32
+            ),
+        )
+        selected = _select_linear(
+            "blockfp8",
+            "blockfp8",
+            act_quant_kwargs={
+                ("blockfp8", "blockfp8"): {
+                    "round_scale_to_pow2": True,
+                    "scale_block_size": 128,
+                }
+            },
+        )
+        assert issubclass(selected, _SyntheticTrueVar32Size)
+        selected(2, 2, False)
+        assert received["act_kwargs"] == {
+            "round_scale_to_pow2": True,
+            "scale_block_size": 32,
+        }
+
+    def test_a_declared_value_without_fallback_values_does_not_relax(self):
+        # `scale_block_size` falls back from 128 to 32; a declared 64 has
+        # no fallback values, so it never relaxes - no implementation serves
+        # the request and the chain falls through to the next act type.
+        _register_linear(
+            "blockfp8",
+            "blockfp8",
+            "_SyntheticFallbackValuesOnly",
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("scale_block_size") in (128, 32)
+            ),
+        )
+        with pytest.raises(ValueError, match="No available implementation"):
+            _select_linear(
+                "blockfp8",
+                "blockfp8",
+                act_quant_kwargs={("blockfp8", "blockfp8"): {"scale_block_size": 64}},
+            )
+
+    def test_an_explicitly_declared_default_is_served_without_fallback(self):
+        # A request declaring `round_scale_to_pow2: False` explicitly is the
+        # default variant: the first step carries the request verbatim, so
+        # the registration serving every variant accepts it and the module
+        # records exactly what the rule declared.
+        default_variant = _register_linear("blockfp8", "blockfp8", "_SyntheticDefault")
+        selected = _select_linear(
+            "blockfp8",
+            "blockfp8",
+            act_quant_kwargs={("blockfp8", "blockfp8"): {"round_scale_to_pow2": False}},
+        )
+        assert issubclass(selected, default_variant)
+
+    def test_non_relaxable_act_kwargs_ride_to_the_selected_fallback_step(self):
+        # `scale_block_size` configures the blockfp8-act fallback of the blockfp4
+        # chain; it rides along to whichever implementation the chain selects.
+        received = {}
+
+        class _SyntheticRiding(QuantizedLinearBase):
+            def __init__(self, *args, weight_kwargs=None, act_kwargs=None):
+                received["act_kwargs"] = act_kwargs
+
+        QuantizationRegistry.register_linear(
+            "blockfp4",
+            "blockfp8",
+            _SyntheticRiding,
+            backend_type=_TEST_BACKEND,
+        )
+        selected = _select_linear(
+            "blockfp4",
+            "blockfp4",
+            act_quant_kwargs={("blockfp4", "blockfp4"): {"scale_block_size": 64}},
+        )
+        selected(2, 2, False)
+        assert received["act_kwargs"] == {"scale_block_size": 64}
+
+    def test_module_reports_the_act_variant_of_the_selected_fallback_step(self):
+        # The module reports the act kwargs of the fallback step the chain
+        # selected, never the requested variant's.
+        received = {}
+
+        class _SyntheticFp32Variant(QuantizedLinearBase):
+            def __init__(self, *args, weight_kwargs=None, act_kwargs=None):
+                received["act_kwargs"] = act_kwargs
+
+        QuantizationRegistry.register_linear(
+            "blockfp8",
+            "blockfp8",
+            _SyntheticFp32Variant,
+            backend_type=_TEST_BACKEND,
+            when=lambda weight_kwargs, act_kwargs: (
+                act_kwargs.get("round_scale_to_pow2") is not True
+            ),
+        )
+        selected = _select_linear(
+            "blockfp8",
+            "blockfp8",
+            act_quant_kwargs={("blockfp8", "blockfp8"): {"round_scale_to_pow2": True}},
+        )
+        selected(2, 2, False)
+        assert received["act_kwargs"] == {"round_scale_to_pow2": False}
+
+    def test_unknown_act_kwargs_are_rejected(self):
+        # Act-kwargs keys outside the act type's allowed set are
+        # misconfigurations; the chain reports them instead of ignoring them.
+        _register_linear("blockfp8", "blockfp8", "_SyntheticForKwargProbe")
+        with pytest.raises(ValueError, match="not valid for act_type 'blockfp8'"):
+            _select_linear(
+                "blockfp8",
+                "blockfp8",
+                act_quant_kwargs={
+                    ("blockfp8", "blockfp8"): {"no_such_act_kwarg": True}
+                },
+            )
+
+    def test_relaxable_kwargs_of_other_act_types_are_rejected(self):
+        # A blockfp4-act request cannot carry the blockfp8 variant's key: the
+        # request describes one act scheme.
+        _register_linear("blockfp4", "blockfp4", "_SyntheticForCrossProbe")
+        with pytest.raises(ValueError, match="not valid for act_type 'blockfp4'"):
+            _select_linear(
+                "blockfp4",
+                "blockfp4",
+                act_quant_kwargs={
+                    ("blockfp4", "blockfp4"): {"round_scale_to_pow2": True}
+                },
+            )
 
 
 class TestBlockfp8ActTypeSelection:
@@ -200,7 +473,8 @@ class TestBlockfp8ActTypeSelection:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, Blockfp8LinearWeightOnly)
-        assert selected.act_type is None
+        module = selected(2, 2, False)
+        assert module.act_type is None
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
     def test_hard_mode_selects_a_blockfp8_act_implementation(self):
@@ -212,7 +486,74 @@ class TestBlockfp8ActTypeSelection:
         )
         assert issubclass(selected, Blockfp8Linear)
         assert not issubclass(selected, Blockfp8LinearWeightOnly)
-        assert selected.act_type == "blockfp8"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp8"
+
+    def test_declared_act_scale_block_size_falls_back_to_the_weight_scale_blocks(
+        self,
+    ):
+        # The act quant's K-axis scale block size may be declared (e.g.
+        # MXFP8's per-token 32-wide groups). The GEMM kernels index the act
+        # and weight scale grids with the same K-group, so a declared size
+        # that differs from the weight's has no available implementation (the
+        # `when=` alignment guard) - the fallback chain then relaxes the
+        # declared size through its fallback values to the weight's K group.
+        set_global_args(
+            OmegaConf.create(
+                {
+                    "infer": {
+                        "raise_lower_bit_float_to": "float8_e4m3fn",
+                        "op_impl": "auto",
+                    },
+                    "models": {
+                        "name": "Test-Model",
+                        "weight_act_quant": {
+                            "rules": [
+                                {
+                                    "regex": "layers\\.",
+                                    "weight_type": "blockfp8",
+                                    "act_type": "blockfp8",
+                                    "weight_kwargs": {
+                                        "round_scale_to_pow2": True,
+                                        "scale_block_shape": [1, 32],
+                                    },
+                                    "act_kwargs": {
+                                        "round_scale_to_pow2": True,
+                                        "scale_block_size": 128,
+                                    },
+                                }
+                            ]
+                        },
+                        "backend_config": {"rules": []},
+                    },
+                    "skip_preprocess": False,
+                }
+            ),
+            need_ensure=False,
+            need_preprocess=False,
+        )
+        selected = QuantizationRegistry.get_quantized_linear_class_from_global_args(
+            checkpoint_prefix="layers.0.self_attn.q_proj"
+        )
+        module = selected(128, 256, False)
+        assert module.act_scale_block_size == 32
+
+    def test_direct_construction_rejects_a_mismatched_act_scale_block_size(self):
+        # The class-level validation is the backstop for direct construction
+        # (the registry path resolves the mismatch via the fallback chain).
+        from chitu.quantization.blockfp8 import Blockfp8Linear
+
+        with pytest.raises(ValueError, match="K-group"):
+            Blockfp8Linear(
+                128,
+                256,
+                False,
+                weight_kwargs={
+                    "round_scale_to_pow2": True,
+                    "scale_block_shape": [1, 32],
+                },
+                act_kwargs={"round_scale_to_pow2": True, "scale_block_size": 128},
+            )
 
 
 class TestFp8PerChannelRequiresFp8Instructions:
@@ -370,7 +711,8 @@ class TestWeightOnlySelectionOnFp8CapablePlatform:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, Blockfp8LinearWeightOnly)
-        assert selected.act_type is None
+        module = selected(2, 2, False)
+        assert module.act_type is None
 
     @pytest.mark.skipif(
         not is_nvidia(), reason="pins the NVIDIA-platform weight-only class"
@@ -447,6 +789,7 @@ class TestBlockfp4ActTypeSelection:
                     },
                     "models": {
                         "name": "Test-Model",
+                        "type": "Test",
                         "weight_act_quant": {
                             "rules": [
                                 {
@@ -473,7 +816,8 @@ class TestBlockfp4ActTypeSelection:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, Blockfp4LinearPackKStride64WeightOnly)
-        assert selected.act_type is None
+        module = selected(2, 2, False)
+        assert module.act_type is None
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
     def test_hard_mode_selects_a_blockfp8_act_implementation(self):
@@ -488,7 +832,8 @@ class TestBlockfp4ActTypeSelection:
         )
         assert issubclass(selected, Blockfp4LinearPackKStride64)
         assert not issubclass(selected, Blockfp4LinearPackKStride64WeightOnly)
-        assert selected.act_type == "blockfp8"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp8"
 
     @pytest.mark.skipif(
         is_blackwell(), reason="FP4 hardware takes the (blockfp4, blockfp4) selection"
@@ -504,7 +849,8 @@ class TestBlockfp4ActTypeSelection:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, Blockfp4LinearPackKStride64)
-        assert selected.act_type == "blockfp8"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp8"
 
 
 class TestBlockfp4Fp4HardwareRequiresNoRaise:
@@ -525,6 +871,7 @@ class TestBlockfp4Fp4HardwareRequiresNoRaise:
                     },
                     "models": {
                         "name": "Test-Model",
+                        "type": "Test",
                         "weight_act_quant": {
                             "rules": [
                                 {
@@ -558,7 +905,8 @@ class TestBlockfp4Fp4HardwareRequiresNoRaise:
         self._set_raise(None)
         selected = self._selected()
         assert issubclass(selected, Blockfp4LinearPackKStride1)
-        assert selected.act_type == "blockfp4"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp4"
 
     @pytest.mark.skipif(
         not is_nvidia(), reason="pins the NVIDIA-platform fallback classes"
@@ -575,7 +923,8 @@ class TestBlockfp4Fp4HardwareRequiresNoRaise:
         selected = self._selected()
         assert issubclass(selected, Blockfp4LinearPackKStride64)
         assert not issubclass(selected, Blockfp4LinearPackKStride1)
-        assert selected.act_type == "blockfp8"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp8"
 
     @pytest.mark.skipif(
         not is_nvidia(), reason="pins the NVIDIA-platform weight-only class"
@@ -643,13 +992,23 @@ class TestMxfp4ActTypeSelection:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, MXFP4LinearPackNStride8)
-        assert selected.act_type == "blockfp8"
+        module = selected(2, 2, False)
+        assert module.act_type == "blockfp8"
 
         moe = QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
             merge_gate_up=True, checkpoint_prefix="layers.0.mlp.experts"
         )
         assert issubclass(moe, MXFP4MoeExpertsFlashinfer)
-        assert moe.act_type is None
+        module = moe(
+            dim=64,
+            moe_inter_dim=32,
+            global_n_experts=1,
+            experts_start_idx=0,
+            experts_end_idx=1,
+            n_activated_experts=1,
+            checkpoint_prefix="experts",
+        )
+        assert module.act_type is None
 
     @pytest.mark.skipif(
         not (has_marlin and bool(flashinfer)),
@@ -670,7 +1029,8 @@ class TestMxfp4ActTypeSelection:
             checkpoint_prefix="layers.0.self_attn.q_proj"
         )
         assert issubclass(selected, MXFP4LinearMarlin)
-        assert selected.act_type is None
+        module = selected(2, 2, False)
+        assert module.act_type is None
 
         moe = QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
             merge_gate_up=True, checkpoint_prefix="layers.0.mlp.experts"
@@ -744,48 +1104,52 @@ def _compose_all_models():
             yield name, cfg
 
 
-class TestRegisteredActTypeAttribute:
-    """Every registered implementation carries its registration's act type.
+class TestRegisteredConstructorSignatures:
+    """Every class the registry may construct accepts the kwargs injection.
 
-    `ParallelMoeBlock` reads `.act_type` from the experts module to decide
-    whether the token dispatchers may fuse the activation quantization into the
-    communication, so the attribute must match the registration pair on every
-    registered class.
+    The registry wrapper injects `weight_kwargs=` / `act_kwargs=` into every
+    class selected under a quantized weight type; a constructor that does not
+    accept them fails with a TypeError at model build time - the gptqmodel CI
+    case caught exactly that after the kwargs split. A `*args, **kwargs`
+    pass-through signature also accepts the injection (it forwards to the
+    migrated parent).
     """
 
-    def test_every_registered_class_carries_its_act_type(self):
-        for class_type in (
+    def test_every_registered_class_accepts_the_kwargs_injection(self):
+        import inspect
+
+        for class_type in [
             "linear",
             "moe_experts_unmerged",
             "moe_experts_merged",
             "absorb_gemm",
             "mlp",
-        ):
+        ]:
             registry = QuantizationRegistry._get_module_registry(class_type)
             for backend_impls in registry.values():
                 for (weight_type, act_type), impls in backend_impls.items():
+                    if weight_type is None:
+                        continue  # unquantized: no wrapper, no injection
                     for impl, _, _ in impls:
-                        assert impl.act_type == act_type, (class_type, impl)
-
-    def test_conflicting_act_type_registrations_are_rejected(self):
-        impl = _register_linear("legacy_test_w", "act_a", "_SyntheticActA")
-
-        with pytest.raises(ValueError, match="conflicting act"):
-            QuantizationRegistry.register_linear(
-                "legacy_test_w", "act_b", impl, backend_type=_TEST_BACKEND
-            )
-        # The class keeps the act type of its first registration.
-        assert impl.act_type == "act_a"
+                        params = inspect.signature(impl.__init__).parameters
+                        var_keyword = any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD
+                            for p in params.values()
+                        )
+                        assert var_keyword or all(
+                            p in params for p in ("weight_kwargs", "act_kwargs")
+                        ), (class_type, impl)
 
 
 class TestRecordedQuantization:
     """The selected module reports the quantization it was constructed with.
 
-    Every registry-selected quantized module carries the triple
-    (weight_type, act_type, quant_kwargs) it runs with - the rule's requested
-    weight type, the act type the fallback chain selected, and the effective
-    rule/model kwargs. `ParallelMoeBlock` reads them to decide whether the token
-    dispatchers may fuse the activation quantization into the communication.
+    Every registry-selected quantized module carries the types and the kwargs
+    mappings it runs with - the rule's requested weight type, the act type the
+    fallback chain selected, the effective rule/model weight kwargs, and the act
+    kwargs of the selected fallback step. `ParallelMoeBlock` reads them to decide
+    whether the token dispatchers may fuse the activation quantization into the
+    communication.
     """
 
     @staticmethod
@@ -831,14 +1195,20 @@ class TestRecordedQuantization:
                     "regex": "layers\\.",
                     "weight_type": "blockfp8",
                     "act_type": "blockfp8",
-                    "kwargs": {"round_scale_to_pow2": True},
+                    "weight_kwargs": {"round_scale_to_pow2": True},
                 }
             ]
         )
         module = self._build_experts()
         assert module.weight_type == "blockfp8"
         assert module.act_type == "blockfp8"
-        assert module.quant_kwargs == {"round_scale_to_pow2": True}
+        # The recorded kwargs are resolved: the request's values with the
+        # declared defaults filled under them.
+        assert module.weight_kwargs == {
+            "round_scale_to_pow2": True,
+            "scale_block_shape": [128, 128],
+        }
+        assert module.act_kwargs == {"round_scale_to_pow2": False}
 
     def test_module_reports_no_kwargs_without_rule_kwargs(self):
         self._set_rules(
@@ -853,7 +1223,11 @@ class TestRecordedQuantization:
         module = self._build_experts()
         assert module.weight_type == "blockfp8"
         assert module.act_type == "blockfp8"
-        assert module.quant_kwargs == {}
+        assert module.weight_kwargs == {
+            "round_scale_to_pow2": False,
+            "scale_block_shape": [128, 128],
+        }
+        assert module.act_kwargs == {"round_scale_to_pow2": False}
 
 
 class TestAllModelConfigsResolve:

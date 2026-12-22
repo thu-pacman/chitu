@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
 
 from chitu.ops.quant.blockfp8.convert import blockfp8_weight_dequant
 from chitu.ops.utils import make_op_dispatcher
@@ -24,7 +24,7 @@ def blockfp8_einsum_shc_hdc_shd(
     group_B: torch.Tensor,
     group_b_s: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     group_n: int = 128,
     group_k: int = 128,
     weight_only: bool = False,
@@ -47,7 +47,7 @@ def _einsum_shc_hdc_shd_torch(
     group_B,
     group_b_s,
     *,
-    scale_block_shape=DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape=BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     group_n=128,
     group_k=128,
     weight_only=False,
@@ -86,7 +86,7 @@ def _einsum_shc_hdc_shd_triton(
     group_B,
     group_b_s,
     *,
-    scale_block_shape=DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape=BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
     group_n=128,
     group_k=128,
     weight_only=False,

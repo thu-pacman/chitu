@@ -27,7 +27,7 @@ from chitu.muxi_utils import NormalMoeExpertsMuxiLayout, Blockfp8MoeExpertsMuxiL
 from chitu.quantization import (
     QuantTypes,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     QuantizedMoeExpertsUnmerged,
     QuantizedMoeExpertsMerged,
 )
@@ -112,8 +112,6 @@ class GptOssMoeGate(nn.Module):
 class GptOssMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -122,8 +120,6 @@ class GptOssMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype: Optional[torch.dtype] = None,
     ):
         super().__init__(
@@ -220,8 +216,6 @@ class GptOssMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
 class GptOssMoeExpertsMerged(QuantizedMoeExpertsMerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -230,8 +224,6 @@ class GptOssMoeExpertsMerged(QuantizedMoeExpertsMerged):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype: Optional[torch.dtype] = None,
     ):
         super().__init__(
@@ -306,7 +298,8 @@ class ParallelMoeBlockGptOss(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -412,9 +405,9 @@ class TransformerHFGptOss(TransformerHFLlama):
 
     @override
     def _get_1d_out_tensor_names(
-        self, quant: Optional[str], quant_kwargs: dict[str, Any]
+        self, quant: Optional[str], weight_quant_kwargs: dict[str, Any]
     ) -> list[str]:
-        return super()._get_1d_out_tensor_names(quant, quant_kwargs) + [
+        return super()._get_1d_out_tensor_names(quant, weight_quant_kwargs) + [
             "sinks",
         ]
 
@@ -495,18 +488,18 @@ class TransformerHFGptOss(TransformerHFLlama):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".experts.{w}.{part}")
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = k[: -len(f"experts.{w}.{part}")]
@@ -549,18 +542,18 @@ class TransformerHFGptOss(TransformerHFLlama):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".experts.{local_experts[layer_id][0]}.{w}.{part}")
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = k[: -len(f"experts.{local_experts[layer_id][0]}.{w}.{part}")]
@@ -574,11 +567,11 @@ class TransformerHFGptOss(TransformerHFLlama):
                 k.endswith(f".experts.{w}.{part}")
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = k[: -len(f"experts.{w}.{part}")]

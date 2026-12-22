@@ -81,7 +81,7 @@ from chitu.quantization import (
     QuantizationRegistry,
     QuantizedMoeExpertsBase,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
 from chitu.tensor_parallel import ColumnParallelLinear, LocalLinear, RowParallelLinear
@@ -2658,7 +2658,8 @@ def MoeExpertsDeepSeekV4(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ) -> QuantizedMoeExpertsBase:
     checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
     gate_up_quant_prefix = _deepseek_v4_moe_quant_prefixes(
@@ -2673,7 +2674,8 @@ def MoeExpertsDeepSeekV4(
         base_moe_experts_class = (
             QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
                 merge_gate_up=merge_gate_up,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=gate_up_quant_prefix,
             )
         )
@@ -2702,7 +2704,8 @@ class ParallelMoeBlockDeepSeekV4(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         moe_impl: Optional[MoEImplBase] = None,
         *,
         checkpoint_prefix: str | CheckpointPrefix,
@@ -2757,7 +2760,8 @@ class ParallelMoeBlockDeepSeekV4(ParallelMoeBlock):
                 experts_end_idx,
                 checkpoint_prefix=checkpoint_prefix / "experts",
                 base_moe_experts_class=base_moe_experts_class,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
             ),
             non_fused_shared_experts=non_fused_shared_experts,
             layer_id=layer_id,
@@ -3104,16 +3108,18 @@ class TransformerDeepSeekV4(Transformer):
     def _get_tensor_row_parallel_layer_names(self) -> list[str]:
         return ["wo_b", "down_proj"]
 
-    def _get_2d_out_x_in_tensor_names(self, quant, quant_kwargs=None) -> list[str]:
+    def _get_2d_out_x_in_tensor_names(
+        self, quant, weight_quant_kwargs=None
+    ) -> list[str]:
         if quant == "mxfp4":
             return ["weight", "weight_scale"]
         return ["weight", "scale"]
 
     @override
     def _get_1d_out_tensor_names(
-        self, quant: Optional[str], quant_kwargs: dict[str, Any]
+        self, quant: Optional[str], weight_quant_kwargs: dict[str, Any]
     ) -> list[str]:
-        return super()._get_1d_out_tensor_names(quant, quant_kwargs) + [
+        return super()._get_1d_out_tensor_names(quant, weight_quant_kwargs) + [
             "attn_sink",
         ]
 
@@ -3241,15 +3247,15 @@ class TransformerDeepSeekV4(Transformer):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             if weight_type not in tensor_names_by_quant:
                 tensor_names_by_quant[weight_type] = (
-                    self._get_2d_out_x_in_tensor_names(weight_type, quant_kwargs)
+                    self._get_2d_out_x_in_tensor_names(weight_type, weight_quant_kwargs)
                     + self._get_2d_in_x_out_tensor_names(weight_type)
                     + self._get_1d_in_tensor_names(weight_type)
-                    + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                    + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
                 )
             if tensor_name not in tensor_names_by_quant[weight_type]:
                 continue

@@ -625,6 +625,18 @@ def gen_parallel_moe_block_input_blockfp8(
     return ret
 
 
+def _direct_experts(moe_experts_cls, act_type, **kwargs):
+    """Construct experts directly, stating the act type they compute with.
+
+    The registry records the pair on the instances it constructs; direct
+    construction carries no recording, and the dispatch-fusion eligibility
+    reads the act type, so this test states it.
+    """
+    module = moe_experts_cls(**kwargs)
+    module.act_type = act_type
+    return module
+
+
 @functools.cache
 def ref_parallel_moe_block_blockfp8(
     *,
@@ -674,7 +686,9 @@ def ref_parallel_moe_block_blockfp8(
             n_fused_shared_experts=0,
             _debug_force_moe_balance=False,
         ),
-        moe_experts_cls(
+        _direct_experts(
+            moe_experts_cls,
+            None if "WeightOnly" in moe_experts_cls.__name__ else "blockfp8",
             dim=hidden_dim,
             moe_inter_dim=moe_inter_dim,
             global_n_experts=n_routed_experts,
@@ -682,7 +696,7 @@ def ref_parallel_moe_block_blockfp8(
             experts_end_idx=n_routed_experts,
             n_activated_experts=topk,
             checkpoint_prefix="ffn.experts",
-            scale_block_shape=[quant_block_size, quant_block_size],
+            weight_kwargs={"scale_block_shape": [quant_block_size, quant_block_size]},
         ),
         non_fused_shared_experts=None,
         layer_id=0,
@@ -710,14 +724,16 @@ def ref_parallel_moe_block_blockfp8(
             global_experts_gate_weight[i],
             global_experts_gate_scale[i],
             scale_block_shape=[quant_block_size, quant_block_size],
-            round_scale_to_pow2=False,
+            weight_round_scale_to_pow2=False,
+            act_round_scale_to_pow2=False,
         )
         shared_up = linear_blockfp8(
             ref_x,
             global_experts_up_weight[i],
             global_experts_up_scale[i],
             scale_block_shape=[quant_block_size, quant_block_size],
-            round_scale_to_pow2=False,
+            weight_round_scale_to_pow2=False,
+            act_round_scale_to_pow2=False,
         )
         shared_act = torch.nn.functional.silu(shared_gate) * shared_up
         ref_y += linear_blockfp8(
@@ -725,7 +741,8 @@ def ref_parallel_moe_block_blockfp8(
             global_experts_down_weight[i],
             global_experts_down_scale[i],
             scale_block_shape=[quant_block_size, quant_block_size],
-            round_scale_to_pow2=False,
+            weight_round_scale_to_pow2=False,
+            act_round_scale_to_pow2=False,
         )
     return ref_y
 
@@ -1059,7 +1076,9 @@ def test_parallel_moe_block_blockfp8(
                 n_fused_shared_experts=n_fused_shared_experts,
                 _debug_force_moe_balance=False,
             ),
-            moe_experts_cls(
+            _direct_experts(
+                moe_experts_cls,
+                None if "WeightOnly" in moe_experts_cls.__name__ else "blockfp8",
                 dim=hidden_dim,
                 moe_inter_dim=moe_inter_dim // etp_size,
                 global_n_experts=n_slots,
@@ -1067,7 +1086,9 @@ def test_parallel_moe_block_blockfp8(
                 experts_end_idx=experts_end_idx,
                 n_activated_experts=topk,
                 checkpoint_prefix="ffn.experts",
-                scale_block_shape=[quant_block_size, quant_block_size],
+                weight_kwargs={
+                    "scale_block_shape": [quant_block_size, quant_block_size]
+                },
             ),
             non_fused_shared_experts=None,
             layer_id=0,
@@ -1276,7 +1297,9 @@ def ref_parallel_moe_block_w8a8_per_token_per_channel_dyn(
                 n_fused_shared_experts=n_fused_shared_experts,
                 _debug_force_moe_balance=False,
             ),
-            moe_experts_cls(
+            _direct_experts(
+                moe_experts_cls,
+                "w8a8_per_token_per_channel_dyn",
                 dim=hidden_dim,
                 moe_inter_dim=moe_inter_dim,
                 global_n_experts=n_routed_experts + n_fused_shared_experts,
@@ -1841,7 +1864,7 @@ def ref_parallel_moe_block_blockint4(
                 experts_end_idx=n_routed_experts,
                 n_activated_experts=topk,
                 checkpoint_prefix="ffn.experts",
-                group_size=quant_group_size,
+                weight_kwargs={"group_size": quant_group_size},
             ),
             non_fused_shared_experts=None,
             layer_id=0,
@@ -2150,7 +2173,7 @@ def test_parallel_moe_block_blockint4(
                     experts_end_idx=experts_end_idx,
                     n_activated_experts=topk,
                     checkpoint_prefix="ffn.experts",
-                    group_size=quant_group_size,
+                    weight_kwargs={"group_size": quant_group_size},
                 ),
                 non_fused_shared_experts=None,
                 layer_id=0,

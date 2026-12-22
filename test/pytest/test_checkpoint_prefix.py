@@ -8,7 +8,8 @@ from chitu.checkpoint_prefix import (
 from chitu.quantization.utils import (
     get_backend_from_checkpoint_prefix,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
+    get_act_quant_kwargs_from_checkpoint_prefix,
 )
 
 
@@ -168,25 +169,43 @@ def test_get_quant_types_from_checkpoint_prefix_multi_path_partial_prefix_rule_r
         "layers.0.mlp.up_proj",
     )
     rules = [
-        {"regex": "gate_proj", "type": "blockfp4", "kwargs": {"block_size": 128}},
-        {"regex": "up_proj", "type": "blockfp4", "kwargs": {"block_size": 128}},
+        {
+            "regex": "gate_proj",
+            "weight_type": "blockfp4",
+            "weight_kwargs": {"block_size": 128},
+        },
+        {
+            "regex": "up_proj",
+            "weight_type": "blockfp4",
+            "weight_kwargs": {"block_size": 128},
+        },
     ]
 
-    assert get_quant_kwargs_from_checkpoint_prefix(prefix, rules) == {"block_size": 128}
+    assert get_weight_quant_kwargs_from_checkpoint_prefix(prefix, rules) == {
+        "block_size": 128
+    }
 
 
-def test_get_quant_kwargs_from_checkpoint_prefix_multi_path_different_kwargs_raises():
+def test_get_weight_quant_kwargs_from_checkpoint_prefix_multi_path_different_kwargs_raises():
     prefix = CheckpointPrefix.merged(
         "layers.0.mlp.gate_proj",
         "layers.0.mlp.up_proj",
     )
     rules = [
-        {"regex": "gate_proj", "type": "blockfp4", "kwargs": {"block_size": 128}},
-        {"regex": "up_proj", "type": "blockfp4", "kwargs": {"block_size": 64}},
+        {
+            "regex": "gate_proj",
+            "weight_type": "blockfp4",
+            "weight_kwargs": {"block_size": 128},
+        },
+        {
+            "regex": "up_proj",
+            "weight_type": "blockfp4",
+            "weight_kwargs": {"block_size": 64},
+        },
     ]
 
     with pytest.raises(CheckpointPrefixError) as error:
-        get_quant_kwargs_from_checkpoint_prefix(prefix, rules)
+        get_weight_quant_kwargs_from_checkpoint_prefix(prefix, rules)
 
     assert_message_contains_all(
         error, "quant kwargs", "gate_proj", "up_proj", "128", "64"

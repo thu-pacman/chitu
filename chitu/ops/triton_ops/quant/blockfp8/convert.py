@@ -17,7 +17,10 @@ from chitu.ops.triton_ops.utils import (
     auto_retry_triton_compilation,
     SIGNED_INT32_0x87F00000,
 )
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import (
+    BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
+    BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
+)
 from chitu.utils import ceil_div
 
 
@@ -93,7 +96,7 @@ def fp8_e4m3fn_quant_per_tensor_triton(
 def blockfp8_act_quant_triton(
     x: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
@@ -104,28 +107,33 @@ def blockfp8_act_quant_triton(
     Args:
         x (torch.Tensor): The input tensor to be quantized. Must be contiguous and its last
             dimension size must be divisible by the K-axis scale block size.
-        scale_block_shape (list, optional): Scale block shape ``[out_blk, in_blk]``.
-            Activation quantization uses ``in_blk``. Defaults to ``[128, 128]``.
+        scale_block_size (int, optional): The K-axis block size of the act scales.
+            Defaults to 128.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: A tuple containing:
             - The quantized tensor with dtype `torch.float8_e4m3fn`.
             - A tensor of scaling factors with dtype `torch.float32`.
     """
-    block_size = scale_block_shape[1]
 
     assert (
-        x.shape[-1] % block_size == 0
-    ), f"Last dimension size must be divisible by scale block size (scale_block_shape={scale_block_shape}, in_blk={block_size})"
+        x.shape[-1] % scale_block_size == 0
+    ), f"Last dimension size must be divisible by the scale block size ({scale_block_size})"
 
     if packed_ue8m0:
         return _blockfp8_act_quant_packed_ue8m0_triton(
-            x, block_size=block_size, round_scale_to_pow2=round_scale_to_pow2, eps=eps
+            x,
+            block_size=scale_block_size,
+            round_scale_to_pow2=round_scale_to_pow2,
+            eps=eps,
         )
 
     y = torch.empty(*x.shape, dtype=torch.float8_e4m3fn, device=x.device)
     s = torch.empty(
-        *x.shape[:-1], x.shape[-1] // block_size, dtype=torch.float32, device=x.device
+        *x.shape[:-1],
+        x.shape[-1] // scale_block_size,
+        dtype=torch.float32,
+        device=x.device,
     )
 
     if x.numel() >= 2147483648:
@@ -144,7 +152,7 @@ def blockfp8_act_quant_triton(
         stride_x0=x.view(-1, x.shape[-1]).stride(0),
         stride_y0=y.view(-1, y.shape[-1]).stride(0),
         hidden_dim=x.shape[-1],
-        BLOCK_SIZE=block_size,
+        BLOCK_SIZE=scale_block_size,
         SCALE_IS_UE8M0=round_scale_to_pow2,
         EPS=eps,
         INDEX_DTYPE=INDEX_DTYPE,
@@ -156,7 +164,7 @@ def blockfp8_act_quant_triton(
 def _(
     x: silu_and_mul.lazy_tensor_type(),
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
@@ -169,7 +177,7 @@ def _(
         swiglu_limit=x.kwargs.get("swiglu_limit"),
         swiglu_alpha=x.kwargs.get("swiglu_alpha"),
         swiglu_beta=x.kwargs.get("swiglu_beta"),
-        scale_block_shape=scale_block_shape,
+        scale_block_size=scale_block_size,
         round_scale_to_pow2=round_scale_to_pow2,
         packed_ue8m0=packed_ue8m0,
         eps=eps,
@@ -387,7 +395,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: Optional[float] = None,
     swiglu_beta: Optional[float] = None,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
     round_scale_to_pow2: bool = False,
     packed_ue8m0: bool = False,
     eps: float = 1e-4,
@@ -395,7 +403,6 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
     if (swiglu_alpha is None) != (swiglu_beta is None):
         raise ValueError("swiglu_alpha and swiglu_beta must be specified together")
     is_swiglu_oai = swiglu_alpha is not None
-    block_size = scale_block_shape[1]
     if packed_ue8m0 and not round_scale_to_pow2:
         raise ValueError(
             "packed_ue8m0 scales require round_scale_to_pow2=True (UE8M0 stores "
@@ -403,7 +410,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
         )
 
     if expert_n_tokens is not None:
-        assert x.shape[-1] % (2 * block_size) == 0
+        assert x.shape[-1] % (2 * scale_block_size) == 0
         output = torch.empty(
             *x.shape[:-1], x.shape[-1] // 2, dtype=torch.float8_e4m3fn, device=x.device
         )
@@ -412,7 +419,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
             output_scale, output_scale_u8, aligned_mn = (
                 empty_deepgemm_packed_ue8m0_scale(
                     x.shape[1],
-                    x.shape[-1] // 2 // block_size,
+                    x.shape[-1] // 2 // scale_block_size,
                     num_groups=x.shape[0],
                     device=x.device,
                 )
@@ -420,7 +427,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
         else:
             output_scale = torch.empty(
                 *x.shape[:-1],
-                x.shape[-1] // 2 // block_size,
+                x.shape[-1] // 2 // scale_block_size,
                 dtype=torch.float32,
                 device=x.device,
             )
@@ -429,7 +436,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
             x,
             output,
             output_scale,
-            block_size,
+            scale_block_size,
             expert_n_tokens,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
@@ -443,13 +450,13 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
 
     assert x.is_contiguous(), "Input tensor must be contiguous"
     assert (
-        x.size(-1) % (2 * block_size) == 0
-    ), f"Last dimension size must be divisible by scale block size (scale_block_shape={scale_block_shape}, in_blk={block_size})"
+        x.size(-1) % (2 * scale_block_size) == 0
+    ), f"Last dimension size must be divisible by the scale block size ({scale_block_size})"
 
     if packed_ue8m0:
         return _silu_and_mul_and_blockfp8_act_quant_packed_ue8m0_triton(
             x,
-            block_size=block_size,
+            block_size=scale_block_size,
             swiglu_limit=swiglu_limit,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
@@ -461,7 +468,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
     )
     s = torch.empty(
         *x.shape[:-1],
-        x.shape[-1] // (2 * block_size),
+        x.shape[-1] // (2 * scale_block_size),
         dtype=torch.float32,
         device=x.device,
     )
@@ -477,7 +484,7 @@ def silu_and_mul_and_blockfp8_act_quant_triton(
         y,
         s,
         HIDDEN_DIM=y.size(-1),
-        BLOCK_SIZE=block_size,
+        BLOCK_SIZE=scale_block_size,
         SCALE_IS_UE8M0=round_scale_to_pow2,
         EPS=eps,
         INDEX_DTYPE=INDEX_DTYPE,
@@ -900,7 +907,7 @@ def silu_and_mul_and_blockfp8_act_quant_with_expert_mask(
 def blockfp8_weight_dequant_triton(
     x: torch.Tensor,
     s: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     """
     Dequantizes the given weight tensor using the provided scale tensor.
@@ -949,7 +956,7 @@ def blockfp8_weight_dequant_triton(
 def blockfp8_weight_dequant_emulated_triton(
     x: torch.Tensor,
     s: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     """
     Dequantizes the given weight tensor using the provided scale tensor.

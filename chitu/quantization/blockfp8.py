@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 import functools
 from typing_extensions import override
 from logging import getLogger
@@ -30,12 +30,12 @@ from chitu.ops.utils import make_op_dispatcher
 from chitu.ops.quant.blockfp8.matmul import blockfp8_gemm_wants_packed_ue8m0_scale
 from chitu.device_type import get_device_name, is_muxi, is_nvidia
 from chitu.utils import fp8_hw_instructions_allowed
-from chitu.blockfp8_shape import (
-    DEFAULT_ROUND_SCALE_TO_POW2,
-    DEFAULT_SCALE_BLOCK_SHAPE,
-    blockfp8_scale_dtype,
-    blockfp8_scale_shape,
+from chitu.quant_kwargs import (
+    BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
+    resolve_quant_defaults,
+    WEIGHT_KWARGS,
 )
+from chitu.blockfp8_shape import blockfp8_scale_dtype, blockfp8_scale_shape
 
 from chitu.cuda_graph import is_warming_up_or_cuda_graph_capture
 from chitu.native_layout import (
@@ -67,6 +67,12 @@ if deep_gemm:
 logger = getLogger(__name__)
 
 
+# The blockfp8 family's act-scheme defaults. `scale_block_size` is left out:
+# it is weight-relative (the act groups must match the weight's K block), so
+# `_blockfp8_act_scale_block_size` derives it at runtime.
+_BLOCKFP8_ACT_KWARGS_DEFAULTS = {"round_scale_to_pow2": False}
+
+
 def _blockfp8_weight_storage_dtype() -> torch.dtype:
     """The FP8 payload storage the platform can hold.
 
@@ -80,18 +86,48 @@ def _blockfp8_weight_storage_dtype() -> torch.dtype:
     return torch.float8_e4m3fn
 
 
-def _blockfp8_linear_activation_round_scale_to_pow2(
-    *,
-    round_scale_to_pow2: bool,
-    weight_scale: torch.Tensor,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+def _blockfp8_act_scale_aligned(
+    weight_kwargs: Mapping[str, Any], act_kwargs: Mapping[str, Any]
 ) -> bool:
-    if weight_scale.dtype == torch.uint8:
-        # MXFP8 checkpoint weight scales are E8M0, but runtime activation scales
-        # can stay FP32. This keeps W8A8 tensor-core GEMM while reducing
-        # quantization error for sensitive projection layers.
-        return False
-    return round_scale_to_pow2
+    """The K-axis alignment: the act's scale block size must equal the weight's
+    K block (the GEMM kernels index both scale grids with the same K-group).
+
+    An undeclared size defaults to the weight's, so only a declared mismatch
+    rejects. This is an availability guard (`when=`): it marks the fallback
+    step as having no available implementation, and the fallback chain
+    relaxes the declared size through its fallback values - it is not a
+    config-validity check.
+    """
+    scale_block_shape = weight_kwargs.get(
+        "scale_block_shape", WEIGHT_KWARGS["blockfp8"]["scale_block_shape"]
+    )
+    act_scale_block_size = act_kwargs.get("scale_block_size", scale_block_shape[1])
+    return act_scale_block_size == scale_block_shape[1]
+
+
+def _blockfp8_act_scale_block_size(
+    act_kwargs: Mapping[str, Any], weight_scale_block_shape: list
+) -> int:
+    """The K-axis block size of the blockfp8 act scales.
+
+    It defaults to the weight's: the GEMM kernels index the act and weight
+    scale grids with the same K-group, so the act's K-group must equal the
+    weight's. A rule may declare the act scheme's K-group explicitly (e.g.
+    MXFP8's per-token 32-wide groups); a declared K-group that differs from
+    the weight's is a misconfiguration.
+    """
+    act_scale_block_size = act_kwargs.get(
+        "scale_block_size", weight_scale_block_shape[1]
+    )
+    if act_scale_block_size != weight_scale_block_shape[1]:
+        raise ValueError(
+            f"act_kwargs scale_block_size {act_scale_block_size} differs from "
+            f"the K-group the weight's scale blocks "
+            f"{list(weight_scale_block_shape)} require "
+            f"({weight_scale_block_shape[1]}): the blockfp8 GEMM kernels index "
+            f"the act and weight scale grids with the same K-group."
+        )
+    return act_scale_block_size
 
 
 def linear_blockfp8(
@@ -101,8 +137,10 @@ def linear_blockfp8(
     bias: Optional[torch.Tensor] = None,
     *,
     x_scale: Optional[torch.Tensor] = None,
-    round_scale_to_pow2: bool,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    weight_round_scale_to_pow2: bool,
+    act_round_scale_to_pow2: bool,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
+    act_scale_block_size: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Linear with blockfp8-quantized weights and activations (FP8 compute).
@@ -113,9 +151,17 @@ def linear_blockfp8(
         weight (torch.Tensor): The weight tensor, in fp8.
         bias (Optional[torch.Tensor]): The bias tensor to be added. Default is None.
         x_scale: The scale of the input tensor, if the input tensor is quantized.
-        round_scale_to_pow2: Round scale to powers of 2. But it does not necessarily
-            mean the scale must be stored as a 8-bit integer. Implementations are
-            free to pick a storage data type for it.
+        weight_round_scale_to_pow2: The weight scales are powers of 2 (the weight
+            format's variant). It does not necessarily mean the scale must be stored
+            as a 8-bit integer. Implementations are free to pick a storage data
+            type for it.
+        act_round_scale_to_pow2: The activation scales are powers of 2 (the act
+            scheme's variant).
+        scale_block_shape: The weight scales' block shape `[out, in]`.
+        act_scale_block_size: The K-axis block size of the act quantization's
+            scales. Defaults to `scale_block_shape[1]`: the GEMM kernels index
+            the act and weight scale grids with the same K-group, so the act's
+            K-group must equal the weight's.
 
     Returns:
         torch.Tensor: The result of the linear transformation.
@@ -126,23 +172,22 @@ def linear_blockfp8(
     x_shape = x.shape
     if x.dtype in {torch.float16, torch.bfloat16}:
         x = x.view(-1, x_shape[-1])
-        act_round_scale_to_pow2 = _blockfp8_linear_activation_round_scale_to_pow2(
-            round_scale_to_pow2=round_scale_to_pow2,
-            weight_scale=weight_scale,
-            scale_block_shape=scale_block_shape,
-        )
         # On SM100 the GEMM below goes to DeepGEMM, which wants the scales in
         # its packed UE8M0 layout. Emitting them from the quant kernel avoids
         # DeepGEMM's `transpose_and_pack_fp32_into_ue8m0` kernel per GEMM.
         packed_ue8m0 = act_round_scale_to_pow2 and (
             blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=round_scale_to_pow2,
+                round_scale_to_pow2=weight_round_scale_to_pow2,
                 scale_block_shape=scale_block_shape,
             )
         )
         x, x_scale = blockfp8_act_quant(
             x,
-            scale_block_shape=scale_block_shape,
+            scale_block_size=(
+                act_scale_block_size
+                if act_scale_block_size is not None
+                else scale_block_shape[1]
+            ),
             round_scale_to_pow2=act_round_scale_to_pow2,
             packed_ue8m0=packed_ue8m0,
         )
@@ -168,7 +213,7 @@ def linear_blockfp8(
         x_scale,
         weight,
         weight_scale,
-        round_scale_to_pow2=round_scale_to_pow2,
+        round_scale_to_pow2=weight_round_scale_to_pow2,
         scale_block_shape=scale_block_shape,
     )
     if bias is not None:
@@ -182,7 +227,7 @@ def weight_only_linear_blockfp8(
     weight_scale: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ) -> torch.Tensor:
     """
     Linear with blockfp8-quantized weights and unquantized (weight-only) 16-bit
@@ -223,9 +268,18 @@ def weight_only_linear_blockfp8(
         return linear(x, weight_dequanted, bias)
 
 
+# The class routes the received act kwargs - it computes whichever act
+# variant the fallback step carries - so one registration serves every
+# variant of the blockfp8 act scheme.
 @QuantizationRegistry.register_linear(
-    "blockfp8", "blockfp8", when=lambda _: fp8_hw_instructions_allowed()
+    "blockfp8",
+    "blockfp8",
+    when=lambda weight_kwargs, act_kwargs: (
+        fp8_hw_instructions_allowed()
+        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+    ),
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
 class Blockfp8Linear(QuantizedLinearBase):
     """
     blockfp8 quantized linear layer: blockfp8 weights, blockfp8-quantized activations.
@@ -240,37 +294,42 @@ class Blockfp8Linear(QuantizedLinearBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = False,
         *,
-        ############################################
-        # Parameters specific to this quantization
         bias_dtype=None,
-        round_scale_to_pow2: bool = DEFAULT_ROUND_SCALE_TO_POW2,
-        scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         """
         Linear layer with blockfp8 quantization
 
         Additional args of this inheritance:
             bias_dtype: Data type for bias. Only applied when `has_bias` is True.
-            scale_block_shape: Scale block shape ``[out_blk, in_blk]``. Defaults to
-                ``[128, 128]``.
-            round_scale_to_pow2: Round scale to powers of 2. But it does not necessarily
-                mean the scale must be stored as a 8-bit integer. Implementations are
-                free to pick a storage data type for it.
+            weight_kwargs: `scale_block_shape` sets the scale block shape
+                ``[out_blk, in_blk]`` (default ``[128, 128]``); `round_scale_to_pow2`
+                declares power-of-2 weight scales.
+            act_kwargs: `round_scale_to_pow2` declares power-of-2 activation scales.
         """
 
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
         dtype = self.weight_storage_dtype
         assert dtype.itemsize == 1
 
-        self.round_scale_to_pow2 = round_scale_to_pow2
-        self.scale_block_shape = scale_block_shape
+        self.weight_round_scale_to_pow2 = self.weight_kwargs["round_scale_to_pow2"]
+        self.act_round_scale_to_pow2 = self.act_kwargs["round_scale_to_pow2"]
+        self.scale_block_shape = self.weight_kwargs["scale_block_shape"]
+        self.act_scale_block_size = _blockfp8_act_scale_block_size(
+            self.act_kwargs, self.scale_block_shape
+        )
 
         self.register_parameter(
             "weight",
@@ -283,7 +342,7 @@ class Blockfp8Linear(QuantizedLinearBase):
         scale_rows, scale_cols = blockfp8_scale_shape(
             out_features,
             in_features,
-            scale_block_shape=scale_block_shape,
+            scale_block_shape=self.scale_block_shape,
         )
         self.register_parameter(
             "scale",
@@ -291,7 +350,9 @@ class Blockfp8Linear(QuantizedLinearBase):
                 torch.empty(
                     scale_rows,
                     scale_cols,
-                    dtype=blockfp8_scale_dtype(round_scale_to_pow2, scale_block_shape),
+                    dtype=blockfp8_scale_dtype(
+                        self.weight_round_scale_to_pow2, self.scale_block_shape
+                    ),
                 ),
                 requires_grad=False,
             ),
@@ -314,8 +375,10 @@ class Blockfp8Linear(QuantizedLinearBase):
             self.weight,
             self.scale,
             self.bias,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             scale_block_shape=self.scale_block_shape,
+            act_scale_block_size=self.act_scale_block_size,
         )
 
 
@@ -325,7 +388,9 @@ class Blockfp8Linear(QuantizedLinearBase):
 # serves the requests that fall through to the no-activation-quantization
 # selection - including rules that explicitly request it on FP8-capable
 # platforms.
-@QuantizationRegistry.register_linear("blockfp8", None, when=lambda _: True)
+@QuantizationRegistry.register_linear(
+    "blockfp8", None, when=lambda weight_kwargs, act_kwargs: True
+)
 class Blockfp8LinearWeightOnly(Blockfp8Linear):
     """
     blockfp8 quantized linear layer with unquantized (weight-only) 16-bit
@@ -347,11 +412,15 @@ class Blockfp8LinearWeightOnly(Blockfp8Linear):
     "blockfp8",
     None,
     priority=1,
-    when=lambda quant_kwargs: (
+    when=lambda weight_kwargs, act_kwargs: (
         has_marlin
         and blockfp8_scale_dtype(
-            quant_kwargs.get("round_scale_to_pow2", False),
-            quant_kwargs.get("scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE),
+            weight_kwargs.get(
+                "round_scale_to_pow2", WEIGHT_KWARGS["blockfp8"]["round_scale_to_pow2"]
+            ),
+            weight_kwargs.get(
+                "scale_block_shape", WEIGHT_KWARGS["blockfp8"]["scale_block_shape"]
+            ),
         )
         != torch.uint8
     ),
@@ -370,19 +439,30 @@ class Blockfp8LinearMarlinLayout(NativeLayoutMixin, Blockfp8LinearWeightOnly):
         )
 
 
+# DeepGEMM on SM100 requires UE8M0 scales on both the weight and the act side,
+# so the FP32-scale act variant is served by the triton class there; SM90 serves
+# both variants. The class routes the received act kwargs, so both variants go
+# through this one registration and the SM100 act requirement lives in the
+# guard (the act kwargs of the fallback step being tried).
 @QuantizationRegistry.register_linear(
     "blockfp8",
     "blockfp8",
-    when=lambda quant_kwargs: fp8_hw_instructions_allowed()
-    and quant_kwargs.get("scale_block_shape", DEFAULT_SCALE_BLOCK_SHAPE)
-    == DEFAULT_SCALE_BLOCK_SHAPE
+    when=lambda weight_kwargs, act_kwargs: fp8_hw_instructions_allowed()
+    and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+    and weight_kwargs.get(
+        "scale_block_shape", WEIGHT_KWARGS["blockfp8"]["scale_block_shape"]
+    )
+    == BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
     and bool(deep_gemm)
     and torch.get_default_dtype() == torch.bfloat16
     and (
         torch.cuda.get_device_capability()[0] == 9
         or (
             torch.cuda.get_device_capability()[0] == 10
-            and quant_kwargs.get("round_scale_to_pow2", False)
+            and weight_kwargs.get(
+                "round_scale_to_pow2", WEIGHT_KWARGS["blockfp8"]["round_scale_to_pow2"]
+            )
+            and act_kwargs.get("round_scale_to_pow2")
         )
     ),
     priority=1,
@@ -395,7 +475,7 @@ class Blockfp8LinearDeepGemm(NativeLayoutMixin, Blockfp8Linear):
             DeepGemmScale,
             mn=self.out_features,
             k=self.in_features,
-            disable_ue8m0_cast=not self.round_scale_to_pow2,
+            disable_ue8m0_cast=not self.weight_round_scale_to_pow2,
         )
 
     @override
@@ -405,8 +485,10 @@ class Blockfp8LinearDeepGemm(NativeLayoutMixin, Blockfp8Linear):
             self.weight,
             self.get_native_layout_scale(),
             self.bias,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             scale_block_shape=self.scale_block_shape,
+            act_scale_block_size=self.act_scale_block_size,
             # TODO: Call deep_gemm implementation only. No dispatching
         )
 
@@ -438,8 +520,10 @@ def fused_experts_no_sum_blockfp8_indexed(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -473,8 +557,10 @@ def fused_experts_sum_blockfp8_indexed(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -483,21 +569,39 @@ def fused_experts_sum_blockfp8_indexed(
 ): ...
 
 
-def _blockfp8_moe_requires_triton(
+def _blockfp8_moe_deepgemm_supports(
     *,
     weight_only: bool = False,
     block_shape: Optional[list] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
 ) -> bool:
-    # Weight-only FP8
+    """Whether the DeepGEMM fused-experts implementations can run the input.
+
+    The requirements mirror the implementations' runtime checks, so the
+    selection resolves an input violating one to Triton instead of selecting
+    DeepGEMM and failing the runtime check. DeepGEMM runs FP8 compute only (no
+    weight-only mode, FP8 instructions required), with 128x128 scale blocks, a
+    bf16 default dtype, and UE8M0 (power-of-2) scales on both the weights and
+    the activations on sm_10x.
+    """
     if weight_only:
-        return True
+        return False
     if not fp8_hw_instructions_allowed():
-        return True
+        return False
     if block_shape is not None:
         block_n, block_k = int(block_shape[0]), int(block_shape[1])
         if block_n != block_k or block_n != 128:
-            return True
-    return False
+            return False
+    if torch.get_default_dtype() != torch.bfloat16:
+        return False
+    if (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 10
+        and not (weight_round_scale_to_pow2 and act_round_scale_to_pow2)
+    ):
+        return False
+    return True
 
 
 @fused_experts_sum_blockfp8_indexed.register_auto
@@ -506,12 +610,23 @@ def _auto_fused_experts_sum_blockfp8_indexed(
     *,
     weight_only: bool = False,
     block_shape: Optional[list] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
 ) -> str:
-    if _blockfp8_moe_requires_triton(weight_only=weight_only, block_shape=block_shape):
+    if not _blockfp8_moe_deepgemm_supports(
+        weight_only=weight_only,
+        block_shape=block_shape,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
+    ):
+        # Triton is the only other implementation, and it serves every input
+        # class DeepGEMM rejects.
         if triton:
             return "triton"
         raise NotImplementedError(
-            "No triton implementation for weight-only / MXFP8 blockfp8 MoE"
+            "No triton implementation for the blockfp8 MoE inputs DeepGEMM "
+            "cannot run (weight-only, no FP8 instructions, non-128x128 scale "
+            "blocks, non-bf16 output dtype, or non-pow2 scales on sm_10x)"
         )
 
     if not is_warming_up_or_cuda_graph_capture():
@@ -543,8 +658,10 @@ def _fused_experts_sum_blockfp8_indexed_any(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
     weight_only: bool = False,
-    round_scale_to_pow2: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
@@ -561,8 +678,10 @@ def _fused_experts_sum_blockfp8_indexed_any(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         block_shape=block_shape,
+        act_scale_block_size=act_scale_block_size,
         weight_only=weight_only,
-        round_scale_to_pow2=round_scale_to_pow2,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
@@ -585,7 +704,9 @@ def fused_experts_no_sum_blockfp8_per_expert_dense(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    round_scale_to_pow2: bool = False,
+    act_scale_block_size: Optional[int] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ): ...
@@ -595,10 +716,19 @@ def fused_experts_no_sum_blockfp8_per_expert_dense(
 def _auto_fused_experts_no_sum_blockfp8_per_expert_dense(
     *,
     block_shape: Optional[list] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
 ):
-    if _blockfp8_moe_requires_triton(block_shape=block_shape):
+    if not _blockfp8_moe_deepgemm_supports(
+        block_shape=block_shape,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
+    ):
+        # The per-expert-dense shape has no Triton implementation; the caller
+        # catches this and serves the input via the per-expert path.
         raise NotImplementedError(
-            "No triton implementation for per-expert-dense blockfp8 MoE"
+            "No implementation for the per-expert-dense blockfp8 MoE inputs "
+            "DeepGEMM cannot run"
         )
     if deep_gemm:
         return "deepgemm"
@@ -625,7 +755,9 @@ def fused_experts_sum_blockfp8_per_expert_dense(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    round_scale_to_pow2: bool = False,
+    act_scale_block_size: Optional[int] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
 ): ...
@@ -635,8 +767,14 @@ def fused_experts_sum_blockfp8_per_expert_dense(
 def _auto_fused_experts_sum_blockfp8_per_expert_dense(
     *,
     block_shape: Optional[list] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
 ):
-    return _auto_fused_experts_no_sum_blockfp8_per_expert_dense(block_shape=block_shape)
+    return _auto_fused_experts_no_sum_blockfp8_per_expert_dense(
+        block_shape=block_shape,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
+    )
 
 
 @fused_experts_sum_blockfp8_per_expert_dense.register(
@@ -653,7 +791,9 @@ def _fused_experts_sum_blockfp8_per_expert_dense_deepgemm(
     w1_scale: Optional[torch.Tensor] = None,
     w2_scale: Optional[torch.Tensor] = None,
     block_shape: Optional[list[int]] = None,
-    round_scale_to_pow2: bool = False,
+    act_scale_block_size: Optional[int] = None,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
     swiglu_limit: Optional[float] = None,
     experts_start_idx: int = 0,
     impl: str,
@@ -667,7 +807,9 @@ def _fused_experts_sum_blockfp8_per_expert_dense_deepgemm(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         block_shape=block_shape,
-        round_scale_to_pow2=round_scale_to_pow2,
+        act_scale_block_size=act_scale_block_size,
+        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+        act_round_scale_to_pow2=act_round_scale_to_pow2,
         swiglu_limit=swiglu_limit,
         experts_start_idx=experts_start_idx,
     )
@@ -680,8 +822,12 @@ def _fused_experts_sum_blockfp8_per_expert_dense_deepgemm(
     "blockfp8",
     "blockfp8",
     merge_gate_up=False,
-    when=lambda _: fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: (
+        fp8_hw_instructions_allowed()
+        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+    ),
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
 class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
     """
     blockfp8 quantized MoeExperts with unmerged gate and up projection:
@@ -694,10 +840,16 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         # See `_blockfp8_weight_storage_dtype`.
         return _blockfp8_weight_storage_dtype()
 
+    @property
+    def act_quant_kwargs(self) -> dict[str, Any]:
+        # See `Blockfp8MoeExpertsMerged.act_quant_kwargs`.
+        return {
+            "round_scale_to_pow2": self.act_round_scale_to_pow2,
+            "scale_block_size": self.act_scale_block_size,
+        }
+
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -705,10 +857,8 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # Parameters specific to this quantization
-        round_scale_to_pow2: bool = DEFAULT_ROUND_SCALE_TO_POW2,
-        scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -718,20 +868,28 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
-        self.round_scale_to_pow2 = round_scale_to_pow2
-        self.scale_block_shape = scale_block_shape
-        scale_dtype = blockfp8_scale_dtype(round_scale_to_pow2, scale_block_shape)
+        self.weight_round_scale_to_pow2 = self.weight_kwargs["round_scale_to_pow2"]
+        self.act_round_scale_to_pow2 = self.act_kwargs["round_scale_to_pow2"]
+        self.scale_block_shape = self.weight_kwargs["scale_block_shape"]
+        self.act_scale_block_size = _blockfp8_act_scale_block_size(
+            self.act_kwargs, self.scale_block_shape
+        )
+        scale_dtype = blockfp8_scale_dtype(
+            self.weight_round_scale_to_pow2, self.scale_block_shape
+        )
         gate_scale_rows, gate_scale_cols = blockfp8_scale_shape(
             moe_inter_dim,
             dim,
-            scale_block_shape=scale_block_shape,
+            scale_block_shape=self.scale_block_shape,
         )
         down_scale_rows, down_scale_cols = blockfp8_scale_shape(
             dim,
             moe_inter_dim,
-            scale_block_shape=scale_block_shape,
+            scale_block_shape=self.scale_block_shape,
         )
 
         # Some platforms do not support float8, but we can run them with `infer.raise_lower_bit_float_to=bfloat16`.
@@ -802,8 +960,10 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
             scale,
             None,
             x_scale=x_scale,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             scale_block_shape=self.scale_block_shape,
+            act_scale_block_size=self.act_scale_block_size,
         )
 
     @override
@@ -836,7 +996,10 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
 # selection - including rules that explicitly request it on FP8-capable
 # platforms.
 @QuantizationRegistry.register_moe_experts(
-    "blockfp8", None, merge_gate_up=False, when=lambda _: True
+    "blockfp8",
+    None,
+    merge_gate_up=False,
+    when=lambda weight_kwargs, act_kwargs: True,
 )
 class Blockfp8MoeExpertsUnmergedWeightOnly(Blockfp8MoeExpertsUnmerged):
     """
@@ -866,8 +1029,12 @@ class Blockfp8MoeExpertsUnmergedWeightOnly(Blockfp8MoeExpertsUnmerged):
     "blockfp8",
     "blockfp8",
     merge_gate_up=True,
-    when=lambda _: fp8_hw_instructions_allowed(),
+    when=lambda weight_kwargs, act_kwargs: (
+        fp8_hw_instructions_allowed()
+        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+    ),
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
 class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     """
     blockfp8 quantized MoeExperts with merged gate and up projection:
@@ -880,10 +1047,22 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         # See `_blockfp8_weight_storage_dtype`.
         return _blockfp8_weight_storage_dtype()
 
+    @property
+    def act_quant_kwargs(self) -> dict[str, Any]:
+        """The parameters of the blockfp8 act quantization this class computes with.
+
+        The dispatch fusion quantizes activations with exactly these parameters
+        before communicating them. The scale block shape is the weight's: the
+        act groups must match the weight's scale blocks for the GEMM to apply
+        the scales pairwise.
+        """
+        return {
+            "round_scale_to_pow2": self.act_round_scale_to_pow2,
+            "scale_block_size": self.act_scale_block_size,
+        }
+
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -891,10 +1070,8 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # Parameters specific to this quantization
-        round_scale_to_pow2: bool = DEFAULT_ROUND_SCALE_TO_POW2,
-        scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -904,20 +1081,28 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
-        self.round_scale_to_pow2 = round_scale_to_pow2
-        self.scale_block_shape = scale_block_shape
-        scale_dtype = blockfp8_scale_dtype(round_scale_to_pow2, scale_block_shape)
+        self.weight_round_scale_to_pow2 = self.weight_kwargs["round_scale_to_pow2"]
+        self.act_round_scale_to_pow2 = self.act_kwargs["round_scale_to_pow2"]
+        self.scale_block_shape = self.weight_kwargs["scale_block_shape"]
+        self.act_scale_block_size = _blockfp8_act_scale_block_size(
+            self.act_kwargs, self.scale_block_shape
+        )
+        scale_dtype = blockfp8_scale_dtype(
+            self.weight_round_scale_to_pow2, self.scale_block_shape
+        )
         gate_up_scale_rows, gate_up_scale_cols = blockfp8_scale_shape(
             moe_inter_dim * 2,
             dim,
-            scale_block_shape=scale_block_shape,
+            scale_block_shape=self.scale_block_shape,
         )
         down_scale_rows, down_scale_cols = blockfp8_scale_shape(
             dim,
             moe_inter_dim,
-            scale_block_shape=scale_block_shape,
+            scale_block_shape=self.scale_block_shape,
         )
 
         # Some platforms do not support float8, but we can run them with `infer.raise_lower_bit_float_to=bfloat16`.
@@ -963,7 +1148,7 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         if (
             self.gate_up_proj_weight.dtype == torch.float8_e4m3fn
             and blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=self.round_scale_to_pow2,
+                round_scale_to_pow2=self.weight_round_scale_to_pow2,
                 scale_block_shape=self.scale_block_shape,
             )
         ):
@@ -981,21 +1166,6 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
                     num_groups=self.group_size,
                     disable_ue8m0_cast=False,
                 )
-
-    def _blockfp8_moe_activation_kwargs(self) -> dict:
-        alpha = getattr(self, "swiglu_alpha", 1.0)
-        beta = getattr(self, "swiglu_beta", 0.0)
-        if alpha != 1.0 or beta != 0.0:
-            return {
-                "activation": "swigluoai_uninterleave",
-                "swiglu_limit": self.swiglu_limit,
-                "swiglu_alpha": alpha,
-                "swiglu_beta": beta,
-            }
-        return {
-            "activation": "silu",
-            "swiglu_limit": self.swiglu_limit,
-        }
 
     @override
     @functools.singledispatchmethod
@@ -1043,12 +1213,14 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             w1_scale=gate_up_proj_scale,
             w2_scale=down_proj_scale,
             block_shape=self.scale_block_shape,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            act_scale_block_size=self.act_scale_block_size,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             weight_only=fused_weight_only,
             global_num_experts=self.global_n_experts,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
-            **self._blockfp8_moe_activation_kwargs(),
+            **self._moe_activation_kwargs(),
         )
 
     @forward_no_sum.register
@@ -1062,8 +1234,14 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             return super().forward_no_sum(routed_x, impl=impl)
         requested_impl = impl
         try:
+            # The selection depends on the input (the DeepGEMM requirements),
+            # so the probe must carry this module's conditions - a defaults-only
+            # probe would falsely refuse the inputs DeepGEMM can run.
             impl = fused_experts_no_sum_blockfp8_per_expert_dense.resolve_impl(
-                impl=impl
+                impl=impl,
+                block_shape=self.scale_block_shape,
+                weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             )
         except NotImplementedError:
             if requested_impl != "auto":
@@ -1084,7 +1262,9 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             w1_scale=gate_up_proj_scale,
             w2_scale=down_proj_scale,
             block_shape=self.scale_block_shape,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            act_scale_block_size=self.act_scale_block_size,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
@@ -1128,12 +1308,14 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             w1_scale=gate_up_proj_scale,
             w2_scale=down_proj_scale,
             block_shape=self.scale_block_shape,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            act_scale_block_size=self.act_scale_block_size,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             weight_only=fused_weight_only,
             global_num_experts=self.global_n_experts,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
-            **self._blockfp8_moe_activation_kwargs(),
+            **self._moe_activation_kwargs(),
         )
 
     @forward.register
@@ -1149,7 +1331,15 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             return super().forward(routed_x, weights, inplace=inplace, impl=impl)
         requested_impl = impl
         try:
-            impl = fused_experts_sum_blockfp8_per_expert_dense.resolve_impl(impl=impl)
+            # The selection depends on the input (the DeepGEMM requirements),
+            # so the probe must carry this module's conditions - a defaults-only
+            # probe would falsely refuse the inputs DeepGEMM can run.
+            impl = fused_experts_sum_blockfp8_per_expert_dense.resolve_impl(
+                impl=impl,
+                block_shape=self.scale_block_shape,
+                weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+            )
         except NotImplementedError:
             if requested_impl != "auto":
                 raise
@@ -1171,7 +1361,9 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             w1_scale=gate_up_proj_scale,
             w2_scale=down_proj_scale,
             block_shape=self.scale_block_shape,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            act_scale_block_size=self.act_scale_block_size,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             swiglu_limit=self.swiglu_limit,
             experts_start_idx=self.experts_start_idx,
             impl=impl,
@@ -1187,8 +1379,10 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             self.gate_up_proj_scale[i],
             None,
             x_scale=x_scale,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             scale_block_shape=self.scale_block_shape,
+            act_scale_block_size=self.act_scale_block_size,
         )
 
     @override
@@ -1198,8 +1392,10 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             self.down_proj_weight[i],
             self.down_proj_scale[i],
             None,
-            round_scale_to_pow2=self.round_scale_to_pow2,
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
             scale_block_shape=self.scale_block_shape,
+            act_scale_block_size=self.act_scale_block_size,
         )
 
 
@@ -1210,7 +1406,10 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
 # selection - including rules that explicitly request it on FP8-capable
 # platforms.
 @QuantizationRegistry.register_moe_experts(
-    "blockfp8", None, merge_gate_up=True, when=lambda _: True
+    "blockfp8",
+    None,
+    merge_gate_up=True,
+    when=lambda weight_kwargs, act_kwargs: True,
 )
 class Blockfp8MoeExpertsMergedWeightOnly(Blockfp8MoeExpertsMerged):
     """
@@ -1277,9 +1476,21 @@ class Blockfp8MoeExpertsMergedWeightOnly(Blockfp8MoeExpertsMerged):
         )
 
 
+# The absorbing einsum quantizes activations with FP32 scales only, so this
+# The einsum does not route the act rounding - it computes FP32 act scales
+# whatever the fallback step carries - so the guard rejects the UE8M0 act
+# variant and
+# requests for it fall back to the FP32 variant through the chain.
 @QuantizationRegistry.register_absorb_gemm(
-    "blockfp8", "blockfp8", when=lambda _: fp8_hw_instructions_allowed()
+    "blockfp8",
+    "blockfp8",
+    when=lambda weight_kwargs, act_kwargs: (
+        fp8_hw_instructions_allowed()
+        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+        and act_kwargs.get("round_scale_to_pow2") is not True
+    ),
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
 class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
     # See `Blockfp8Linear.weight_storage_dtype`.
     @property
@@ -1289,26 +1500,33 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         n_heads: int,
         in_features_per_head: int,
         out_features_per_head: int,
         *,
-        ############################################
-        # Parameters specific to this quantization
-        scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
-        round_scale_to_pow2: bool = DEFAULT_ROUND_SCALE_TO_POW2,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(n_heads, in_features_per_head, out_features_per_head)
+        super().__init__(
+            n_heads,
+            in_features_per_head,
+            out_features_per_head,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
         # Some platforms do not support float8, but we can run them with `infer.raise_lower_bit_float_to=bfloat16`.
         # However, we need to treat float8 items as uint8 first, to avoid the missing ops on these platforms.
         dtype = self.weight_storage_dtype
 
+        scale_block_shape = self.weight_kwargs["scale_block_shape"]
         out_blk, in_blk = scale_block_shape
         self.scale_block_shape = scale_block_shape
-        group_n, group_k = scale_block_shape
+        self.act_scale_block_size = _blockfp8_act_scale_block_size(
+            self.act_kwargs, scale_block_shape
+        )
+        group_n = scale_block_shape[0]
+        group_k = self.act_scale_block_size
 
         self.weight = torch.nn.Parameter(
             torch.empty(
@@ -1381,7 +1599,9 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
 # serves the requests that fall through to the no-activation-quantization
 # selection - including rules that explicitly request it on FP8-capable
 # platforms.
-@QuantizationRegistry.register_absorb_gemm("blockfp8", None, when=lambda _: True)
+@QuantizationRegistry.register_absorb_gemm(
+    "blockfp8", None, when=lambda weight_kwargs, act_kwargs: True
+)
 class Blockfp8AbsorbGemmWeightOnly(Blockfp8AbsorbGemm):
     """
     blockfp8 quantized AbsorbGemm with unquantized (weight-only) 16-bit

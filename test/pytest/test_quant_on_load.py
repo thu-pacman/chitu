@@ -329,7 +329,7 @@ def test_convert_unquantized_to_blockfp8(weight_only):
             "from_weight_type": None,
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
@@ -411,7 +411,7 @@ def test_convert_blockfp8_requantizes_to_pow2_scales(weight_only):
             "from_weight_type": "blockfp8",
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
@@ -445,7 +445,7 @@ def test_convert_blockfp8_keeps_satisfied_format_untouched(weight_only):
             "from_kwargs": {"round_scale_to_pow2": True},
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
@@ -469,7 +469,10 @@ def test_convert_blockfp8_keeps_satisfied_format_untouched(weight_only):
             "from_kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
+            "weight_kwargs": {
+                "round_scale_to_pow2": True,
+                "scale_block_shape": [1, 32],
+            },
         }
     ]
     converted = convert_state_dict_quantization_on_load(state_dict, rules_1x32)
@@ -497,7 +500,7 @@ def test_convert_blockfp8_requantizes_unclaimed_pow2_source(weight_only):
             "from_weight_type": "blockfp8",
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
@@ -533,7 +536,7 @@ def test_convert_blockfp8_ue8m0_source_requantizes_to_pow2_blocks(weight_only):
             "from_kwargs": {"round_scale_to_pow2": True, "scale_block_shape": [1, 32]},
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
 
@@ -711,7 +714,7 @@ def test_quantize_on_load_end_to_end_linear(weight_only):
             "from_weight_type": None,
             "weight_type": "blockfp8",
             "act_type": "blockfp8",
-            "kwargs": {"round_scale_to_pow2": True},
+            "weight_kwargs": {"round_scale_to_pow2": True},
         }
     ]
     _set_test_global_args(rules, weight_only=weight_only)

@@ -2,8 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any, Mapping, Optional
+
 import torch
 
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.base import QuantizedLinearBase
 
@@ -12,6 +15,7 @@ from chitu.optdep import bitsandbytes as bnb
 
 
 @QuantizationRegistry.register_linear("llmint8", "llmint8")
+@resolve_quant_defaults(WEIGHT_KWARGS["llmint8"])
 class LLMInt8Linear(QuantizedLinearBase):
     """
     8-bit linear layer implementation using bitsandbytes.
@@ -19,17 +23,22 @@ class LLMInt8Linear(QuantizedLinearBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
-        ############################################
-        # Parameters specific to this quantization
-        has_fp16_weights: bool = False,
-        threshold: float = 6.0,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
+        has_fp16_weights = self.weight_kwargs["has_fp16_weights"]
+        threshold = self.weight_kwargs["threshold"]
 
         bnb_module = bnb.nn.Linear8bitLt(
             in_features,

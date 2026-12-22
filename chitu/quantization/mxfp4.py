@@ -4,13 +4,20 @@
 
 import torch
 import torch.nn.functional as F
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from typing_extensions import override
 
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.global_vars import get_global_args
-from chitu.utils import ceil_div
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
+
+from chitu.utils import (
+    ceil_div,
+    fp4_hw_instructions_allowed,
+    fp8_hw_instructions_allowed,
+    parse_dtype,
+)
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.base import (
     QuantizedLinearBase,
@@ -52,8 +59,9 @@ def _require_contiguous_packed_mxfp4_weight(weight: torch.nn.Parameter) -> None:
 
 
 @QuantizationRegistry.register_linear(
-    "mxfp4", None, when=lambda _: True, priority=-1000
+    "mxfp4", None, when=lambda weight_kwargs, act_kwargs: True, priority=-1000
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["mxfp4"])
 class MXFP4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
     """
     MXFP4 quantized linear layer.
@@ -64,18 +72,24 @@ class MXFP4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
         *,
-        ############################################
-        # Parameters specific to this quantization
-        block_size: int = 32,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
-        assert block_size == 32, "MXFP4 block size must be 32"
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
+        block_size = self.weight_kwargs["block_size"]
+        assert (
+            block_size == WEIGHT_KWARGS["mxfp4"]["block_size"]
+        ), "MXFP4 block size must be 32"
 
         self.in_features = in_features
         self.out_features = out_features
@@ -125,7 +139,11 @@ class MXFP4LinearBase(NativeLayoutMixin, QuantizedLinearBase):
 
 
 @QuantizationRegistry.register_moe_experts(
-    "mxfp4", None, merge_gate_up=True, when=lambda _: True, priority=-1000
+    "mxfp4",
+    None,
+    merge_gate_up=True,
+    when=lambda weight_kwargs, act_kwargs: True,
+    priority=-1000,
 )
 class MXFP4MoeExpertsBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     """
@@ -137,8 +155,6 @@ class MXFP4MoeExpertsBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -146,6 +162,9 @@ class MXFP4MoeExpertsBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -155,6 +174,8 @@ class MXFP4MoeExpertsBase(NativeLayoutMixin, QuantizedMoeExpertsMerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
         self.block_size = 32
@@ -260,6 +281,9 @@ class MXFP4MoeExpertsUnmergedBase(QuantizedMoeExpertsUnmerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -269,6 +293,8 @@ class MXFP4MoeExpertsUnmergedBase(QuantizedMoeExpertsUnmerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
 
         scale_in_features = ceil_div(dim, MXFP4_GROUP_SIZE)

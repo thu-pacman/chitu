@@ -456,8 +456,6 @@ class Blockfp8LinearMuxiLayoutContigY(NativeLayoutMixin, Blockfp8Linear):
 class NormalMoeExpertsMuxiLayout(NativeLayoutMixin, NormalMoeExpertsMerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -468,8 +466,6 @@ class NormalMoeExpertsMuxiLayout(NativeLayoutMixin, NormalMoeExpertsMerged):
         fuse_shared_experts: bool,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype: Optional[torch.dtype] = None,
     ):
         if fuse_shared_experts:
@@ -515,8 +511,6 @@ class NormalMoeExpertsMuxiLayout(NativeLayoutMixin, NormalMoeExpertsMerged):
 class Blockfp8MoeExpertsMuxiLayout(Blockfp8MoeExpertsMerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -524,8 +518,6 @@ class Blockfp8MoeExpertsMuxiLayout(Blockfp8MoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # No parameters specific to this quantization
     ):
         super().__init__(
             dim=dim,

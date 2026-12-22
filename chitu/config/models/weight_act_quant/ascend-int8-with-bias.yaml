@@ -9,19 +9,19 @@
     - regex : 'o_proj'
       weight_type : ascend_w8a8
       act_type    : ascend_w8a8
-      kwargs:
+      weight_kwargs:
         is_rpl: true
     - regex : 'input_layernorm'
       weight_type : null
-      kwargs:
+      weight_kwargs:
         bias: true
     - regex : 'post_attention_layernorm'
       weight_type : null
-      kwargs:
+      weight_kwargs:
         bias: true
     - regex : 'norm'
       weight_type : null
-      kwargs:
+      weight_kwargs:
         bias: true
     - regex : 'layers\.'
       weight_type : ascend_w8a8

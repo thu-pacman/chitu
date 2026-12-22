@@ -2,14 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# MiniMax-M3-MXFP8 (vLLM ModelOpt MXFP8): weight_block_size [1, 32], E8M0 scale as uint8.
-# Checkpoint keys use weight_scale_inv; round_scale_to_pow2 enables UE8M0 scale semantics.
+# MiniMax-M3-MXFP8 (ModelOpt MXFP8): the OCP MXFP8 scheme - FP8-E4M3 values with
+# per-32-block E8M0 scales (uint8, checkpoint key weight_scale_inv) on the weights,
+# and the same scheme for the dynamically quantized activations (per-token 32-wide
+# groups with E8M0 scales, as vLLM and SGLang compute natively on MX hardware).
 
 - model: '.'
   rules:
     - regex : 'layers\.'
       weight_type : blockfp8
       act_type    : blockfp8
-      kwargs:
+      weight_kwargs:
         round_scale_to_pow2: true
         scale_block_shape: [1, 32]
+      act_kwargs:
+        round_scale_to_pow2: true
+        scale_block_size: 32

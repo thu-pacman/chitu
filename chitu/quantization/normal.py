@@ -53,14 +53,10 @@ if torch_npu:
 class NormalLinear(QuantizedLinearBase):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype=None,
         bias_dtype=None,
     ):
@@ -374,8 +370,6 @@ def _fused_experts_sum_normal_concat_permuted_torch_npu(
 class NormalMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -384,8 +378,6 @@ class NormalMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype: Optional[torch.dtype] = None,
     ):
         super().__init__(
@@ -443,8 +435,6 @@ class NormalMoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
 class NormalMoeExpertsMerged(QuantizedMoeExpertsMerged):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -453,8 +443,6 @@ class NormalMoeExpertsMerged(QuantizedMoeExpertsMerged):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype: Optional[torch.dtype] = None,
     ):
         super().__init__(
@@ -499,9 +487,9 @@ class NormalMoeExpertsMerged(QuantizedMoeExpertsMerged):
                 w1=self.gate_up_proj_weight,
                 w2=self.down_proj_weight,
                 impl=impl,
-                swiglu_limit=self.swiglu_limit,
                 global_num_experts=self.global_n_experts,
                 experts_start_idx=self.experts_start_idx,
+                **self._moe_activation_kwargs(),
             )
         return super().forward_no_sum(routed_x, impl=impl)
 
@@ -562,9 +550,9 @@ class NormalMoeExpertsMerged(QuantizedMoeExpertsMerged):
                 w2=self.down_proj_weight,
                 impl=impl,
                 inplace=inplace,
-                swiglu_limit=self.swiglu_limit,
                 global_num_experts=self.global_n_experts,
                 experts_start_idx=self.experts_start_idx,
+                **self._moe_activation_kwargs(),
             )
         return super().forward(routed_x, weights, inplace=inplace, impl=impl)
 
@@ -625,14 +613,10 @@ class NormalMoeExpertsMerged(QuantizedMoeExpertsMerged):
 class NormalAbsorbGemm(QuantizedAbsorbGemmBase):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         n_heads: int,
         in_features_per_head: int,
         out_features_per_head: int,
         *,
-        ############################################
-        # Parameters specific to this quantization
         dtype=None,
     ):
         super().__init__(n_heads, in_features_per_head, out_features_per_head)

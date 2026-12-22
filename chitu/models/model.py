@@ -84,7 +84,7 @@ from chitu.quantization import (
     QuantizedAbsorbGemmBase,
     is_lossless_dtype_upcast,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
@@ -619,7 +619,7 @@ class Transformer(nn.Module):
         raise NotImplementedError
 
     def _get_2d_out_x_in_tensor_names(
-        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], weight_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["weight"]
         if weight_type == "blockfp8" or weight_type == "q4km":
@@ -635,7 +635,7 @@ class Transformer(nn.Module):
             ret += ["qweight"]
         elif weight_type == "mixq":
             ret += ["fp_weight"]
-        elif weight_type == "w8a8_per_token_per_channel_dyn" and quant_kwargs.get(
+        elif weight_type == "w8a8_per_token_per_channel_dyn" and weight_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale", "weight_offset"]
@@ -660,10 +660,10 @@ class Transformer(nn.Module):
         return ret
 
     def _get_1d_out_tensor_names(
-        self, weight_type: Optional[str], quant_kwargs: dict[str, Any]
+        self, weight_type: Optional[str], weight_kwargs: dict[str, Any]
     ) -> list[str]:
         ret = ["bias"]
-        if weight_type == "w8a8_per_token_per_channel_dyn" and not quant_kwargs.get(
+        if weight_type == "w8a8_per_token_per_channel_dyn" and not weight_kwargs.get(
             "weight_scale_has_singleton_last_dim", False
         ):
             ret += ["weight_scale"]
@@ -815,7 +815,7 @@ class Transformer(nn.Module):
 
         for name, param in checkpoint.items():
             weight_type, _ = get_quant_types_from_checkpoint_prefix(name)
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(name)
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(name)
             backend = get_backend_from_checkpoint_prefix(name)
             is_moe_expert_tensor = ".experts." in name or (
                 get_global_args().infer.fuse_shared_experts
@@ -832,7 +832,7 @@ class Transformer(nn.Module):
                     partial_checkpoint[name] = param
             elif any(is_layer(s, name) for s in cpl_names):
                 if name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -853,7 +853,7 @@ class Transformer(nn.Module):
                     if get_tp_group().rank_in_group == 0:
                         partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -901,7 +901,7 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 elif name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -911,7 +911,7 @@ class Transformer(nn.Module):
                             continue
                     partial_checkpoint[name] = param
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_kwargs
                 ):
                     assert (
                         param.dim() >= 2
@@ -1121,16 +1121,16 @@ class Transformer(nn.Module):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
             _1d_out_tensor_names = self._get_1d_out_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
@@ -1208,16 +1208,16 @@ class Transformer(nn.Module):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
 
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _2d_in_x_out_tensor_names = self._get_2d_in_x_out_tensor_names(weight_type)
             _1d_out_tensor_names = self._get_1d_out_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_kwargs
             )
             _1d_in_tensor_names = self._get_1d_in_tensor_names(weight_type)
             all_tensor_names = (
@@ -2965,7 +2965,9 @@ class ParallelMoeBlock(nn.Module):
                     routed_x,
                     weights,
                     may_fuse_quant=self.experts_act_type,
-                    may_fuse_quant_kwargs=getattr(self.experts, "quant_kwargs", {}),
+                    may_fuse_quant_act_kwargs=getattr(
+                        self.experts, "act_quant_kwargs", {}
+                    ),
                     layer_id=self.layer_id,
                 )
             )
@@ -3114,7 +3116,8 @@ class ParallelMoeBlock(nn.Module):
 def get_linear_layout_native_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
         weight_type, act_type = get_quant_types_from_checkpoint_prefix(
@@ -3122,13 +3125,15 @@ def get_linear_layout_native_y(
         )
         if weight_type is None:
             assert (
-                len(quant_kwargs.get((None, None), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get((None, None), {})) == 0
+                and len(act_quant_kwargs.get((None, None), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return LinearMuxiLayoutNativeY
         elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+                and len(act_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             # Blockfp8LinearMuxiLayoutNativeY is not implemented. Fall back.
             return Blockfp8LinearMuxiLayoutContigY
         else:
@@ -3138,14 +3143,17 @@ def get_linear_layout_native_y(
 
     else:
         return QuantizationRegistry.get_quantized_linear_class_from_global_args(
-            quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
+            checkpoint_prefix=checkpoint_prefix,
         )
 
 
 def get_linear_layout_contig_y(
     op_impl: str,
     checkpoint_prefix: str | CheckpointPrefix,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     if op_impl == "muxi_custom_kernel":
         weight_type, act_type = get_quant_types_from_checkpoint_prefix(
@@ -3153,13 +3161,15 @@ def get_linear_layout_contig_y(
         )
         if weight_type is None:
             assert (
-                len(quant_kwargs.get((None, None), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get((None, None), {})) == 0
+                and len(act_quant_kwargs.get((None, None), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return LinearMuxiLayoutContigY
         elif weight_type == "blockfp8":
             assert (
-                len(quant_kwargs.get(("blockfp8", act_type), {})) == 0
-            ), "quant_kwargs is not supported for muxi_custom_kernel"
+                len(weight_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+                and len(act_quant_kwargs.get(("blockfp8", act_type), {})) == 0
+            ), "quant kwargs are not supported for muxi_custom_kernel"
             return Blockfp8LinearMuxiLayoutContigY
         else:
             raise NotImplementedError(
@@ -3168,5 +3178,7 @@ def get_linear_layout_contig_y(
 
     else:
         return QuantizationRegistry.get_quantized_linear_class_from_global_args(
-            quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
+            checkpoint_prefix=checkpoint_prefix,
         )

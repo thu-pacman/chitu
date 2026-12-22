@@ -47,7 +47,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.tensor_parallel import (
     ColumnParallelLinear,
@@ -607,7 +607,8 @@ class ParallelMoeBlockQwen3Next(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -631,7 +632,7 @@ class ParallelMoeBlockQwen3Next(ParallelMoeBlock):
                 experts_start_idx,
                 experts_end_idx,
                 base_moe_experts_class,
-                quant_kwargs,
+                weight_quant_kwargs,
                 checkpoint_prefix=f"{checkpoint_prefix}.experts",
             ),
             non_fused_shared_experts=SharedExpertGateAndBodyQwen3Next(
@@ -939,11 +940,11 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
-                weight_type, quant_kwargs
+                weight_type, weight_quant_kwargs
             )
             for layer_name in split_args.keys():
                 if any(

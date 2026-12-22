@@ -12,6 +12,7 @@ import torch
 from tabulate import tabulate
 
 from chitu.global_vars import get_global_args
+from chitu.quant_kwargs import RELAXABLE_ACT_KWARGS, validate_quant_kwargs
 from chitu.quantization.base import (
     QuantizedLinearBase,
     QuantizedMoeExpertsBase,
@@ -22,7 +23,8 @@ from chitu.quantization.base import (
 from chitu.quantization.utils import (
     QuantTypes,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
+    get_act_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix
@@ -64,65 +66,123 @@ class _ObservedModuleImplRequest:
     backend_type: str
     weight_type: str | None
     act_type: str | None
-    effective_kwargs: Mapping[str, Any]
+    weight_kwargs: Mapping[str, Any]
+    act_kwargs: Mapping[str, Any]
 
 
-_LinearImplEntry = tuple[
-    Type[QuantizedLinearBase], Callable[[Mapping[str, Any]], bool], int
-]
-_MoeExpertsUnmergedImplEntry = tuple[
-    Type[QuantizedMoeExpertsUnmerged], Callable[[Mapping[str, Any]], bool], int
-]
-_MoeExpertsMergedImplEntry = tuple[
-    Type[QuantizedMoeExpertsMerged], Callable[[Mapping[str, Any]], bool], int
-]
-_AbsorbGemmImplEntry = tuple[
-    Type[QuantizedAbsorbGemmBase], Callable[[Mapping[str, Any]], bool], int
-]
+# The guard of a registered implementation. It receives the request's weight
+# kwargs and the act kwargs of the fallback step being tried - an implementation
+# that cannot compute a requested variant rejects it here.
+WhenGuard = Callable[[Mapping[str, Any], Mapping[str, Any]], bool]
+
+_LinearImplEntry = tuple[Type[QuantizedLinearBase], WhenGuard, int]
+_MoeExpertsUnmergedImplEntry = tuple[Type[QuantizedMoeExpertsUnmerged], WhenGuard, int]
+_MoeExpertsMergedImplEntry = tuple[Type[QuantizedMoeExpertsMerged], WhenGuard, int]
+_AbsorbGemmImplEntry = tuple[Type[QuantizedAbsorbGemmBase], WhenGuard, int]
+_MlpImplEntry = tuple[Type[torch.nn.Module], WhenGuard, int]
+
+# A registry key: the (weight_type, act_type) pair.
+RegistryKey = tuple[Optional[str], Optional[str]]
 
 
 def _display_quant_type(quant_type: str | None) -> str:
     return "none" if quant_type is None else quant_type
 
 
-# Fallback chains over act types, per weight type. When a rule requests an act type
-# that has no available implementation on the current platform, these act types are
-# tried in order and the first one with an available implementation wins. "none"
-# denotes no activation quantization. Weight types not listed here (legacy atomic
-# names, None) have no fallback: the requested act type must be served exactly.
-#
-# The mxfp4 chain tries an int8-act implementation before an fp8-act one when both
-# exist.
-_ACT_TYPE_FALLBACK_CHAINS: dict[str, list[str]] = {
-    "mxfp4": ["mxfp4", "int8_per_token", "blockfp8", "none"],
-    "blockfp4": ["blockfp4", "blockfp8", "none"],
-    "blockfp4_merged": ["blockfp4", "blockfp8", "none"],
-    "blockfp8": ["blockfp8", "none"],
-    "fp8_per_channel": ["fp8_per_token", "none"],
-}
+def _display_act_type(act_type: str | None, act_kwargs: Mapping[str, Any]) -> str:
+    """Render an act type with its act kwargs, e.g. `blockfp8(round_scale_to_pow2=True)`."""
+    if not act_kwargs:
+        return _display_quant_type(act_type)
+    rendered = ", ".join(f"{k}={v}" for k, v in act_kwargs.items())
+    return f"{_display_quant_type(act_type)}({rendered})"
 
 
-def _act_type_chain(weight_type: str | None, act_type: str | None) -> list[QuantTypes]:
-    """Resolve the (weight_type, act_type) pairs to try, starting at the request."""
-    if weight_type is None:
-        if act_type is not None:
-            raise ValueError(
-                f"act_type {act_type!r} is set but weight_type is null (unquantized)"
-            )
-        return [(None, None)]
-    chain = _ACT_TYPE_FALLBACK_CHAINS.get(weight_type)
-    if chain is None:
-        return [(weight_type, act_type)]
+# The act-type fallback chain: the act types in fallback order, each step
+# toward a less-quantized act scheme, ending at "none" (no activation
+# quantization). The chain is a property of the act schemes alone; which
+# (weight_type, act_type) pairs have implementations comes from the registry,
+# and a step whose pair has no entries is simply skipped. Among equally
+# quantized schemes the order is a fixed choice: mxfp4 weights try an int8-act
+# implementation before an fp8-act one when both exist, so `int8_per_token`
+# sorts before `blockfp8`. Act types not listed here (legacy atomic names)
+# have no fallback: the requested act type must be served exactly.
+_ACT_TYPE_FALLBACK_CHAIN: list[str] = [
+    "blockfp4",
+    "mxfp4",
+    "int8_per_token",
+    "blockfp8",
+    "fp8_per_token",
+    "none",
+]
+
+
+def _act_type_chain(
+    act_type: str | None, act_kwargs: Mapping[str, Any]
+) -> list[tuple[Optional[str], dict[str, Any]]]:
+    """Resolve the act types and their act kwargs to try, starting at the
+    request.
+
+    Each element is `(act_type, act_kwargs)`, one fallback step; the caller
+    pairs the act types with its weight type. The first step is the request
+    itself. An act type outside `_ACT_TYPE_FALLBACK_CHAIN` has a single
+    step: the request, served exactly.
+
+    Within one act type, every declared relaxable act kwarg falls back
+    through its fallback values (`RELAXABLE_ACT_KWARGS`), each strictly more
+    precise than the one before. The steps enumerate the combinations of all
+    declared relaxable keys in descending lexicographic order - the
+    first-declared key varies slowest - so variants that are incomparable
+    (e.g. `(round_scale_to_pow2=False, scale_block_size=128)` vs
+    `(round_scale_to_pow2=True, scale_block_size=32)`) get a deterministic
+    try order. A declared value with no fallback values does not relax.
+
+    Each act type along the chain applies its own fallback values to the
+    request's declared keys that are relaxable there; the other keys ride
+    along with the request's value. The request can only declare keys its
+    requested act type allows (validation rejects the rest), so a later
+    act type's relaxable keys never appear unless the requested type shares
+    them. The "none" step carries no act kwargs: no activation quantization
+    happens there.
+    """
     act_name = _display_quant_type(act_type)
-    if act_name not in chain:
-        raise ValueError(
-            f"act_type {act_name!r} is not in the fallback chain of weight_type "
-            f"{weight_type!r}: {chain}"
-        )
-    return [
-        (weight_type, None if act == "none" else act)
-        for act in chain[chain.index(act_name) :]
-    ]
+    if act_name not in _ACT_TYPE_FALLBACK_CHAIN:
+        return [(act_type, dict(act_kwargs))]
+    steps: list[tuple[Optional[str], dict[str, Any]]] = []
+    for act in _ACT_TYPE_FALLBACK_CHAIN[_ACT_TYPE_FALLBACK_CHAIN.index(act_name) :]:
+        if act == "none":
+            steps.append((None, {}))
+            continue
+        relaxable = RELAXABLE_ACT_KWARGS.get(act, {})
+        riding = {k: v for k, v in act_kwargs.items() if k not in relaxable}
+        # Per declared relaxable key, the values to try: the requested value
+        # (if it has fallback values) followed by the more precise ones.
+        sequences: list[tuple[str, list]] = []
+        for key in relaxable:
+            if key not in act_kwargs:
+                continue
+            fallback_values = relaxable[key]
+            value = act_kwargs[key]
+            rest = (
+                list(fallback_values[fallback_values.index(value) + 1 :])
+                if value in fallback_values
+                else []
+            )
+            sequences.append((key, [value] + rest))
+
+        # Descending lexicographic order: the first-declared key varies slowest,
+        # so the later keys relax first.
+        def _emit(i: int, variant: dict[str, Any]):
+            if i == len(sequences):
+                steps.append((act, {**riding, **variant}))
+                return
+            key, values = sequences[i]
+            for value in values:
+                variant[key] = value
+                _emit(i + 1, variant)
+            variant.pop(key, None)
+
+        _emit(0, {})
+    return steps
 
 
 def _copy_observed_kwargs(kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -137,17 +197,21 @@ class QuantizationRegistry:
     Registry of available quantization methods and their implementations.
     """
 
-    # NOTE: The inner dict's key is the (weight_type, act_type) pair. `weight_type`
-    # is the weight quantization format (`None` = unquantized, a.k.a. "normal");
-    # `act_type` is the activation quantization scheme (`None` = none).
-    _linear_registry: dict[str, dict[QuantTypes, list[_LinearImplEntry]]] = {}
+    # NOTE: The inner dict's key is the (weight_type, act_type) pair.
+    # `weight_type` is the weight quantization format (`None` =
+    # unquantized, a.k.a. "normal"); `act_type` is the activation quantization
+    # scheme (`None` = none). Act-variant distinctions are not part of the
+    # key: implementations express them in `when` guards, which receive the
+    # act kwargs of the fallback step being tried.
+    _linear_registry: dict[str, dict[RegistryKey, list[_LinearImplEntry]]] = {}
     _moe_experts_unmerged_registry: dict[
-        str, dict[QuantTypes, list[_MoeExpertsUnmergedImplEntry]]
+        str, dict[RegistryKey, list[_MoeExpertsUnmergedImplEntry]]
     ] = {}
     _moe_experts_merged_registry: dict[
-        str, dict[QuantTypes, list[_MoeExpertsMergedImplEntry]]
+        str, dict[RegistryKey, list[_MoeExpertsMergedImplEntry]]
     ] = {}
-    _absorb_gemm_registry: dict[str, dict[QuantTypes, list[_AbsorbGemmImplEntry]]] = {}
+    _absorb_gemm_registry: dict[str, dict[RegistryKey, list[_AbsorbGemmImplEntry]]] = {}
+    _mlp_registry: dict[str, dict[RegistryKey, list[_MlpImplEntry]]] = {}
 
     _observed_module_impl_requests: list[_ObservedModuleImplRequest] = []
     _observed_module_impl_summary_emitted = False
@@ -189,12 +253,16 @@ class QuantizationRegistry:
         raise ValueError(f"Unknown class type: {class_type}")
 
     @staticmethod
-    def _select_module_impl(backend_impl, effective_kwargs: Mapping[str, Any]):
+    def _select_module_impl(
+        backend_impl,
+        weight_kwargs: Mapping[str, Any],
+        act_kwargs: Mapping[str, Any],
+    ):
         priority: int | float = float("-inf")
         impl: Type | None = None
         availability: dict[Type, bool] = {}
         for impl_, when_, priority_ in backend_impl:
-            available = when_(effective_kwargs)
+            available = when_(weight_kwargs, act_kwargs)
             availability[impl_] = available
             if available and priority_ > priority:
                 impl, priority = impl_, priority_
@@ -207,27 +275,32 @@ class QuantizationRegistry:
         backend_type: str,
         weight_type: str | None,
         act_type: str | None,
-        effective_kwargs: Mapping[str, Any],
+        act_kwargs: Mapping[str, Any],
+        weight_kwargs: Mapping[str, Any],
     ):
         """Walk the act-type fallback chain and select an implementation.
 
-        Returns `(impl, selected_act_type, availability)`. `impl` is None when no
-        act type of the chain has an available implementation. `availability` maps
-        every impl seen along the chain to whether its `when` guard passed (for the
-        selection log).
+        Returns `(impl, selected_act_type, selected_act_kwargs, availability)`.
+        `impl` is None when no act type of the chain has an available
+        implementation. `selected_act_kwargs` are the act kwargs of the fallback
+        step that won - the selected implementation computes exactly the variant
+        they describe. `availability` maps every impl seen along the chain to
+        whether its `when` guard passed (for the selection log).
         """
         registry = cls._get_module_registry(class_type)
         backend_impls = registry.get(backend_type, {})
         availability: dict[Type, bool] = {}
-        for pair in _act_type_chain(weight_type, act_type):
-            entries = backend_impls.get(pair)
+        for act, pair_act_kwargs in _act_type_chain(act_type, act_kwargs):
+            entries = backend_impls.get((weight_type, act))
             if not entries:
                 continue
-            impl, pair_availability = cls._select_module_impl(entries, effective_kwargs)
+            impl, pair_availability = cls._select_module_impl(
+                entries, weight_kwargs, pair_act_kwargs
+            )
             availability.update(pair_availability)
             if impl is not None:
-                return impl, pair[1], availability
-        return None, act_type, availability
+                return impl, act, pair_act_kwargs, availability
+        return None, act_type, act_kwargs, availability
 
     @classmethod
     def _chain_entries(
@@ -236,6 +309,7 @@ class QuantizationRegistry:
         backend_type: str,
         weight_type: str | None,
         act_type: str | None,
+        act_kwargs: Mapping[str, Any],
     ) -> list[list]:
         """All registry entries along the fallback chain, in chain order."""
         registry = cls._get_module_registry(class_type)
@@ -243,8 +317,8 @@ class QuantizationRegistry:
         return [
             entries
             for entries in (
-                backend_impls.get(pair)
-                for pair in _act_type_chain(weight_type, act_type)
+                backend_impls.get((weight_type, act))
+                for act, pair_act_kwargs in _act_type_chain(act_type, act_kwargs)
             )
             if entries
         ]
@@ -277,31 +351,41 @@ class QuantizationRegistry:
                 continue
             seen_selection_keys.add(selection_key)
 
-            selected_impl, selected_act, availability = cls._select_from_chain(
-                request.class_type,
-                request.backend_type,
-                request.weight_type,
-                request.act_type,
-                request.effective_kwargs,
+            selected_impl, selected_act, selected_act_kwargs, availability = (
+                cls._select_from_chain(
+                    request.class_type,
+                    request.backend_type,
+                    request.weight_type,
+                    request.act_type,
+                    request.act_kwargs,
+                    request.weight_kwargs,
+                )
             )
             if selected_impl is None:
                 continue
 
-            # The act column shows the requested act type and, when the fallback
-            # chain selected another one, the selected act type.
-            act_column = _display_quant_type(request.act_type)
-            if selected_act != request.act_type:
-                act_column = f"{act_column} -> {_display_quant_type(selected_act)}"
+            # The act column shows the requested act type (with its act kwargs)
+            # and, when the fallback chain selected another one, the selected
+            # act type.
+            act_column = _display_act_type(request.act_type, request.act_kwargs)
+            selected_column = _display_act_type(selected_act, selected_act_kwargs)
+            if selected_column != act_column:
+                act_column = f"{act_column} -> {selected_column}"
             row = [
                 f"{request.class_type}[backend={request.backend_type}, "
                 f"weight={_display_quant_type(request.weight_type)}, "
                 f"act={act_column}]"
             ]
+            # An implementation registered at several variants of one act type
+            # appears in several fallback steps; render it once, with the marker
+            # of the step that selected it (✓ beats · beats ×).
+            seen_impls: dict[Type, str] = {}
             for pair_entries in cls._chain_entries(
                 request.class_type,
                 request.backend_type,
                 request.weight_type,
                 request.act_type,
+                request.act_kwargs,
             ):
                 for impl_, _, _ in pair_entries:
                     if impl_ is selected_impl:
@@ -310,7 +394,12 @@ class QuantizationRegistry:
                         marker = "·"
                     else:
                         marker = "×"
-                    row.append(f"{impl_.__qualname__} {marker}")
+                    if impl_ not in seen_impls or (
+                        seen_impls[impl_] == "×" and marker != "×"
+                    ):
+                        seen_impls[impl_] = marker
+            for impl_, marker in seen_impls.items():
+                row.append(f"{impl_.__qualname__} {marker}")
             table.append(row)
 
         if not table:
@@ -399,7 +488,8 @@ class QuantizationRegistry:
         weight_type: Optional[str],
         act_type: Optional[str],
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         backend_type: str = "default",
     ) -> Type:
         registry = cls._get_module_registry(class_type)
@@ -411,47 +501,75 @@ class QuantizationRegistry:
         # an implementation on this platform: the former fails here for every
         # backend, the latter only fails the chain walk below.
         known_weight_types = {
-            pair[0] for backend_impls in registry.values() for pair in backend_impls
+            key[0] for backend_impls in registry.values() for key in backend_impls
         }
         if weight_type not in known_weight_types:
             raise ValueError(
                 f"Unknown weight_type: {weight_type!r}, backend: {backend_type}"
             )
 
-        effective_kwargs = quant_kwargs.get((weight_type, act_type), {})
+        effective_weight_kwargs = weight_quant_kwargs.get((weight_type, act_type), {})
+        request_act_kwargs = act_quant_kwargs.get((weight_type, act_type), {})
+        # The joined rule+model request: model-provided kwargs are not covered by
+        # the rule validation in `set_quant_variables`, so validate them here.
+        validate_quant_kwargs(
+            weight_type, effective_weight_kwargs, act_type, request_act_kwargs
+        )
         cls._observed_module_impl_requests.append(
             _ObservedModuleImplRequest(
                 class_type=class_type,
                 backend_type=backend_type,
                 weight_type=weight_type,
                 act_type=act_type,
-                effective_kwargs=_copy_observed_kwargs(effective_kwargs),
+                weight_kwargs=_copy_observed_kwargs(effective_weight_kwargs),
+                act_kwargs=_copy_observed_kwargs(request_act_kwargs),
             )
         )
 
-        impl, selected_act, _ = cls._select_from_chain(
-            class_type, backend_type, weight_type, act_type, effective_kwargs
+        impl, selected_act, selected_act_kwargs, _ = cls._select_from_chain(
+            class_type,
+            backend_type,
+            weight_type,
+            act_type,
+            request_act_kwargs,
+            effective_weight_kwargs,
         )
         if impl is None:
             chain = " -> ".join(
-                _display_quant_type(act)
-                for _, act in _act_type_chain(weight_type, act_type)
+                _display_act_type(act, act_kwargs)
+                for act, act_kwargs in _act_type_chain(act_type, request_act_kwargs)
             )
             raise ValueError(
                 f"No available implementation for weight_type {weight_type!r}, "
-                f"act_type {_display_quant_type(act_type)!r} "
-                f"(tried act types: {chain}), backend: {backend_type}"
+                f"act_type {_display_act_type(act_type, request_act_kwargs)!r} "
+                f"(tried: {chain}), backend: {backend_type}"
             )
 
         if weight_type is not None:
 
             class QuantLayerImpl(impl):
                 def __init__(self, *args, **kwargs):
-                    super().__init__(*args, **effective_kwargs, **kwargs)
-                    # An explicit constructor argument with the same name as an
-                    # injected kwarg is a config conflict and raises above.
-                    cls._record_quantization(
-                        self, weight_type, selected_act, effective_kwargs
+                    # The module records the pair it runs with - the requested
+                    # weight type and the chain-selected act type - before
+                    # `super().__init__()` so the kwargs spec resolution during
+                    # construction reads this pair, not the class's served sets
+                    # (which cannot say which of several served types this
+                    # module is). Plain attribute assignment before
+                    # `torch.nn.Module.__init__()` is fine; only Parameter and
+                    # Module values require the initialized state.
+                    self.weight_type = weight_type
+                    self.act_type = selected_act
+                    # The weight kwargs are the request's; the act kwargs are the
+                    # selected fallback step's, so the implementation computes the
+                    # act scheme the chain resolved - never a variant more
+                    # aggressively quantizing than the request. An explicit
+                    # constructor argument with the same name as an injected kwarg
+                    # is a config conflict and raises in `super().__init__`.
+                    super().__init__(
+                        *args,
+                        weight_kwargs=effective_weight_kwargs,
+                        act_kwargs=selected_act_kwargs,
+                        **kwargs,
                     )
 
             impl = QuantLayerImpl
@@ -464,7 +582,8 @@ class QuantizationRegistry:
         weight_type: Optional[str],
         act_type: Optional[str] = None,
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedLinearBase]:
         """
         Get the quantized linear implementation for the specified types.
@@ -473,9 +592,11 @@ class QuantizationRegistry:
             weight_type: Weight quantization format name, or None for unquantized
             act_type: Activation quantization scheme name, or None for no
                 activation quantization
-            quant_kwargs: Nested mapping for additional arguments for specific
-                requested type pairs. E.g.,
+            weight_quant_kwargs: Nested mapping of weight-format arguments for
+                specific requested type pairs. E.g.,
                 `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
+            act_quant_kwargs: Nested mapping of act-variant arguments, same shape
+                as `weight_quant_kwargs`
         Returns:
             The quantized linear class, or None if unquantized
         """
@@ -484,7 +605,8 @@ class QuantizationRegistry:
             "linear",
             weight_type,
             act_type,
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
         )
 
     @classmethod
@@ -494,7 +616,8 @@ class QuantizationRegistry:
         act_type: Optional[str] = None,
         *,
         merge_gate_up: bool,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedMoeExpertsBase]:
         """
         Get the quantized MoeExperts implementation for the specified types.
@@ -503,9 +626,11 @@ class QuantizationRegistry:
             weight_type: Weight quantization format name, or None for unquantized
             act_type: Activation quantization scheme name, or None for no
                 activation quantization
-            quant_kwargs: Nested mapping for additional arguments for specific
-                requested type pairs. E.g.,
+            weight_quant_kwargs: Nested mapping of weight-format arguments for
+                specific requested type pairs. E.g.,
                 `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
+            act_quant_kwargs: Nested mapping of act-variant arguments, same shape
+                as `weight_quant_kwargs`
             merge_gate_up: Whether to merge gate and up projection.
         Returns:
             The quantized moe class, or None if unquantized
@@ -515,7 +640,8 @@ class QuantizationRegistry:
             "moe_experts_merged" if merge_gate_up else "moe_experts_unmerged",
             weight_type,
             act_type,
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
         )
 
     @classmethod
@@ -524,7 +650,8 @@ class QuantizationRegistry:
         weight_type: Optional[str],
         act_type: Optional[str] = None,
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     ) -> Type[QuantizedAbsorbGemmBase]:
         """
         Get the quantized AbsorbGemm implementation for the specified types.
@@ -533,9 +660,11 @@ class QuantizationRegistry:
             weight_type: Weight quantization format name, or None for unquantized
             act_type: Activation quantization scheme name, or None for no
                 activation quantization
-            quant_kwargs: Nested mapping for additional arguments for specific
-                requested type pairs. E.g.,
+            weight_quant_kwargs: Nested mapping of weight-format arguments for
+                specific requested type pairs. E.g.,
                 `{("quant_method_x", "quant_method_x"): {"arg1": value1, ...}}`
+            act_quant_kwargs: Nested mapping of act-variant arguments, same shape
+                as `weight_quant_kwargs`
         Returns:
             The quantized AbsorbGemm class, or None if unquantized
         """
@@ -544,7 +673,8 @@ class QuantizationRegistry:
             "absorb_gemm",
             weight_type,
             act_type,
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
         )
 
     @classmethod
@@ -552,33 +682,43 @@ class QuantizationRegistry:
         cls,
         class_type: str,
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type:
         weight_type, act_type = get_quant_types_from_checkpoint_prefix(
             checkpoint_prefix
         )
         if weight_type is not None:
-            kwargs_of_pair_from_user = quant_kwargs.get((weight_type, act_type), {})
+            weight_kwargs_from_user = weight_quant_kwargs.get(
+                (weight_type, act_type), {}
+            )
+            act_kwargs_from_user = act_quant_kwargs.get((weight_type, act_type), {})
         else:
-            kwargs_of_pair_from_user = {}
-        kwargs_of_pair_from_rules = get_quant_kwargs_from_checkpoint_prefix(
+            weight_kwargs_from_user = {}
+            act_kwargs_from_user = {}
+        weight_kwargs_from_rules = get_weight_quant_kwargs_from_checkpoint_prefix(
             checkpoint_prefix
         )
-        joined_kwargs_of_pair = {
-            **kwargs_of_pair_from_rules,
-            **kwargs_of_pair_from_user,
-        }
-        joined_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
+        act_kwargs_from_rules = get_act_quant_kwargs_from_checkpoint_prefix(
+            checkpoint_prefix
+        )
+        joined_weight_kwargs = {**weight_kwargs_from_rules, **weight_kwargs_from_user}
+        joined_act_kwargs = {**act_kwargs_from_rules, **act_kwargs_from_user}
+        joined_weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
+        joined_act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
         if weight_type is not None:
-            joined_quant_kwargs = {(weight_type, act_type): joined_kwargs_of_pair}
+            joined_weight_quant_kwargs = {(weight_type, act_type): joined_weight_kwargs}
+            joined_act_quant_kwargs = {(weight_type, act_type): joined_act_kwargs}
         else:
-            joined_quant_kwargs = {}
+            joined_weight_quant_kwargs = {}
+            joined_act_quant_kwargs = {}
         return cls._get_quantized_class(
             class_type,
             weight_type,
             act_type,
-            quant_kwargs=joined_quant_kwargs,
+            weight_quant_kwargs=joined_weight_quant_kwargs,
+            act_quant_kwargs=joined_act_quant_kwargs,
             backend_type=get_backend_from_checkpoint_prefix(checkpoint_prefix),
         )
 
@@ -586,12 +726,14 @@ class QuantizationRegistry:
     def get_quantized_linear_class_from_global_args(
         cls,
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedLinearBase]:
         return cls._get_quantized_class_from_global_args(
             "linear",
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
             checkpoint_prefix=checkpoint_prefix,
         )
 
@@ -600,12 +742,14 @@ class QuantizationRegistry:
         cls,
         *,
         merge_gate_up: bool,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedMoeExpertsBase]:
         return cls._get_quantized_class_from_global_args(
             "moe_experts_merged" if merge_gate_up else "moe_experts_unmerged",
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
             checkpoint_prefix=checkpoint_prefix,
         )
 
@@ -613,14 +757,79 @@ class QuantizationRegistry:
     def get_quantized_absorb_gemm_class_from_global_args(
         cls,
         *,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         checkpoint_prefix: str | CheckpointPrefix = "",
     ) -> Type[QuantizedAbsorbGemmBase]:
         return cls._get_quantized_class_from_global_args(
             "absorb_gemm",
-            quant_kwargs=quant_kwargs,
+            weight_quant_kwargs=weight_quant_kwargs,
+            act_quant_kwargs=act_quant_kwargs,
             checkpoint_prefix=checkpoint_prefix,
         )
+
+    @classmethod
+    def get_quantized_mlp_class_from_global_args(
+        cls,
+        *,
+        default_class: Type[torch.nn.Module],
+        merge_gate_up: bool,
+        checkpoint_prefix: str | CheckpointPrefix,
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    ) -> Type[torch.nn.Module]:
+        """Select a whole-MLP implementation or the caller's Linear-based MLP.
+
+        Specialized implementations require merged gate/up and consistent
+        quantization, kwargs and backend rules across all three projections.
+        The default class resolves its Linear implementations independently.
+        """
+        if not merge_gate_up:
+            return default_class
+        projections = CheckpointPrefix(checkpoint_prefix) / CheckpointPrefix.merged(
+            "gate_proj", "up_proj", "down_proj"
+        )
+        try:
+            implementation = cls._get_quantized_class_from_global_args(
+                "mlp",
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
+                checkpoint_prefix=projections,
+            )
+        except CheckpointPrefixError:
+            return default_class
+        return implementation if implementation is not None else default_class
+
+    @classmethod
+    def register_mlp(
+        cls,
+        weight_type: Optional[str],
+        act_type: Optional[str] = None,
+        implementation: Optional[Type[torch.nn.Module]] = None,
+        *,
+        backend_type: str = "default",
+        when: WhenGuard = lambda weight_kwargs, act_kwargs: True,
+        priority: int = 0,
+    ):
+        """Register a whole-MLP implementation using the same selection rules as Linear/MoE.
+
+        Implementations accept the caller's MLP constructor arguments in
+        addition to quantization kwargs, and preserve its checkpoint names.
+        """
+        if implementation is None:
+            return functools.partial(
+                cls.register_mlp,
+                weight_type,
+                act_type,
+                backend_type=backend_type,
+                when=when,
+                priority=priority,
+            )
+        key = (weight_type, act_type)
+        cls._mlp_registry.setdefault(backend_type, {}).setdefault(key, []).append(
+            (implementation, when, priority)
+        )
+        return implementation
 
     @classmethod
     def register_linear(
@@ -630,7 +839,7 @@ class QuantizationRegistry:
         implementation: Optional[Type[QuantizedLinearBase]] = None,
         *,
         backend_type: str = "default",
-        when: Callable[[Mapping[str, Any]], bool] = lambda _: True,
+        when: WhenGuard = lambda weight_kwargs, act_kwargs: True,
         priority: int = 0,
     ) -> Callable | Type[QuantizedLinearBase]:
         """
@@ -641,11 +850,21 @@ class QuantizationRegistry:
                 non-quantized layer.
             act_type: Name of the activation quantization scheme. None for no
                 activation quantization.
+            act_kwargs: The act-scheme variant this implementation computes (the
+                relaxable act-kwargs subset; see `RELAXABLE_ACT_KWARGS`). An
+                implementation serving several variants registers once per
+                variant.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
-            when: Only select this implementation if the `when` function returns True.
-                The `when` function accepts the kwargs passed to the model as its only
-                argument.
+            when: Only select this implementation if the `when` function returns
+                True. The guard receives the weight and act kwargs of the
+                fallback step being tried, so it is also where act-variant
+                distinctions live: an implementation that computes one fixed
+                act variant (does not route the received act kwargs) rejects
+                the other variants here; one that routes them serves every
+                variant with a plain availability guard.
+                The `when` function receives the request's weight kwargs and the act
+                kwargs of the fallback step being tried.
             proiority: When multiple implementations match, the one with the highest
                 priority will be selected.
         """
@@ -658,10 +877,10 @@ class QuantizationRegistry:
                 when=when,
                 priority=priority,
             )
-        cls._record_act_type(implementation, act_type)
-        cls._linear_registry.setdefault(backend_type, {}).setdefault(
-            (weight_type, act_type), []
-        ).append((implementation, when, priority))
+        key = (weight_type, act_type)
+        cls._linear_registry.setdefault(backend_type, {}).setdefault(key, []).append(
+            (implementation, when, priority)
+        )
 
         return implementation
 
@@ -674,7 +893,7 @@ class QuantizationRegistry:
         *,
         merge_gate_up: bool,
         backend_type: str = "default",
-        when: Callable[[Mapping[str, Any]], bool] = lambda _: True,
+        when: WhenGuard = lambda weight_kwargs, act_kwargs: True,
         priority: int = 0,
     ) -> Callable | Type[QuantizedMoeExpertsBase]:
         """
@@ -685,12 +904,22 @@ class QuantizationRegistry:
                 non-quantized layer.
             act_type: Name of the activation quantization scheme. None for no
                 activation quantization.
+            act_kwargs: The act-scheme variant this implementation computes (the
+                relaxable act-kwargs subset; see `RELAXABLE_ACT_KWARGS`). An
+                implementation serving several variants registers once per
+                variant.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
             merge_gate_up: Whether to merge gate and up projection.
-            when: Only select this implementation if the `when` function returns True.
-                The `when` function accepts the kwargs passed to the model as its only
-                argument.
+            when: Only select this implementation if the `when` function returns
+                True. The guard receives the weight and act kwargs of the
+                fallback step being tried, so it is also where act-variant
+                distinctions live: an implementation that computes one fixed
+                act variant (does not route the received act kwargs) rejects
+                the other variants here; one that routes them serves every
+                variant with a plain availability guard.
+                The `when` function receives the request's weight kwargs and the act
+                kwargs of the fallback step being tried.
             proiority: When multiple implementations match, the one with the highest
                 priority will be selected.
         """
@@ -708,10 +937,10 @@ class QuantizationRegistry:
             registry = cls._moe_experts_merged_registry
         else:
             registry = cls._moe_experts_unmerged_registry
-        cls._record_act_type(implementation, act_type)
-        registry.setdefault(backend_type, {}).setdefault(
-            (weight_type, act_type), []
-        ).append((implementation, when, priority))
+        key = (weight_type, act_type)
+        registry.setdefault(backend_type, {}).setdefault(key, []).append(
+            (implementation, when, priority)
+        )
 
         return implementation
 
@@ -723,7 +952,7 @@ class QuantizationRegistry:
         implementation: Optional[Type[QuantizedAbsorbGemmBase]] = None,
         *,
         backend_type: str = "default",
-        when: Callable[[Mapping[str, Any]], bool] = lambda _: True,
+        when: WhenGuard = lambda weight_kwargs, act_kwargs: True,
         priority: int = 0,
     ) -> Callable | Type[QuantizedAbsorbGemmBase]:
         """
@@ -734,11 +963,21 @@ class QuantizationRegistry:
                 non-quantized layer.
             act_type: Name of the activation quantization scheme. None for no
                 activation quantization.
+            act_kwargs: The act-scheme variant this implementation computes (the
+                relaxable act-kwargs subset; see `RELAXABLE_ACT_KWARGS`). An
+                implementation serving several variants registers once per
+                variant.
             implementation: Implementation class. If None, return a partial function as
                 a decorator.
-            when: Only select this implementation if the `when` function returns True.
-                The `when` function accepts the kwargs passed to the model as its only
-                argument.
+            when: Only select this implementation if the `when` function returns
+                True. The guard receives the weight and act kwargs of the
+                fallback step being tried, so it is also where act-variant
+                distinctions live: an implementation that computes one fixed
+                act variant (does not route the received act kwargs) rejects
+                the other variants here; one that routes them serves every
+                variant with a plain availability guard.
+                The `when` function receives the request's weight kwargs and the act
+                kwargs of the fallback step being tried.
             proiority: When multiple implementations match, the one with the highest
                 priority will be selected.
         """
@@ -751,9 +990,9 @@ class QuantizationRegistry:
                 when=when,
                 priority=priority,
             )
-        cls._record_act_type(implementation, act_type)
+        key = (weight_type, act_type)
         cls._absorb_gemm_registry.setdefault(backend_type, {}).setdefault(
-            (weight_type, act_type), []
+            key, []
         ).append((implementation, when, priority))
 
         return implementation

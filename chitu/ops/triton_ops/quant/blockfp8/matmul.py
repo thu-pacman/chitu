@@ -12,7 +12,7 @@ import triton.language as tl
 from triton import Config
 
 from chitu.lazy import single_dispatch_lazy_tensor
-from chitu.blockfp8_shape import DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.quant_kwargs import BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
 from chitu.ops.triton_ops.utils import (
     auto_retry_triton_compilation,
     to_triton_dtype,
@@ -30,7 +30,7 @@ def blockfp8_gemm_triton(
     b_s: torch.Tensor,
     *,
     round_scale_to_pow2: bool = False,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ):
     """
     Perform a matrix multiplication using FP8 precision.
@@ -96,7 +96,7 @@ def weight_only_blockfp8_gemm_triton(
     weight: torch.Tensor,
     scale: torch.Tensor,
     *,
-    scale_block_shape: list = DEFAULT_SCALE_BLOCK_SHAPE,
+    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
 ):
     """
     Perform a matrix multiplication with FP8 dynamically casted to BF16.

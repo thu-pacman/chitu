@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 from typing_extensions import override
 import functools
 import logging
@@ -40,6 +40,7 @@ from chitu.native_layout import (
     NpuFractalZnTensor,
 )
 from chitu.ops import silu_and_mul
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.quantization.base import QuantizedLinearBase, QuantizedMoeExpertsMerged
 from chitu.ops.quant import w8a8_gemm_per_token_per_channel, a8_per_token_act_quant
@@ -69,9 +70,48 @@ _DEEPGEMM_MOE_BLOCK_SIZE = 256
 logger = logging.getLogger(__name__)
 
 
-def _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe(
-    _: dict[str, Any],
+def _use_hygon_w8a8_asm() -> bool:
+    return (
+        is_hygon()
+        and bool(hygon_w8a8_kernel)
+        and bool(aiter)
+        and not get_global_args().skip_preprocess
+        and get_global_args().infer.ep_size == 1
+        and get_etp_size() == 8
+    )
+
+
+def hygon_w8a8_asm_prequant_available() -> bool:
+    """Whether CP/ETP dispatch may send pre-quantized ASM activations."""
+
+    return _use_hygon_w8a8_asm() and all(
+        callable(getattr(hygon_w8a8_kernel, name, None))
+        for name in ("quantize_input", "prequantized_eligibility", "run_prequantized")
+    )
+
+
+def hygon_w8a8_asm_prequant_topology_eligible(
+    *,
+    etp_size: int,
+    ep_size: int,
+    num_global_experts: int,
 ) -> bool:
+    """Whether the topology matches the Hygon W8A8 ASM MoE contract."""
+
+    return etp_size == 8 and ep_size == 1 and num_global_experts == 256
+
+
+def hygon_w8a8_asm_quantize_input(
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use the input quantizer consumed by the optional ASM package."""
+
+    if not hygon_w8a8_asm_prequant_available():
+        raise RuntimeError("Hygon W8A8 ASM pre-quantized input path is unavailable")
+    return hygon_w8a8_kernel.quantize_input(hidden_states)
+
+
+def _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe() -> bool:
     if not (is_hygon() and hygon_deepgemm):
         return False
     try:
@@ -81,7 +121,7 @@ def _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe(
     return ep_size > 1
 
 
-def _use_deepgemm_legacy_marlin_layout(_: dict[str, Any]) -> bool:
+def _use_deepgemm_legacy_marlin_layout() -> bool:
     """Whether the DeepGEMM grouped weights should be stored in the legacy
     Marlin layout: prefill-only roles without skip_preprocess checkpoints.
 
@@ -309,6 +349,7 @@ def _validate_indexed_moe_shapes(
 @QuantizationRegistry.register_linear(
     "w8a8_per_token_per_channel_dyn", "w8a8_per_token_per_channel_dyn"
 )
+@resolve_quant_defaults(WEIGHT_KWARGS["w8a8_per_token_per_channel_dyn"])
 class W8A8PerTokenPerChannelDynLinear(QuantizedLinearBase):
     """
     int8 weight + int8 dynamic activation quantized linear layer.
@@ -316,17 +357,23 @@ class W8A8PerTokenPerChannelDynLinear(QuantizedLinearBase):
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
-        ############################################
-        # Parameters specific to this quantization
-        weight_scale_dtype: Optional[torch.dtype | str] = None,
-        weight_scale_has_singleton_last_dim: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
+        weight_scale_dtype = self.weight_kwargs.get("weight_scale_dtype")
+        weight_scale_has_singleton_last_dim = self.weight_kwargs[
+            "weight_scale_has_singleton_last_dim"
+        ]
 
         self.weight = torch.nn.Parameter(
             torch.zeros(
@@ -386,7 +433,7 @@ class W8A8PerTokenPerChannelDynLinear(QuantizedLinearBase):
 @QuantizationRegistry.register_linear(
     "w8a8_per_token_per_channel_dyn",
     "w8a8_per_token_per_channel_dyn",
-    when=lambda _: bool(torch_npu),
+    when=lambda weight_kwargs, act_kwargs: bool(torch_npu),
     priority=1,
 )
 class AscendW8A8PerTokenPerChannelDynLinear(
@@ -424,7 +471,7 @@ class AscendW8A8PerTokenPerChannelDynLinear(
 @QuantizationRegistry.register_linear(
     "w8a8_per_token_per_channel_dyn",
     "w8a8_per_token_per_channel_dyn",
-    when=lambda _: is_hygon(),
+    when=lambda weight_kwargs, act_kwargs: is_hygon(),
     priority=1,
 )
 class HygonW8A8PerTokenPerChannelDynLinear(W8A8PerTokenPerChannelDynLinear):
@@ -625,13 +672,12 @@ def _run_sum_concat_torch_npu(
     )
 
 
+@resolve_quant_defaults(WEIGHT_KWARGS["w8a8_per_token_per_channel_dyn"])
 class W8A8PerTokenPerChannelDynMoeExpertsMergedBase(QuantizedMoeExpertsMerged):
     """Merged W8A8 MoE experts with shared parameter layout."""
 
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         dim: int,
         moe_inter_dim: int,
         global_n_experts: int,
@@ -639,10 +685,8 @@ class W8A8PerTokenPerChannelDynMoeExpertsMergedBase(QuantizedMoeExpertsMerged):
         experts_end_idx: int,
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
-        ############################################
-        # Parameters specific to this quantization
-        weight_scale_dtype: Optional[torch.dtype | str] = None,
-        weight_scale_has_singleton_last_dim: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
         super().__init__(
             dim,
@@ -652,7 +696,13 @@ class W8A8PerTokenPerChannelDynMoeExpertsMergedBase(QuantizedMoeExpertsMerged):
             experts_end_idx,
             n_activated_experts,
             checkpoint_prefix,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
         )
+        weight_scale_dtype = self.weight_kwargs.get("weight_scale_dtype")
+        weight_scale_has_singleton_last_dim = self.weight_kwargs[
+            "weight_scale_has_singleton_last_dim"
+        ]
         if isinstance(self, _HYGON_FP32_SCALE_CONSUMER_CLASSES):
             # Hygon kernels consume fp32 scales. Keep them fp32 even when a
             # model config describes the checkpoint scale tensors as bf16;
@@ -820,7 +870,7 @@ class AscendW8A8PerTokenPerChannelDynMoeExperts(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
-    when=lambda _: is_hygon() and bool(aiter),
+    when=lambda weight_kwargs, act_kwargs: is_hygon() and bool(aiter),
     priority=10,
 )
 class HygonAiterW8A8PerTokenPerChannelDynMoeExpertsMerged(
@@ -966,7 +1016,7 @@ class HygonAiterW8A8PerTokenPerChannelDynMoeExpertsMerged(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
-    when=lambda _: bool(triton),
+    when=lambda weight_kwargs, act_kwargs: bool(triton),
 )
 class TritonW8A8PerTokenPerChannelDynMoeExpertsMerged(
     W8A8PerTokenPerChannelDynMoeExpertsMergedBase
@@ -1006,7 +1056,7 @@ class TritonW8A8PerTokenPerChannelDynMoeExpertsMerged(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
-    when=lambda _: is_hygon()
+    when=lambda weight_kwargs, act_kwargs: is_hygon()
     and _lightop_gemm_w8a8_smooth_available()
     and _lightop_moe_gemm_w8a8_available(),
     priority=1,
@@ -1351,7 +1401,9 @@ class HygonLightopW8A8PerTokenPerChannelDynMoeExpertsMerged(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
-    when=_hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe,
+    when=lambda weight_kwargs, act_kwargs: (
+        _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe()
+    ),
     priority=13,
 )
 class HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(
@@ -1635,10 +1687,10 @@ class HygonDeepGemmW8A8PerTokenPerChannelDynMoeExpertsMerged(
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     W8A8_PER_TOKEN_PER_CHANNEL_DYN,
     merge_gate_up=True,
-    when=lambda kwargs: (
+    when=lambda weight_kwargs, act_kwargs: (
         is_hygon()
-        and _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe(kwargs)
-        and _use_deepgemm_legacy_marlin_layout(kwargs)
+        and _hygon_backend_w8a8_per_token_per_channel_dyn_use_deepgemm_moe()
+        and _use_deepgemm_legacy_marlin_layout()
     ),
     priority=14,
 )

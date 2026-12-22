@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import itertools
 import plum
 import torch
 
 from chitu.checkpoint_prefix import CheckpointPrefix
+from chitu.quant_kwargs import WEIGHT_KWARGS
 from chitu.ops import silu_and_mul
 from chitu.moe.batched_expert_result import (
     BatchedExpertResult,
@@ -22,15 +23,47 @@ from chitu.moe.batched_routed_activation import (
 )
 
 
-class QuantizedLinearBase(torch.nn.Module):
+class QuantizedModuleBase(torch.nn.Module):
+    """Common state of every quantized module.
+
+    `weight_kwargs` and `act_kwargs` are the quantization parameters the module
+    computes with: the registry injects the selection's request (the weight side
+    from the rule and the model, the act side the fallback chain resolved - a
+    relaxation of the rule's request at most), and `resolve_quant_defaults`
+    fills the declared defaults under them before the class's `__init__` runs,
+    so implementations read the keys they consume directly. The mappings may
+    contain keys an implementation ignores (they describe other variants or
+    sides).
+    """
+
+    def __init__(
+        self,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
+    ):
+        super().__init__()
+        self.weight_kwargs: dict[str, Any] = dict(weight_kwargs or {})
+        self.act_kwargs: dict[str, Any] = dict(act_kwargs or {})
+
+
+class QuantizedLinearBase(QuantizedModuleBase):
     """
     Base class for all quantized linear layers.
 
     Defines the interface that all quantized linear implementations must follow.
     """
 
-    def __init__(self, in_features: int, out_features: int, has_bias: bool = True):
-        super().__init__()
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        has_bias: bool = True,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
+    ):
+        super().__init__(weight_kwargs=weight_kwargs, act_kwargs=act_kwargs)
         self.in_features = in_features
         self.out_features = out_features
         self.has_bias = has_bias
@@ -45,7 +78,7 @@ class QuantizedLinearBase(torch.nn.Module):
         return f"{inheritance_order_str}(in_features={self.in_features}, out_features={self.out_features}, has_bias={self.has_bias})"
 
 
-class QuantizedMoeExpertsBase(torch.nn.Module):
+class QuantizedMoeExpertsBase(QuantizedModuleBase):
     """
     MoE experts after the gate. This module runs locally on one device.
 
@@ -62,8 +95,11 @@ class QuantizedMoeExpertsBase(torch.nn.Module):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
         swiglu_limit: Optional[float] = None,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__()
+        super().__init__(weight_kwargs=weight_kwargs, act_kwargs=act_kwargs)
 
         self.dim = dim
         self.moe_inter_dim = moe_inter_dim
@@ -84,6 +120,27 @@ class QuantizedMoeExpertsBase(torch.nn.Module):
             inheritance_order.append(cls.__name__)
         inheritance_order_str = " <- ".join(inheritance_order)
         return f"{inheritance_order_str}(dim={self.dim}, moe_inter_dim={self.moe_inter_dim}, global_n_experts={self.global_n_experts}, n_activated_experts={self.n_activated_experts})"
+
+    def _moe_activation_kwargs(self) -> dict:
+        """The fused-experts ops' activation kwargs for this module.
+
+        SwiGLU-OAI models (e.g. MiniMax-M3) set `swiglu_alpha`/`swiglu_beta` on
+        the experts module after construction. The defaults reduce SwiGLU-OAI
+        to SiLU, so modules without those attributes compute plain SiLU.
+        """
+        alpha = getattr(self, "swiglu_alpha", 1.0)
+        beta = getattr(self, "swiglu_beta", 0.0)
+        if alpha != 1.0 or beta != 0.0:
+            return {
+                "activation": "swigluoai_uninterleave",
+                "swiglu_limit": self.swiglu_limit,
+                "swiglu_alpha": alpha,
+                "swiglu_beta": beta,
+            }
+        return {
+            "activation": "silu",
+            "swiglu_limit": self.swiglu_limit,
+        }
 
     def forward_no_sum(
         self, routed_x: BatchedRoutedActivation, impl="auto"
@@ -485,7 +542,7 @@ class QuantizedMoeExpertsMerged(QuantizedMoeExpertsBase):
         return PerExpertDenseBatchedExpertResultMinimal(y)
 
 
-class QuantizedAbsorbGemmBase(torch.nn.Module):
+class QuantizedAbsorbGemmBase(QuantizedModuleBase):
     """
     The two group GeMMs in "absorb-without-precomp" mode for MLA. This module runs locally on one device.
 
@@ -493,9 +550,15 @@ class QuantizedAbsorbGemmBase(torch.nn.Module):
     """
 
     def __init__(
-        self, n_heads: int, in_features_per_head: int, out_features_per_head: int
+        self,
+        n_heads: int,
+        in_features_per_head: int,
+        out_features_per_head: int,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__()
+        super().__init__(weight_kwargs=weight_kwargs, act_kwargs=act_kwargs)
         self.n_heads = n_heads
         self.in_features_per_head = in_features_per_head
         self.out_features_per_head = out_features_per_head

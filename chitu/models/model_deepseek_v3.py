@@ -67,7 +67,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
     get_layer_id_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix, as_checkpoint_prefix
@@ -105,7 +105,8 @@ def ParallelAbsorbGemm(
     *,
     checkpoint_prefix: str | CheckpointPrefix,
     base_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
 ):
     """
     Factory function for the two group GeMMs in "absorb-without-precomp" mode, embarrassingly parallel among heads.
@@ -116,7 +117,9 @@ def ParallelAbsorbGemm(
     if base_class is None:
         base_class = (
             QuantizationRegistry.get_quantized_absorb_gemm_class_from_global_args(
-                quant_kwargs=quant_kwargs, checkpoint_prefix=checkpoint_prefix
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
+                checkpoint_prefix=checkpoint_prefix,
             )
         )
 
@@ -236,10 +239,8 @@ class Indexer(torch.nn.Module):
         if self.indexer_impl.impl in ("hygon", "torch_bf16", "triton_bf16"):
             return (q_rot, None), (k_rot, None)
         return blockfp8_act_quant(
-            q_rot, scale_block_shape=[self.block_size, self.block_size]
-        ), blockfp8_act_quant(
-            k_rot, scale_block_shape=[self.block_size, self.block_size]
-        )
+            q_rot, scale_block_size=self.block_size
+        ), blockfp8_act_quant(k_rot, scale_block_size=self.block_size)
 
     def _build_index_score(
         self,
@@ -797,7 +798,7 @@ class AttentionDeepSeekV3(Attention):
                 )
             ):
                 absorb_block_size = 64
-            absorb_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {
+            absorb_weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {
                 ("blockfp8", "blockfp8"): {
                     "scale_block_shape": [absorb_block_size, absorb_block_size]
                 }
@@ -811,7 +812,7 @@ class AttentionDeepSeekV3(Attention):
                     if self.can_use_mla_prologue_torch_npu
                     else None
                 ),
-                quant_kwargs=absorb_quant_kwargs,
+                weight_quant_kwargs=absorb_weight_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix / "kv_b_proj",
             )
             self._use_hygon_split_q_absorb_output = getattr(
@@ -821,7 +822,7 @@ class AttentionDeepSeekV3(Attention):
                 self.n_heads,
                 self.kv_lora_rank,
                 self.v_head_dim,
-                quant_kwargs=absorb_quant_kwargs,
+                weight_quant_kwargs=absorb_weight_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix / "kv_b_proj",
             )
             if self.mla_absorb == "absorb-kv-only":
@@ -1552,7 +1553,7 @@ class MLPDeepSeekV3(nn.Module):
                 gather_output=False,
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
-                    quant_kwargs={
+                    weight_quant_kwargs={
                         ("blockfp4", "blockfp4"): {
                             "block_shape_2": (args.dim, inter_dim // get_tp_size())
                         }
@@ -1720,7 +1721,8 @@ def MoeExpertsDeepSeekV3(
     experts_end_idx: int,
     checkpoint_prefix: str | CheckpointPrefix,
     base_moe_experts_class: Optional[type] = None,
-    quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+    act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
     expert_dim: Optional[int] = None,
 ):
     """Create the routed-experts (plus optionally the fused shared expert).
@@ -1744,7 +1746,8 @@ def MoeExpertsDeepSeekV3(
         base_moe_experts_class = (
             QuantizationRegistry.get_quantized_moe_experts_class_from_global_args(
                 merge_gate_up=merge_gate_up,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 checkpoint_prefix=gate_up_quant_prefix,
             )
         )
@@ -1771,7 +1774,8 @@ class ParallelMoeBlockDeepSeekV3(ParallelMoeBlock):
         args,
         op_impl: str,
         base_moe_experts_class: Optional[type] = None,
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
+        act_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]] = {},
         layer_id: int = 0,
         moe_impl: Optional[MoEImplBase] = None,
         *,
@@ -1823,7 +1827,8 @@ class ParallelMoeBlockDeepSeekV3(ParallelMoeBlock):
                 experts_end_idx=experts_end_idx,
                 checkpoint_prefix=checkpoint_prefix,
                 base_moe_experts_class=base_moe_experts_class,
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
+                act_quant_kwargs=act_quant_kwargs,
                 expert_dim=expert_dim,
             ),
             non_fused_shared_experts=non_fused_shared_experts,
@@ -2123,7 +2128,7 @@ class TransformerDeepSeekV3(Transformer):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             key_split = k.split(".")
@@ -2136,11 +2141,11 @@ class TransformerDeepSeekV3(Transformer):
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
                 + self._get_2d_in_x_out_tensor_names(weight_type)
                 + self._get_1d_in_tensor_names(weight_type)
-                + self._get_1d_out_tensor_names(weight_type, quant_kwargs)
+                + self._get_1d_out_tensor_names(weight_type, weight_quant_kwargs)
             ):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."
@@ -2201,13 +2206,13 @@ class TransformerDeepSeekV3(Transformer):
             weight_type, _ = get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )
             if any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
                 for tensor_name in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
             ):
                 tensor_name = k.split(".")[-1]
@@ -2368,7 +2373,7 @@ class TransformerDeepSeekV3(Transformer):
             elif any(
                 k.endswith(f".kv_b_proj.{tensor_name}")
                 for tensor_name in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 )
             ):
                 raise NotImplementedError(

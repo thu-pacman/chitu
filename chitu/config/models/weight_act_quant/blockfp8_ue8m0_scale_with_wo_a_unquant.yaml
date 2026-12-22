@@ -9,5 +9,7 @@
     - regex : 'layers\.'
       weight_type : blockfp8
       act_type    : blockfp8
-      kwargs:
+      weight_kwargs:
+        round_scale_to_pow2: true
+      act_kwargs:
         round_scale_to_pow2: true

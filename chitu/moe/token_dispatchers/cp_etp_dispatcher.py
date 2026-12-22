@@ -58,7 +58,7 @@ class MoECPETPTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -72,7 +72,7 @@ class MoECPETPTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[IndexedBatchedRoutedActivation, Optional[torch.Tensor]]:
         # The CP allgather is an equal-shape collective, but after PCP removes

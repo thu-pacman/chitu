@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
+from typing import Any, Mapping, Optional
 from typing_extensions import override
 import torch
 
 
 from chitu.quantization.base import QuantizedLinearBase
 from chitu.distributed.parallel_state import get_tp_group
+from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
 from chitu.quantization.registry import QuantizationRegistry
 from chitu.native_layout import (
     InXOutWeight,
@@ -23,20 +24,24 @@ from chitu.optdep import torch_npu
 
 
 @QuantizationRegistry.register_linear("ascend_w8a8", "ascend_w8a8")
+@resolve_quant_defaults(WEIGHT_KWARGS["ascend_w8a8"])
 class AscendW8A8Linear(NativeLayoutMixin, QuantizedLinearBase):
     def __init__(
         self,
-        ############################################
-        # Common parameters for all quantizations
         in_features: int,
         out_features: int,
         has_bias: bool = True,
         *,
-        ############################################
-        # Parameters specific to this quantization
-        is_rpl: bool = False,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
     ):
-        super().__init__(in_features, out_features, has_bias)
+        super().__init__(
+            in_features,
+            out_features,
+            has_bias,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
 
         self.weight = torch.nn.Parameter(
             torch.zeros(
@@ -75,7 +80,7 @@ class AscendW8A8Linear(NativeLayoutMixin, QuantizedLinearBase):
             ),
             requires_grad=False,
         )
-        self.is_rpl = is_rpl
+        self.is_rpl = self.weight_kwargs["is_rpl"]
         if has_bias:
             self.register_parameter(
                 "bias",

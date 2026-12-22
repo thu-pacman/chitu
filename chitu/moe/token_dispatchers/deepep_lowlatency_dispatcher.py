@@ -11,6 +11,7 @@ import os
 import torch
 
 from chitu.distributed.comm_group import CommGroup
+from chitu.quant_kwargs import BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
 
 from chitu.moe.token_dispatchers.base import MoETokenDispatcher
 from chitu.moe.batched_expert_result import (
@@ -132,7 +133,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -146,14 +147,14 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[PerExpertDenseBatchedRoutedActivationMinimal, Optional[torch.Tensor]]:
         routed_x, weights, dispatch_stream = self.enter_moe_dispatch_streaming(
             x,
             topk_weights,
             may_fuse_quant=may_fuse_quant,
-            may_fuse_quant_kwargs=may_fuse_quant_kwargs,
+            may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
             layer_id=layer_id,
         )
         if dispatch_stream is not None:
@@ -166,7 +167,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         topk_weights: torch.Tensor,
         *,
         may_fuse_quant: Optional[str] = None,
-        may_fuse_quant_kwargs: dict = {},
+        may_fuse_quant_act_kwargs: dict = {},
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -182,10 +183,13 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         # dispatches bf16: those experts quantize activations inside their kernels.
         if (
             may_fuse_quant == "blockfp8"
-            and may_fuse_quant_kwargs.get("block_size", 128) == 128
+            and may_fuse_quant_act_kwargs.get(
+                "scale_block_size", BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
+            )
+            == BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE
         ):
             dispatch_use_fp8 = True
-            round_scale_to_pow2 = may_fuse_quant_kwargs.get(
+            round_scale_to_pow2 = may_fuse_quant_act_kwargs.get(
                 "round_scale_to_pow2", False
             )
 

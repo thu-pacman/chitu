@@ -6,42 +6,42 @@
   rules:
   - weight_type : autoawq
     regex : q_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : autoawq
     regex : k_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : autoawq
     regex : v_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : autoawq
     regex : o_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : autoawq
     regex : up_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : autoawq
     regex : gate_proj 
-    kwargs:
+    weight_kwargs:
       w_bit : 4
       group_size : 128
       zero_point : True
   - weight_type : blockfp8
     act_type    : blockfp8
     regex : down_proj 
-    kwargs:
+    weight_kwargs:
       scale_block_shape: [128, 128]

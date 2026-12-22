@@ -32,7 +32,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     get_quant_types_from_checkpoint_prefix,
-    get_quant_kwargs_from_checkpoint_prefix,
+    get_weight_quant_kwargs_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix, as_checkpoint_prefix
 from chitu.utils import is_layer, parse_dtype
@@ -124,13 +124,13 @@ class AttentionHFLlama(Attention):
         qkv_has_bias = args.qkv_has_bias if hasattr(args, "qkv_has_bias") else True
         o_has_bias = args.o_has_bias if hasattr(args, "o_has_bias") else False
 
-        quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
+        weight_quant_kwargs: Mapping[QuantTypes, Mapping[str, Any]]
         if hasattr(args, "no_input_scale"):
-            quant_kwargs = {
+            weight_quant_kwargs = {
                 ("blockfp4", "blockfp4"): {"no_input_scale": args.no_input_scale}
             }
         else:
-            quant_kwargs = {}
+            weight_quant_kwargs = {}
 
         if self.merge_qkv:
             self.qkv_proj = ColumnParallelLinear(
@@ -142,7 +142,7 @@ class AttentionHFLlama(Attention):
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
                     checkpoint_prefix=qkv_checkpoint_prefix,
-                    quant_kwargs=quant_kwargs,
+                    weight_quant_kwargs=weight_quant_kwargs,
                 ),
                 checkpoint_prefix=qkv_checkpoint_prefix,
             )
@@ -155,7 +155,7 @@ class AttentionHFLlama(Attention):
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
                     checkpoint_prefix=checkpoint_prefix / "q_proj",
-                    quant_kwargs=quant_kwargs,
+                    weight_quant_kwargs=weight_quant_kwargs,
                 ),
                 checkpoint_prefix=checkpoint_prefix / "q_proj",
             )
@@ -167,7 +167,7 @@ class AttentionHFLlama(Attention):
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
                     checkpoint_prefix=checkpoint_prefix / "k_proj",
-                    quant_kwargs=quant_kwargs,
+                    weight_quant_kwargs=weight_quant_kwargs,
                 ),
                 checkpoint_prefix=checkpoint_prefix / "k_proj",
             )
@@ -179,7 +179,7 @@ class AttentionHFLlama(Attention):
                 base_linear_class=get_linear_layout_contig_y(
                     op_impl,
                     checkpoint_prefix=checkpoint_prefix / "v_proj",
-                    quant_kwargs=quant_kwargs,
+                    weight_quant_kwargs=weight_quant_kwargs,
                 ),
                 checkpoint_prefix=checkpoint_prefix / "v_proj",
             )
@@ -191,7 +191,7 @@ class AttentionHFLlama(Attention):
             base_linear_class=get_linear_layout_contig_y(
                 op_impl,
                 checkpoint_prefix=checkpoint_prefix / "o_proj",
-                quant_kwargs=quant_kwargs,
+                weight_quant_kwargs=weight_quant_kwargs,
             ),
             checkpoint_prefix=checkpoint_prefix / "o_proj",
         )
@@ -430,7 +430,7 @@ class TransformerBlockHFLlama(TransformerBlock):
 
         input_layernorm_module_type = (
             RMSNormBias
-            if get_quant_kwargs_from_checkpoint_prefix(
+            if get_weight_quant_kwargs_from_checkpoint_prefix(
                 checkpoint_prefix / "input_layernorm", args.weight_act_quant.rules
             ).get("bias")
             else RMSNorm
@@ -446,7 +446,7 @@ class TransformerBlockHFLlama(TransformerBlock):
         )
         post_attention_layernorm_module_type = (
             RMSNormBias
-            if get_quant_kwargs_from_checkpoint_prefix(
+            if get_weight_quant_kwargs_from_checkpoint_prefix(
                 checkpoint_prefix / "post_attention_layernorm",
                 args.weight_act_quant.rules,
             ).get("bias")
@@ -626,10 +626,10 @@ class TransformerHFLlama(Transformer):
 
         for name, param in checkpoint.items():
             weight_type, _ = get_quant_types_from_checkpoint_prefix(name)
-            quant_kwargs = get_quant_kwargs_from_checkpoint_prefix(name)
+            weight_quant_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(name)
             if any(is_layer(s, name) for s in repeat_kv_head_names):
                 if name.split(".")[-1] in self._get_1d_out_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 ):
                     assert (
                         param.dim() == 1
@@ -638,7 +638,7 @@ class TransformerHFLlama(Transformer):
                     param = param.repeat_interleave(repeats, dim=0)
                     checkpoint[name] = param.view(-1)
                 elif name.split(".")[-1] in self._get_2d_out_x_in_tensor_names(
-                    weight_type, quant_kwargs
+                    weight_type, weight_quant_kwargs
                 ):
                     assert (
                         param.dim() == 2
@@ -713,7 +713,7 @@ class TransformerHFLlama(Transformer):
     def _init_post_layers(self):
         norm_module_type = (
             RMSNormBias
-            if get_quant_kwargs_from_checkpoint_prefix(
+            if get_weight_quant_kwargs_from_checkpoint_prefix(
                 "lm_head.norm", self.params.weight_act_quant.rules
             ).get("bias")
             else RMSNorm
