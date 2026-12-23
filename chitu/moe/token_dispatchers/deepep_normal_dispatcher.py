@@ -286,7 +286,11 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
 
     @override
     def exit_moe_after_local_sum(
-        self, local_sum_result, previous_event: Optional["deep_ep.EventOverlap"] = None
+        self,
+        local_sum_result,
+        previous_event: Optional["deep_ep.EventOverlap"] = None,
+        *,
+        maybe_inplace: bool = True,
     ):
         local_sum_result = eval_lazy(local_sum_result)
         handle, topk_ids, topk_weights, dp_local_bs = self.dispatch_ctx
