@@ -1835,9 +1835,20 @@ class DPTaskCollector:
                 metadata_only=True,
             )
             all_tasks.set_dp_info(task_ids_list)
-            assert (
-                all_tasks.return_logprobs is False
-            ), "DP mode does not support return logprobs"
+            if all_tasks.return_logprobs:
+                # Defense in depth: the API entry rejects logprobs requests in
+                # DP mode with HTTP 400. If a direct or non-HTTP caller still
+                # reaches the engine, drop the unsupported flag instead of
+                # killing the compute worker.
+                logger.warning(
+                    "DP mode does not support return logprobs; dropping logprobs "
+                    "for tasks %s",
+                    [t.task_id for t in all_tasks.tasks if t.req and t.req.logprobs],
+                )
+                for t in all_tasks.tasks:
+                    if t.req:
+                        t.req.logprobs = False
+                all_tasks.return_logprobs = False
         else:
             all_tasks = None
         DPTaskCollector._total_packedtasks_queue.rotate()

@@ -13,6 +13,7 @@ from datetime import datetime
 from functools import partial
 from logging import getLogger
 from typing import Annotated, Any, Optional, Literal, Mapping
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -40,6 +41,7 @@ if not DOC_GENERATION:
     from chitu.tool_call import (
         parse_stream_by_parser,
         get_tool_parser_cls,
+        safe_parse_string,
         InvalidToolCallArgumentsError,
         warn_unparsed_tool_channel_text,
         warn_plain_tool_channel_text,
@@ -596,12 +598,12 @@ class AsyncResponse:
         tool_text = "".join(tchunks)
         if self.tool_parser:
             if self.req.async_stream.output_parser.params.separated_tool_calling:
-                tool_content, tools = self.tool_parser.parse_string(tool_text)
+                tool_content, tools = safe_parse_string(self.tool_parser, tool_text)
                 if tool_content:
                     warn_plain_tool_channel_text(tool_content, request_id=self.id)
                 content += tool_content
             else:
-                content, tools = self.tool_parser.parse_string(content)
+                content, tools = safe_parse_string(self.tool_parser, content)
             message["tool_calls"] = tools
         elif tool_text:
             warn_unparsed_tool_channel_text(tool_text, request_id=self.id)
@@ -785,6 +787,47 @@ def _invalid_min_batch_size_error(message: str) -> JSONResponse:
     )
 
 
+def _dp_decode_enabled() -> bool:
+    """Return True when the engine that serves Decode uses DP mode.
+
+    This uses the same DP configuration condition as
+    ``DPTaskCollector.available()``: ``infer.dp_size > 1``. In a PD or
+    independent multi-instance deployment, check the effective instance
+    configuration because the router process can carry a different base config.
+    """
+    from chitu.global_vars import (
+        get_global_args,
+        get_multi_inst_config,
+        get_multi_inst_ids_by_role,
+    )
+
+    try:
+        decode_ids = get_multi_inst_ids_by_role("decode")
+        if not decode_ids:
+            decode_ids = get_multi_inst_ids_by_role("prefill_and_decode")
+    except Exception:
+        decode_ids = []
+    if decode_ids:
+        return any(
+            int(getattr(get_multi_inst_config(i).infer, "dp_size", 1) or 1) > 1
+            for i in decode_ids
+        )
+    return int(getattr(get_global_args().infer, "dp_size", 1) or 1) > 1
+
+
+def reject_logprobs_if_dp(logprobs: Any, top_logprobs: Any = None) -> None:
+    """Reject logprobs requests with HTTP 400 when Decode runs in DP mode."""
+    try:
+        wants = bool(logprobs) or (top_logprobs is not None and int(top_logprobs) > 0)
+    except (TypeError, ValueError):
+        wants = True
+    if wants and _dp_decode_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="logprobs is not supported in data-parallel decode mode",
+        )
+
+
 async def prepare_chat_completion(
     request: ChatRequest, priority: int, request_id: str
 ) -> JSONResponse | PreparedRequest:
@@ -795,6 +838,7 @@ async def prepare_chat_completion(
     for a known validation error, or a PreparedRequest containing the engine
     request and the callbacks that encode its output after submission.
     """
+    reject_logprobs_if_dp(request.logprobs, request.top_logprobs)
     # arrival_ts measures elapsed request time. Clients see created as Unix time.
     arrival_ts = time.monotonic()
     args = get_global_args()

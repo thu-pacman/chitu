@@ -31,6 +31,7 @@ if not DOC_GENERATION:
     from chitu.tool_call import (
         get_tool_parser_cls,
         parse_stream_by_parser,
+        safe_parse_string,
         InvalidToolCallArgumentsError,
         warn_unparsed_tool_channel_text,
         warn_plain_tool_channel_text,
@@ -952,14 +953,14 @@ async def _collect_messages_body(
         parser_cls = get_tool_parser_cls()
         parser = parser_cls(user_req.tool_call_params.tools)
         if user_req.async_stream.output_parser.params.separated_tool_calling:
-            tool_content, tool_calls = parser.parse_string(tool_text)
+            tool_content, tool_calls = safe_parse_string(parser, tool_text)
             if tool_content:
                 warn_plain_tool_channel_text(
                     tool_content, request_id=user_req.request_id
                 )
             output_text += tool_content
         else:
-            output_text, tool_calls = parser.parse_string(output_text)
+            output_text, tool_calls = safe_parse_string(parser, output_text)
     elif tool_text:
         warn_unparsed_tool_channel_text(tool_text, request_id=user_req.request_id)
         output_text += tool_text

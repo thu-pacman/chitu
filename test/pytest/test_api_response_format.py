@@ -190,6 +190,40 @@ def test_chat_chunk_envelope_and_usage(monkeypatch, include_usage, empty):
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_tool_parser_failure_still_returns_content_and_usage(stream):
+    class Failing:
+        def parse_string(self, text):
+            raise ValueError("expected empty string but got '<tool_call>Bash'")
+
+        async def parse_stream(self, chunks):
+            async for _ in chunks:
+                raise ValueError("expected empty string but got '<tool_call>Bash'")
+            yield ChoiceDelta()
+
+    req = request(
+        items=(("a", False, (None, None)), ("<tool_call>Bash", False, (None, None))),
+        reason="length",
+    )
+    response = chat.AsyncResponse(req, response_model="test-model", created=100)
+    response.tool_parser = Failing()
+    if stream:
+        raw = asyncio.run(collect(response.stream_generator(include_usage=True)))
+        chunks = events(raw)
+        assert raw[-1] == "data: [DONE]\n\n"
+        assert '"detail":' not in "".join(raw)
+        assert chunks[-1]["usage"]["completion_tokens"] == 2
+        text = "".join(
+            c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"]
+        )
+        # The chunk consumed by the failing parser is lost; the rest is kept.
+        assert text == "<tool_call>Bash"
+    else:
+        body = asyncio.run(response.full_generator()).model_dump()
+        assert body["choices"][0]["message"]["content"] == "a<tool_call>Bash"
+        assert body["usage"]["completion_tokens"] == 2
+
+
 def test_chat_http_creation_time_and_model(monkeypatch):
     client = create_client(monkeypatch)
     req = request()
