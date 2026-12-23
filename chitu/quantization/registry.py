@@ -27,7 +27,7 @@ from chitu.quantization.utils import (
     get_act_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
-from chitu.checkpoint_prefix import CheckpointPrefix
+from chitu.checkpoint_prefix import CheckpointPrefix, CheckpointPrefixError
 from chitu.distributed.parallel_state import get_tp_size
 
 
