@@ -546,24 +546,20 @@ def _stop_reason(finish_reason: FinishReason, default: str) -> str:
     return _STOP_REASON_OVERRIDES.get(finish_reason, default)
 
 
-def map_finish_reason_to_stop_reason(finish_reason: FinishReason) -> str:
+def map_finish_reason_to_stop_reason(
+    finish_reason: FinishReason, has_tool_calls: bool = False
+) -> str:
     """Anthropic messages: "the model finished on its own" is ``end_turn``.
 
     The default lives here rather than at the call site so the endpoint's value
     is written once and the tests can pin it.
-    """
-    return _stop_reason(finish_reason, "end_turn")
-
-
-def messages_stop_reason(finish_reason: FinishReason, has_tool_calls: bool) -> str:
-    """The Anthropic messages ``stop_reason`` of a response, in both response modes.
 
     A tool call outranks ``end_turn`` even when text precedes it: clients run
     the tools and continue the conversation only on ``tool_use``. A truncated
     response keeps ``max_tokens``, which the client uses to decide whether to
     continue the generation.
     """
-    stop_reason = map_finish_reason_to_stop_reason(finish_reason)
+    stop_reason = _stop_reason(finish_reason, "end_turn")
     return "tool_use" if has_tool_calls and stop_reason == "end_turn" else stop_reason
 
 
@@ -801,7 +797,7 @@ async def anthropic_stream_from_async_stream(
             block_index = next_index - 1
 
     try:
-        stop_reason = messages_stop_reason(
+        stop_reason = map_finish_reason_to_stop_reason(
             require_reportable(user_req), bool(tool_call_buffers)
         )
     except RuntimeError as exc:
@@ -972,7 +968,7 @@ async def _collect_messages_body(
         warn_unparsed_tool_channel_text(tool_text, request_id=user_req.request_id)
         output_text += tool_text
 
-    stop_reason = stop_reason_override or messages_stop_reason(
+    stop_reason = stop_reason_override or map_finish_reason_to_stop_reason(
         require_reportable(user_req), bool(tool_calls)
     )
 
