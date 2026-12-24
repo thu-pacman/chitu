@@ -87,6 +87,7 @@ from chitu.quantization import (
     get_weight_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
+from chitu.quantization.llmint8 import prepare_llmint8_checkpoint
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.hybrid_device import CPUParameter
@@ -669,6 +670,8 @@ class Transformer(nn.Module):
             ret += ["weight_scale"]
         elif weight_type == "simple_w8a8_muxi":
             ret += ["scale_channel"]
+        elif weight_type == "llmint8":
+            ret += ["SCB"]
         elif weight_type == "w4a8_per_token_per_channel_asymm":
             ret += ["s1_scales", "s1_szeros"]
         elif weight_type == "w4a8_per_token_per_group_asymm":
@@ -883,7 +886,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             elif any(is_layer(s, name) for s in rpl_names):
@@ -938,7 +940,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-2)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             else:
@@ -1313,6 +1314,7 @@ class Transformer(nn.Module):
             state_dict = convert_state_dict_quantization_on_load(
                 state_dict, self.params.weight_act_quant.rules
             )
+            prepare_llmint8_checkpoint(state_dict, self.params.weight_act_quant.rules)
             if self.tp_size > 1:
                 # QKV and gate/up layers might already be merged in the checkpoint, but they should be split
                 # for TP. After we process for TP, we merge them back.
