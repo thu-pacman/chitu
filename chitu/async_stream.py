@@ -55,8 +55,15 @@ class AsyncDataStream:
         self.stop_signal = False
         self.lock = threading.Lock()
         self.data_event = asyncio.Event()
+        # One entry per emitted chunk (aligned with `seqs`), None when the
+        # request carries no logprobs.
         self.top_logprobs_list = []
         self.top_tokens_list = []
+        # (top_logprobs, top_tokens) of the latest generated token, attached
+        # to the next emitted chunk. A chunk may be emitted later than its
+        # tokens were generated: the UTF-8 holdback and a delimiter match in
+        # flight both delay it, up to the final flush at stop.
+        self._latest_logprobs: Optional[tuple[list, Optional[list]]] = None
         if raw_output:
             # Raw continuation (the text-completion APIs): no structural
             # parsing — every token is plain text, markers included.
@@ -136,6 +143,9 @@ class AsyncDataStream:
             self.seqs.append(s[self.chars_len :])
             self.chars_len = len(s)
         self.output_states.append(self.cached_output_state)
+        top_logprobs, top_tokens = self._latest_logprobs or (None, None)
+        self.top_logprobs_list.append(top_logprobs)
+        self.top_tokens_list.append(top_tokens)
         self._text_pending = False
         return True
 
@@ -180,10 +190,11 @@ class AsyncDataStream:
                     # marker); structural ending-marker tokens and output
                     # text do not count.
                     self.reasoning_tokens += int(state in REASONING_OUTPUT_STATES)
+                self._latest_logprobs = (
+                    (top_logprobs, top_tokens) if top_logprobs else None
+                )
                 # A partial UTF-8 character can become complete later in this list.
-                if self._decode_and_emit_pending_text(force=False) and top_logprobs:
-                    self.top_logprobs_list.append(top_logprobs)
-                    self.top_tokens_list.append(top_tokens)
+                self._decode_and_emit_pending_text(force=False)
             has_new_chunks = len(self.seqs) > previous_chunks
         if has_new_chunks and notify_server:
             self.notify_server_threadsafe()
