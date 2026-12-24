@@ -845,6 +845,22 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
                 checkpoint[prefix + "attn_gate.weight"] = gate.reshape(
                     self.params.n_heads * self.params.head_dim, -1
                 )
+            if k.endswith(".q_proj.SCB"):
+                prefix = k[: -len("q_proj.SCB")]
+                q_scale, gate_scale = torch.chunk(
+                    checkpoint[k].view(self.params.n_heads, self.params.head_dim * 2),
+                    2,
+                    dim=1,
+                )
+                checkpoint[k] = q_scale.reshape(
+                    self.params.n_heads * self.params.head_dim
+                )
+                checkpoint[prefix + "attn_gate.SCB"] = gate_scale.reshape(
+                    self.params.n_heads * self.params.head_dim
+                )
+            if k.endswith(".q_proj.weight_format"):
+                prefix = k[: -len("q_proj.weight_format")]
+                checkpoint[prefix + "attn_gate.weight_format"] = checkpoint[k].clone()
             if get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )[0] == "blockfp8" and k.endswith(".q_proj.weight_scale_inv"):
@@ -946,10 +962,13 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
                 weight_type, weight_quant_kwargs
             )
+            _1d_out_tensor_names = self._get_1d_out_tensor_names(
+                weight_type, weight_quant_kwargs
+            )
             for layer_name in split_args.keys():
                 if any(
                     k.endswith(f".{layer_name}.{tensor_name}")
-                    for tensor_name in _2d_out_x_in_tensor_names
+                    for tensor_name in _2d_out_x_in_tensor_names + _1d_out_tensor_names
                 ):
                     try:
                         tensor_name = k.split(".")[-1]

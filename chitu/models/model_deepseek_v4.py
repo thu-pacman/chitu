@@ -83,6 +83,7 @@ from chitu.quantization import (
     get_quant_types_from_checkpoint_prefix,
     get_weight_quant_kwargs_from_checkpoint_prefix,
 )
+from chitu.quantization.llmint8 import prepare_llmint8_checkpoint
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
 from chitu.tensor_parallel import ColumnParallelLinear, LocalLinear, RowParallelLinear
 from chitu.distributed.parallel_state import get_tp_group, get_tp_size, get_etp_size
@@ -3558,14 +3559,15 @@ class TransformerDeepSeekV4(Transformer):
                 state_dict, self.pp_stage, self.pp_size
             )
         # This override builds the load pipeline itself instead of delegating to
-        # `super().preprocess_state_dict_parallel`, so it must invoke
-        # quantization-on-load itself, at the same position as the base pipeline:
-        # after EP/PP chunking (each rank converts only its local tensors) and
-        # before TP chunking (scales are computed on full-TP weights, like a
-        # natively quantized checkpoint).
+        # `super().preprocess_state_dict_parallel`, so it must invoke both
+        # quantization-on-load and LLM.int8 checkpoint preparation itself, at the
+        # same position as the base pipeline: after EP/PP chunking (each rank
+        # converts only its local tensors) and before TP chunking (scales are
+        # computed on full-TP weights, like a natively quantized checkpoint).
         state_dict = convert_state_dict_quantization_on_load(
             state_dict, self.params.weight_act_quant.rules
         )
+        prepare_llmint8_checkpoint(state_dict, self.params.weight_act_quant.rules)
         if self.tp_size > 1:
             state_dict = self._chunk_checkpoint_for_tensor_parallel(
                 state_dict,

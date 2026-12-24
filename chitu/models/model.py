@@ -1141,6 +1141,14 @@ class Transformer(nn.Module):
                 + _1d_in_tensor_names
             )
 
+            if weight_type == "llmint8" and k.endswith(f".{src_layer}.weight_format"):
+                prefix = k[: -len(f".{src_layer}.weight_format")]
+                layout = checkpoint.pop(k)
+                for tgt_layer in tgt_layers:
+                    assert f"{prefix}.{tgt_layer}.weight_format" not in checkpoint
+                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layout.clone()
+                continue
+
             if any(
                 k.endswith(f".{src_layer}.{tensor_name}")
                 for tensor_name in all_tensor_names
@@ -1227,6 +1235,29 @@ class Transformer(nn.Module):
                 + _1d_out_tensor_names
                 + _1d_in_tensor_names
             )
+
+            if weight_type == "llmint8" and k.endswith(
+                f".{src_layers[0]}.weight_format"
+            ):
+                prefix = k[: -len(f".{src_layers[0]}.weight_format")]
+                callback_checkpoint_prefix = CheckpointPrefix.merged(
+                    *(f"{prefix}.{src_layer}" for src_layer in src_layers)
+                )
+                if not enable_callback(callback_checkpoint_prefix):
+                    continue
+                layouts = [
+                    checkpoint.pop(f"{prefix}.{src_layer}.weight_format", None)
+                    for src_layer in src_layers
+                ]
+                layouts = [layout for layout in layouts if layout is not None]
+                if layouts:
+                    layout_value = layouts[0].item()
+                    if any(layout.item() != layout_value for layout in layouts):
+                        raise ValueError(
+                            f"Inconsistent LLM.int8 weight_format across {src_layers} at {prefix}"
+                        )
+                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layouts[0]
+                continue
 
             if any(
                 k.endswith(f".{src_layers[0]}.{tensor_name}")

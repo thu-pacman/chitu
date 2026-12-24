@@ -18,6 +18,17 @@ if TYPE_CHECKING:
     from chitu.distributed.comm_group import CommGroup
 
 
+# Embedding layers also have 2D weights, but `llmint8` only quantizes linear layers.
+_EMBEDDING_MODULE_NAMES = frozenset(
+    {"embed", "embed_tokens", "embedding", "tok_embeddings", "word_embeddings", "wte"}
+)
+
+
+def _is_embedding_weight_key(key: str) -> bool:
+    module_path, _, _ = key.rpartition(".")
+    return module_path.rsplit(".", 1)[-1] in _EMBEDDING_MODULE_NAMES
+
+
 def _prepare_weight(
     state_dict: dict[str, torch.Tensor], prefix: str, has_fp16_weights: bool
 ) -> None:
@@ -58,6 +69,8 @@ def prepare_llmint8_checkpoint(
         return
     for key in list(state_dict):
         if key.rsplit(".", 1)[-1] != "weight" or state_dict[key].ndim != 2:
+            continue
+        if _is_embedding_weight_key(key):
             continue
         rule = _match_rule_for_checkpoint_prefix(key, rules)
         if rule is None or rule.get("weight_type") != "llmint8":
@@ -127,6 +140,29 @@ class LLMInt8Linear(QuantizedLinearBase):
         self.state.threshold = threshold
         self.state.use_pool = threshold > 0 and not has_fp16_weights
         self.state.is_training = False
+        self._cached_weight_key = None
+
+    def _weight_cache_key(self):
+        return (
+            self.weight.data_ptr(),
+            self.weight._version,
+            self.weight.dtype,
+            self.weight.device,
+        )
+
+    def _sync_weight_cache(self):
+        if not self.state.has_fp16_weights:
+            return
+        key = self._weight_cache_key()
+        if self._cached_weight_key != key:
+            self.state.reset_grads()
+            self._cached_weight_key = key
+
+    def _apply(self, fn, recurse=True):
+        module = super()._apply(fn, recurse=recurse)
+        module.state.reset_grads()
+        module._cached_weight_key = None
+        return module
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         key = prefix + "weight"
@@ -135,12 +171,15 @@ class LLMInt8Linear(QuantizedLinearBase):
             # Input-dimension shards are strided views of the full weight.
             state_dict[key] = state_dict[key].contiguous()
         self.state.reset_grads()
+        self._cached_weight_key = None
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.state.has_fp16_weights:
             self.state.CB = self.weight
             self.state.SCB = self.SCB
+        else:
+            self._sync_weight_cache()
         bias = self.bias.to(torch.float16) if self.bias is not None else None
         return bnb.matmul(
             x.to(torch.float16).contiguous(), self.weight, bias=bias, state=self.state
@@ -149,6 +188,7 @@ class LLMInt8Linear(QuantizedLinearBase):
     def _parallel_weight(self, group: "CommGroup", row_parallel: bool):
         if not self.state.has_fp16_weights:
             return self.weight, self.SCB
+        self._sync_weight_cache()
         if self.state.CB is None:
             weight = self.weight.half()
             if row_parallel:
@@ -158,6 +198,7 @@ class LLMInt8Linear(QuantizedLinearBase):
                 weight = torch.cat((weight, maxima), dim=1)
             quantized, self.state.SCB, _ = bnb.functional.int8_vectorwise_quant(weight)
             self.state.CB = quantized[:, : self.in_features].contiguous()
+            self._cached_weight_key = self._weight_cache_key()
         return self.state.CB, self.state.SCB
 
     def forward_parallel(
