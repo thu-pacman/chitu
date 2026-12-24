@@ -42,6 +42,7 @@ def mhc_pre_map_kernel(
     hc_sinkhorn_eps: tl.constexpr,
     hc_post_mult_value: tl.constexpr,
     sinkhorn_repeat: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     """
     Per-token pre stage: compute pre_mix, post_mix, comb_mix.
@@ -75,6 +76,8 @@ def mhc_pre_map_kernel(
               comb_flat[i*HC + o] == comb[i, o]
     """
     pid = tl.program_id(0)
+    if USE_I64_OFFSET:
+        pid = pid.to(tl.int64)
     token_mask = pid < n_tokens
 
     # offs
@@ -294,6 +297,7 @@ def mhc_pre_apply_kernel(
     HC: tl.constexpr,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     """
     Apply pre_mix to residual streams and sum over HC.
@@ -307,6 +311,8 @@ def mhc_pre_apply_kernel(
         offs_h = pid_h * BLOCK_H + [0..BLOCK_H-1]
     """
     pid_n = tl.program_id(0)
+    if USE_I64_OFFSET:
+        pid_n = pid_n.to(tl.int64)
     pid_h = tl.program_id(1)
     token_mask = pid_n < n_tokens
 
@@ -334,6 +340,9 @@ def mhc_pre_apply_kernel(
 def _apply_pre_mix(residual: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     n, hc, dim = residual.shape
     layer_input = residual.new_empty(n, dim)
+    # Widen pointer-offset arithmetic to int64 only when the per-token offset
+    # `pid_n * (HC * H)` can exceed the int32 range.
+    use_i64 = (n - 1) * (hc * dim) > 2**31 - 1
     mhc_pre_apply_kernel[lambda meta: (n, triton.cdiv(dim, meta["BLOCK_H"]))](
         residual,
         pre_mix,
@@ -342,6 +351,7 @@ def _apply_pre_mix(residual: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tenso
         dim,
         HC=hc,
         H=dim,
+        USE_I64_OFFSET=use_i64,
     )
     return layer_input
 
@@ -466,6 +476,11 @@ def mhc_pre_triton(
         (n_tokens, HC * HC), device=residual.device, dtype=torch.float32
     )
 
+    # Widen pointer-offset arithmetic to int64 only when the largest per-token offset,
+    # `pid * max(K, HC * HC)`, can exceed the int32 range, so the common path keeps
+    # 32-bit arithmetic.
+    use_i64 = (n_tokens - 1) * max(K, HC * HC) > 2**31 - 1
+
     mhc_pre_map_kernel[(n_tokens,)](
         residual_vec,
         fn,
@@ -483,6 +498,7 @@ def mhc_pre_triton(
         hc_sinkhorn_eps=hc_sinkhorn_eps,
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
+        USE_I64_OFFSET=use_i64,
     )
 
     layer_input = _apply_pre_mix(residual_flat, pre_mix)
@@ -521,6 +537,7 @@ def mhc_post_kernel(
     HC: tl.constexpr,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    USE_I64_OFFSET: tl.constexpr,
 ):
     """
     Post update: produce next residual streams.
@@ -537,6 +554,8 @@ def mhc_post_kernel(
         pid_h -> hidden tile
     """
     pid_n = tl.program_id(0)
+    if USE_I64_OFFSET:
+        pid_n = pid_n.to(tl.int64)
     pid_o = tl.program_id(1)
     pid_h = tl.program_id(2)
 
@@ -631,6 +650,11 @@ def mhc_post_triton(
     n_tokens = residual_flat.shape[0]
     out_flat = torch.empty_like(residual_flat)
 
+    # Widen pointer-offset arithmetic to int64 only when the largest per-token offset,
+    # `pid_n * max(HC * H, HC * HC)`, can exceed the int32 range, so the common path
+    # keeps 32-bit arithmetic.
+    use_i64 = (n_tokens - 1) * max(HC * H, HC * HC) > 2**31 - 1
+
     mhc_post_kernel[lambda meta: (n_tokens, HC, triton.cdiv(H, meta["BLOCK_H"]))](
         comb_flat,
         residual_flat,
@@ -641,6 +665,7 @@ def mhc_post_triton(
         H,
         HC=HC,
         H=H,
+        USE_I64_OFFSET=use_i64,
     )
 
     return out_flat.view(*outer_shape, HC, H)
