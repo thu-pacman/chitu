@@ -2080,6 +2080,51 @@ def test_k3_messages_plain_text_in_tool_channel_is_content_and_warns(
     assert "req-k3-msg-plain" in warnings[0].getMessage()
 
 
+def _anthropic_stop_reason(response, streaming):
+    """The messages ``stop_reason`` as the client sees it, for either response mode."""
+    if streaming:
+        deltas = [
+            e for e in events([response.text]) if e.get("type") == "message_delta"
+        ]
+        assert len(deltas) == 1
+        return deltas[0]["delta"]["stop_reason"]
+    return response.json()["stop_reason"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "with_text,finish_reason,expected",
+    [
+        (False, FinishReason.STOP, "tool_use"),
+        (True, FinishReason.STOP, "tool_use"),
+        (False, FinishReason.LENGTH, "max_tokens"),
+    ],
+)
+def test_k3_messages_tool_call_stop_reason(
+    monkeypatch, streaming, with_text, finish_reason, expected
+):
+    """A response that calls a tool reports ``tool_use`` in both response modes,
+    whether or not text precedes the call; a truncated one keeps ``max_tokens``."""
+    from chitu.tool_call.kimi_k3_parser import KimiK3ToolParser
+
+    tokens = _k3_tokens_with_channel_text(_K3_CHANNEL_CALL_TOKENS)
+    if not with_text:
+        tokens.remove(42)  # "answer"
+    req = _k3_serve_req(
+        monkeypatch, request_id="req-k3-msg-stop", tools=K3_TEST_TOOLS, tokens=tokens
+    )
+    req.finish_reason = finish_reason
+    monkeypatch.setattr(anthropic, "get_tool_parser_cls", lambda: KimiK3ToolParser)
+    response = _post_messages(monkeypatch, req, streaming)
+    assert response.status_code == 200, response.text
+    text, tool_blocks = _anthropic_text_and_tool_blocks(response, streaming)
+    assert text == ("answer" if with_text else "")
+    assert [(b["name"], b["input"]) for b in tool_blocks] == [
+        ("get_weather", {"location": "beijing"})
+    ]
+    assert _anthropic_stop_reason(response, streaming) == expected
+
+
 def _post_responses(monkeypatch, req, streaming, tools=None):
     client = create_client(monkeypatch)
     monkeypatch.setattr(

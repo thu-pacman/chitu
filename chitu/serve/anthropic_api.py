@@ -546,13 +546,21 @@ def _stop_reason(finish_reason: FinishReason, default: str) -> str:
     return _STOP_REASON_OVERRIDES.get(finish_reason, default)
 
 
-def map_finish_reason_to_stop_reason(finish_reason: FinishReason) -> str:
+def map_finish_reason_to_stop_reason(
+    finish_reason: FinishReason, has_tool_calls: bool = False
+) -> str:
     """Anthropic messages: "the model finished on its own" is ``end_turn``.
 
     The default lives here rather than at the call site so the endpoint's value
     is written once and the tests can pin it.
+
+    A tool call outranks ``end_turn`` even when text precedes it: clients run
+    the tools and continue the conversation only on ``tool_use``. A truncated
+    response keeps ``max_tokens``, which the client uses to decide whether to
+    continue the generation.
     """
-    return _stop_reason(finish_reason, "end_turn")
+    stop_reason = _stop_reason(finish_reason, "end_turn")
+    return "tool_use" if has_tool_calls and stop_reason == "end_turn" else stop_reason
 
 
 def map_finish_reason_to_completion_stop_reason(finish_reason: FinishReason) -> str:
@@ -653,7 +661,6 @@ async def anthropic_stream_from_async_stream(
     block_index = -1
     current_block_type: Optional[str] = None  # "thinking" | "text"
     tool_call_buffers: dict[int, dict[str, str | None]] = {}
-    saw_text = False
 
     def _close_content_block():
         if current_block_type == "thinking":
@@ -730,7 +737,6 @@ async def anthropic_stream_from_async_stream(
                 async for event in _emit_text_delta(data.reasoning_content, True):
                     yield event
             if data.content:
-                saw_text = True
                 async for event in _emit_text_delta(data.content, False):
                     yield event
             if data.tool_calls:
@@ -791,12 +797,12 @@ async def anthropic_stream_from_async_stream(
             block_index = next_index - 1
 
     try:
-        stop_reason = map_finish_reason_to_stop_reason(require_reportable(user_req))
+        stop_reason = map_finish_reason_to_stop_reason(
+            require_reportable(user_req), bool(tool_call_buffers)
+        )
     except RuntimeError as exc:
         yield _sse_error_event(str(exc))
         return
-    if tool_call_buffers and not saw_text and stop_reason == "end_turn":
-        stop_reason = "tool_use"
     yield _sse_event(
         "message_delta",
         {
@@ -944,9 +950,6 @@ async def _collect_messages_body(
     output_text, stop_reason_override, stop_sequence = apply_stop_sequences_weak(
         response_text, stop_sequences
     )
-    stop_reason = stop_reason_override or map_finish_reason_to_stop_reason(
-        require_reportable(user_req)
-    )
     tool_calls = []
 
     if user_req.tool_call_params:
@@ -964,6 +967,10 @@ async def _collect_messages_body(
     elif tool_text:
         warn_unparsed_tool_channel_text(tool_text, request_id=user_req.request_id)
         output_text += tool_text
+
+    stop_reason = stop_reason_override or map_finish_reason_to_stop_reason(
+        require_reportable(user_req), bool(tool_calls)
+    )
 
     content_blocks: list[dict] = []
     if reasoning_text:
