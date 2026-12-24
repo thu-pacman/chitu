@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from chitu.utils import ceil_div
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 
 
 def _conservative_n_tokens_padded_upper_bound(
@@ -323,7 +324,9 @@ def _fwd_kernel_ep_scatter_2(
         to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
         if HAS_SCALE:
             to_copy_s = tl.load(
-                recv_x_scale + token_id * recv_x_scale_stride0 + offset_in_s,
+                recv_x_scale
+                + token_id * recv_x_scale_stride0
+                + offset_in_s * recv_x_scale_stride1,
                 mask=mask_s,
             )
 
@@ -349,7 +352,10 @@ def _fwd_kernel_ep_scatter_2(
                         + dest_token_offset * output_tensor_scale_stride0
                     )
                     tl.store(
-                        output_tensor_scale_ptr + offset_in_s, to_copy_s, mask=mask_s
+                        output_tensor_scale_ptr
+                        + offset_in_s * output_tensor_scale_stride1,
+                        to_copy_s,
+                        mask=mask_s,
                     )
             else:
                 tl.store(
@@ -486,12 +492,28 @@ def batched_routed_activation_indexed_to_expert_block_permuted_with_scale_triton
         dtype=activation.dtype,
         device=activation.device,
     )
-    blocked_activation_scale = torch.empty(
-        n_tokens_padded,
-        *activation_scale.shape[1:],
-        dtype=activation_scale.dtype,
-        device=activation_scale.device,
-    )
+    if classify_act_scale(activation_scale) is ActScaleFormat.PACKED_UE8M0:
+        # DeepGEMM's packed UE8M0 layout (see `ActScaleFormat.PACKED_UE8M0`):
+        # `[rows, ceil(k / 512)]` int32, MN-major with TMA-aligned rows. The
+        # scatter writes the real token rows; the padding rows stay
+        # uninitialized, which is harmless - no consumer of packed scales
+        # validates them, and their GEMM results are discarded. The source may
+        # be either sub-layout (MN-major from the quant kernels, row-major
+        # from DeepEP normal dispatch): the scatter copies by strides.
+        packed_sf_k = activation_scale.shape[-1]
+        aligned_mn = ceil_div(n_tokens_padded, 4) * 4
+        blocked_activation_scale = torch.empty(
+            packed_sf_k * aligned_mn,
+            dtype=torch.int32,
+            device=activation_scale.device,
+        ).as_strided((n_tokens_padded, packed_sf_k), (1, aligned_mn))
+    else:
+        blocked_activation_scale = torch.empty(
+            n_tokens_padded,
+            *activation_scale.shape[1:],
+            dtype=activation_scale.dtype,
+            device=activation_scale.device,
+        )
     block_to_expert_indices = torch.empty(
         n_tokens_padded, device=activation.device, dtype=torch.int32
     )

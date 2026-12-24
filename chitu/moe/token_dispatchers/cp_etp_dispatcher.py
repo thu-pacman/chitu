@@ -17,6 +17,7 @@ from chitu.moe.batched_routed_activation import (
 from chitu.moe.token_dispatchers.base import MoETokenDispatcher
 from chitu.utils import ceil_div
 from chitu.cp_utils import get_cp_context, pad_rows_to_count, trim_rows
+from chitu.scale_format import ActScaleFormat
 
 
 class MoECPETPTokenDispatcher(MoETokenDispatcher):
@@ -59,6 +60,7 @@ class MoECPETPTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -73,6 +75,7 @@ class MoECPETPTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[IndexedBatchedRoutedActivation, Optional[torch.Tensor]]:
         # The CP allgather is an equal-shape collective, but after PCP removes

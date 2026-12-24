@@ -16,6 +16,7 @@ from chitu.moe.batched_routed_activation import (
     IndexedBatchedRoutedActivation,
 )
 from chitu.utils import ceil_div
+from chitu.scale_format import ActScaleFormat
 
 
 class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
@@ -71,6 +72,7 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         if self.dp_group.group_size == 1:
@@ -88,6 +90,7 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[IndexedBatchedRoutedActivation, Optional[torch.Tensor]]:
         if self.dp_group.group_size == 1:

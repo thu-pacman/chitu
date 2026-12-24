@@ -25,6 +25,7 @@ from chitu.moe.batched_routed_activation import (
 )
 from chitu.moe.token_dispatchers.base import MoETokenDispatcher
 from chitu.utils import ceil_div
+from chitu.scale_format import ActScaleFormat
 
 
 class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
@@ -115,6 +116,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         if not isinstance(x, IndexedBatchedRoutedActivation):
@@ -126,6 +128,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
             topk_weights,
             may_fuse_quant=may_fuse_quant,
             may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+            may_fuse_quant_scale_format=may_fuse_quant_scale_format,
             layer_id=layer_id,
         )
 
@@ -136,6 +139,7 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[IndexedBatchedRoutedActivation, Optional[torch.Tensor]]:
         if not self.enabled_for_step:

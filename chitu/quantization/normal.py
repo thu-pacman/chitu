@@ -767,7 +767,7 @@ class NormLinearCPUInfer(QuantizedLinearBase):
 @QuantizationRegistry.register_moe_experts(
     None, backend_type="cpuinfer", merge_gate_up=False
 )
-class NormalMoeExpertsCPUInfer(torch.nn.Module):
+class NormalMoeExpertsCPUInfer(QuantizedMoeExpertsUnmerged):
     def __init__(
         self,
         dim: int,
@@ -778,16 +778,20 @@ class NormalMoeExpertsCPUInfer(torch.nn.Module):
         n_activated_experts: int,
         checkpoint_prefix: str | CheckpointPrefix,
     ):
-        super().__init__()
+        super().__init__(
+            dim,
+            moe_inter_dim,
+            global_n_experts,
+            experts_start_idx,
+            experts_end_idx,
+            n_activated_experts,
+            checkpoint_prefix,
+        )
 
         from chitu.tensor_parallel import get_tp_size
 
         self.moe_inter_dim = moe_inter_dim * get_tp_size()
-        self.dim = dim
         self.max_batch_size = get_global_args().infer.max_batch_size
-        self.group_size = self.experts_end_idx - self.experts_start_idx
-        self.n_activated_experts = n_activated_experts
-        self.checkpoint_prefix = checkpoint_prefix
 
         if torch.distributed.get_rank() == 0:
             self.gate_proj_weight = CPUParameter(

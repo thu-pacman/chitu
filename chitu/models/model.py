@@ -2882,13 +2882,17 @@ class ParallelMoeBlock(nn.Module):
         self.checkpoint_prefix = CheckpointPrefix(checkpoint_prefix)
         self.layer_id = layer_id
 
-        # The act type the experts implementation computes with (recorded on the
-        # class by its registration): the token dispatchers may fuse this
-        # activation quantization into the communication, but must not
-        # pre-quantize for an act type the implementation does not compute with
-        # (e.g. the weight-only classes in soft-FP8 mode). Experts modules
-        # outside the quantization registry report no act type.
-        self.experts_act_type = getattr(experts, "act_type", None)
+        # The experts module's act-quantization contract: the act type the
+        # experts compute with, the act quantization's semantic parameters,
+        # and the preferred storage format of the act scales. The token
+        # dispatchers read it when fusing this quantization into dispatch
+        # communication. `QuantizedMoeExpertsBase` documents the contract.
+        assert isinstance(
+            experts, QuantizedMoeExpertsBase
+        ), f"MoE experts must be a QuantizedMoeExpertsBase, got {type(experts)}"
+        self.experts_act_type = experts.act_type
+        self.experts_act_quant_kwargs = experts.act_quant_kwargs
+        self.experts_act_scale_format = experts.act_scale_format
 
         from chitu.backend import Backend
 
@@ -2965,9 +2969,8 @@ class ParallelMoeBlock(nn.Module):
                     routed_x,
                     weights,
                     may_fuse_quant=self.experts_act_type,
-                    may_fuse_quant_act_kwargs=getattr(
-                        self.experts, "act_quant_kwargs", {}
-                    ),
+                    may_fuse_quant_act_kwargs=self.experts_act_quant_kwargs,
+                    may_fuse_quant_scale_format=self.experts_act_scale_format,
                     layer_id=self.layer_id,
                 )
             )

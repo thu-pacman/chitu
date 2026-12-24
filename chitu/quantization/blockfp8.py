@@ -27,7 +27,8 @@ from chitu.ops.quant import (
     weight_only_blockfp8_gemm_marlin,
 )
 from chitu.ops.utils import make_op_dispatcher
-from chitu.ops.quant.blockfp8.matmul import blockfp8_gemm_wants_packed_ue8m0_scale
+from chitu.ops.quant.blockfp8.matmul import blockfp8_act_scale_format
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.device_type import get_device_name, is_muxi, is_nvidia
 from chitu.utils import fp8_hw_instructions_allowed
 from chitu.quant_kwargs import (
@@ -175,11 +176,13 @@ def linear_blockfp8(
         # On SM100 the GEMM below goes to DeepGEMM, which wants the scales in
         # its packed UE8M0 layout. Emitting them from the quant kernel avoids
         # DeepGEMM's `transpose_and_pack_fp32_into_ue8m0` kernel per GEMM.
-        packed_ue8m0 = act_round_scale_to_pow2 and (
-            blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=weight_round_scale_to_pow2,
+        packed_ue8m0 = (
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=act_round_scale_to_pow2,
                 scale_block_shape=scale_block_shape,
             )
+            is ActScaleFormat.PACKED_UE8M0
         )
         x, x_scale = blockfp8_act_quant(
             x,
@@ -194,12 +197,12 @@ def linear_blockfp8(
     elif x.dtype == torch.float8_e4m3fn:
         assert x_scale is not None
         x = x.view(-1, x_shape[-1])
-        if x_scale.dtype == torch.int32:
+        if classify_act_scale(x_scale) is ActScaleFormat.PACKED_UE8M0:
             # Already in DeepGEMM's packed UE8M0 sfa layout (Step 2c: the
             # producing RMSNorm emitted it). It is MN-major and TMA padded,
             # so it is deliberately not contiguous and must not be reshaped;
             # it is already 2D `[rows, ceil(sf_k / 4)]`.
-            assert x_scale.dim() == 2 and x_scale.shape[0] == x.shape[0], (
+            assert x_scale.shape[0] == x.shape[0], (
                 f"packed UE8M0 activation scale shape {tuple(x_scale.shape)} does "
                 f"not match activation rows {x.shape[0]}"
             )
@@ -878,6 +881,11 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         self.act_scale_block_size = _blockfp8_act_scale_block_size(
             self.act_kwargs, self.scale_block_shape
         )
+        self.act_scale_format = blockfp8_act_scale_format(
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+            scale_block_shape=self.scale_block_shape,
+        )
         scale_dtype = blockfp8_scale_dtype(
             self.weight_round_scale_to_pow2, self.scale_block_shape
         )
@@ -1091,6 +1099,11 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         self.act_scale_block_size = _blockfp8_act_scale_block_size(
             self.act_kwargs, self.scale_block_shape
         )
+        self.act_scale_format = blockfp8_act_scale_format(
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+            scale_block_shape=self.scale_block_shape,
+        )
         scale_dtype = blockfp8_scale_dtype(
             self.weight_round_scale_to_pow2, self.scale_block_shape
         )
@@ -1147,10 +1160,7 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         super().init_native_layout()
         if (
             self.gate_up_proj_weight.dtype == torch.float8_e4m3fn
-            and blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=self.weight_round_scale_to_pow2,
-                scale_block_shape=self.scale_block_shape,
-            )
+            and self.act_scale_format is ActScaleFormat.PACKED_UE8M0
         ):
             # Store the layout consumed by both DeepGEMM and Triton as the
             # parameter itself, so expert migration updates captured GEMMs too.

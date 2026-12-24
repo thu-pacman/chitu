@@ -33,6 +33,7 @@ from contextlib import nullcontext
 from chitu.moe.token_dispatchers.buffercontroller import DeepEPBuffer
 
 from chitu.optdep import deep_ep
+from chitu.scale_format import ActScaleFormat
 
 logger = getLogger(__name__)
 
@@ -134,6 +135,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -148,6 +150,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[PerExpertDenseBatchedRoutedActivationMinimal, Optional[torch.Tensor]]:
         routed_x, weights, dispatch_stream = self.enter_moe_dispatch_streaming(
@@ -155,6 +158,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
             topk_weights,
             may_fuse_quant=may_fuse_quant,
             may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+            may_fuse_quant_scale_format=may_fuse_quant_scale_format,
             layer_id=layer_id,
         )
         if dispatch_stream is not None:
@@ -168,6 +172,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -232,6 +237,10 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
                     dispatch_use_fp8=dispatch_use_fp8,
                     dispatch_use_int8=dispatch_use_int8,
                     round_scale_to_pow2=round_scale_to_pow2,
+                    use_ue8m0=(
+                        dispatch_use_fp8
+                        and may_fuse_quant_scale_format is ActScaleFormat.PACKED_UE8M0
+                    ),
                     cumulative_local_expert_recv_stats=(
                         self.cumulative_local_expert_recv_stats.get(layer_id, None)
                     ),
@@ -358,6 +367,7 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
         dispatch_use_fp8: bool = False,
         dispatch_use_int8: bool = False,
         round_scale_to_pow2: bool = False,
+        use_ue8m0: bool = False,
         cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
         async_finish: bool = False,
         return_recv_hook: bool = False,
@@ -413,11 +423,13 @@ class MoELowLatencyTokenDispatcher(MoETokenDispatcher):
                     self.num_global_experts * self.etp_group.group_size,
                     use_fp8=dispatch_use_fp8,
                     round_scale=round_scale_to_pow2,
-                    use_ue8m0=(
-                        dispatch_use_fp8
-                        and round_scale_to_pow2
-                        and torch.cuda.get_device_capability()[0] == 10
-                    ),
+                    # The caller computes this from the scale storage format
+                    # the experts module publishes (derived from both sides'
+                    # quantization kwargs): deriving it from the act kwargs
+                    # alone could disagree with the experts implementation
+                    # selection and hand packed scales to an FP32-only
+                    # consumer.
+                    use_ue8m0=use_ue8m0,
                     cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                     async_finish=async_finish,
                     return_recv_hook=return_recv_hook,
