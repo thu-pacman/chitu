@@ -368,7 +368,9 @@ class MoEImplBase:
     ) -> torch.Tensor:
         raise NotImplementedError()
 
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         raise NotImplementedError()
 
     def exit_moe_reduce_rank_lists(self) -> Optional[Sequence[Sequence[int]]]:
@@ -651,9 +653,11 @@ class MoEImplEP(MoEImplBase):
         )
 
     @override
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         return self._get_current_token_dispatcher().exit_moe_after_local_sum(
-            local_sum_result
+            local_sum_result, maybe_inplace=maybe_inplace
         )
 
     @override
@@ -841,13 +845,19 @@ class MoEImplNoEP(MoEImplBase):
         return False
 
     @override
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         dispatcher = self._get_active_no_ep_dispatcher()
         if dispatcher is not None:
-            return dispatcher.exit_moe_after_local_sum(local_sum_result)
+            return dispatcher.exit_moe_after_local_sum(
+                local_sum_result, maybe_inplace=maybe_inplace
+            )
         if self.etp_size > 1:
             local_sum_result = eval_lazy(local_sum_result)
-            local_sum_result = self.etp_group.all_reduce(local_sum_result)
+            local_sum_result = self.etp_group.all_reduce(
+                local_sum_result, maybe_inplace=maybe_inplace
+            )
         return local_sum_result
 
     @override
@@ -1043,13 +1053,19 @@ class MoEImplDPETP(MoEImplBase):
         return False
 
     @override
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         dispatcher = self._get_active_dp_etp_dispatcher()
         if dispatcher is not None:
-            return dispatcher.exit_moe_after_local_sum(local_sum_result)
+            return dispatcher.exit_moe_after_local_sum(
+                local_sum_result, maybe_inplace=maybe_inplace
+            )
         if self.etp_size > 1:
             local_sum_result = eval_lazy(local_sum_result)
-            local_sum_result = self.etp_group.all_reduce(local_sum_result)
+            local_sum_result = self.etp_group.all_reduce(
+                local_sum_result, maybe_inplace=maybe_inplace
+            )
         return local_sum_result
 
     @override

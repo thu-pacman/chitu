@@ -154,7 +154,9 @@ class MoETokenDispatcher(ABC):
 
     # No @abstractmethod: Either `exit_moe_before_local_sum` or `exit_moe_after_local_sum` can
     # be left unimplemented.
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         """
         Communicate in order to exit non-MoE modules (typically in layer i)
         and enter MoE modules (typically in layer i+1).
@@ -163,6 +165,11 @@ class MoETokenDispatcher(ABC):
         if a token selects 4 experts distributed in 2 EP ranks, callers is responsible
         for summing 4 partial results to 2 before calling this function, and then
         this function will sum the 2 new partial results together as the final result.
+
+        By default the collective may overwrite local_sum_result. Pass
+        maybe_inplace=False to keep the input read-only during this call.
+        Always use the returned tensor. It may still alias the input when
+        no reduction is needed.
         """
 
         raise NotImplementedError(

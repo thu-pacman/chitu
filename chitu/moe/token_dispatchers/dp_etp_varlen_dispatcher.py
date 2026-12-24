@@ -236,7 +236,9 @@ class MoEDPETPVarlenTokenDispatcher(MoETokenDispatcher):
         return False
 
     @override
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         if not self.enabled_for_step:
             raise RuntimeError("DP+ETP dispatcher exited while disabled")
         evaluated_result = eval_lazy(local_sum_result)

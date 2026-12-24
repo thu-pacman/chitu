@@ -122,12 +122,14 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         return False
 
     @override
-    def exit_moe_after_local_sum(self, local_sum_result: torch.Tensor) -> torch.Tensor:
-        # NOTE: This function may modify its input.
-        # TODO: Add a `maybe_inplace` parameter to `exit_moe_after_local_sum`.
+    def exit_moe_after_local_sum(
+        self, local_sum_result: torch.Tensor, *, maybe_inplace: bool = True
+    ) -> torch.Tensor:
         if self.ep_etp_group.group_size > 1:
             local_sum_result = eval_lazy(local_sum_result)
-            local_sum_result = self.ep_etp_group.all_reduce(local_sum_result)
+            local_sum_result = self.ep_etp_group.all_reduce(
+                local_sum_result, maybe_inplace=maybe_inplace
+            )
         if self.dp_group.group_size > 1:
             local_sum_result = eval_lazy(local_sum_result)
             local_sum_result = local_sum_result[
