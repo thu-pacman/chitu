@@ -275,9 +275,19 @@ _CASES = [
         name="npu_mla",
         family="mla",
         in_graph=False,
-        # `cache_type != "paged"` would make this True; this case is paged.
+        # `cache_type != "paged"` would make this True; this case is paged
+        # without a sparse indexer, so dense paged decode cannot take a verify.
         mtp_verify=False,
         build=lambda: NpuAttnBackend(qk_nope_head_dim=QK_NOPE_HEAD_DIM),
+        skip=None if torch_npu else "torch_npu is missing",
+    ),
+    _Case(
+        name="npu_mla_sparse",
+        family="mla",
+        in_graph=False,
+        mtp_verify=True,
+        build=lambda: NpuAttnBackend(qk_nope_head_dim=QK_NOPE_HEAD_DIM),
+        overlay={"models": {"index_topk": 2048}},
         skip=None if torch_npu else "torch_npu is missing",
     ),
     _Case(

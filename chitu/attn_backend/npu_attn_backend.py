@@ -136,7 +136,13 @@ class NpuAttnBackend(RefAttnBackend):
 
     @override
     def decode_op_supports_mtp(self) -> bool:
-        return self.args.infer.cache_type != "paged"
+        # Sparse (DSA) decode addresses each query token through its own top-k
+        # indices and per-token KV length, so it can verify several draft
+        # tokens in one call.
+        return self.args.infer.cache_type != "paged" or (
+            hasattr(self.args.models, "index_topk")
+            and bool(self.args.models.index_topk)
+        )
 
     @override
     def decode_supports_prepare_in_graph(self) -> bool:
@@ -838,7 +844,8 @@ class NpuAttnBackend(RefAttnBackend):
             kv_cache.kv["kv_lora"],
             kv_cache.block_table,
             kv[..., :kv_lora_rank],
-            seq_len_delta.old.lens_tensor_device,
+            seq_len_delta.delta_position_ids_tensor_device,
+            seq_len_delta.delta_seq_ids_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
             use_i64_offsets=kv_cache.use_i64_offsets,
@@ -847,7 +854,8 @@ class NpuAttnBackend(RefAttnBackend):
             kv_cache.kv["k_pe"],
             kv_cache.block_table,
             kv[..., kv_lora_rank:],
-            seq_len_delta.old.lens_tensor_device,
+            seq_len_delta.delta_position_ids_tensor_device,
+            seq_len_delta.delta_seq_ids_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
             use_i64_offsets=kv_cache.use_i64_offsets,
@@ -947,7 +955,8 @@ class NpuAttnBackend(RefAttnBackend):
             kv_cache.kv["kv_lora"],
             kv_cache.block_table,
             kv[..., :kv_lora_rank],
-            seq_len_delta.old.lens_tensor_device,
+            seq_len_delta.delta_position_ids_tensor_device,
+            seq_len_delta.delta_seq_ids_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
             use_i64_offsets=kv_cache.use_i64_offsets,
@@ -956,7 +965,8 @@ class NpuAttnBackend(RefAttnBackend):
             kv_cache.kv["k_pe"],
             kv_cache.block_table,
             kv[..., kv_lora_rank:],
-            seq_len_delta.old.lens_tensor_device,
+            seq_len_delta.delta_position_ids_tensor_device,
+            seq_len_delta.delta_seq_ids_tensor_device,
             get_page_ids=kv_cache.get_page_ids,
             get_offs_in_page=kv_cache.get_offs_in_page,
             use_i64_offsets=kv_cache.use_i64_offsets,
@@ -966,8 +976,8 @@ class NpuAttnBackend(RefAttnBackend):
         k_rope_cache = kv_cache.kv["k_pe"]  # [n_pages, block_size, qk_rope_head_dim]
         block_size = c_kv_cache.shape[1]
 
-        # topk_indices is [bsz, topk] for classic (no-MTP) decode
-        # mla_decode_paged_kv is the classic-decoding path.
+        # topk_indices has one row per query token: one row per sequence for a
+        # classic decode, and `mtp_size` rows per sequence for MTP verify.
         bsz_q, topk = topk_indices.shape
         if bsz_q != bsz:
             raise NotImplementedError(
@@ -976,9 +986,18 @@ class NpuAttnBackend(RefAttnBackend):
             )
 
         idx = topk_indices.to(torch.long)  # [bsz, topk]
+        block_table = kv_cache.block_table.to(torch.long)
+        if idx.shape[0] != block_table.shape[0]:
+            # MTP verify has one top-k row per delta token. Repeat the
+            # per-sequence block table so each query row can address its
+            # sequence's pages.
+            seq_ids = seq_len_delta.delta_seq_ids_tensor_device.to(torch.long)
+            block_table = block_table.index_select(0, seq_ids)
+        # Padding entries (-1) must stay at the tail of each row: the Ascend
+        # operator reads only the first `actual_seq_lengths_kv` entries.
         page_id, offs_in_block = topk_ids_to_page_ids(
             idx,
-            kv_cache.block_table.to(torch.long),
+            block_table,
             ids_per_page=block_size,
         )
 
