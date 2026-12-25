@@ -628,7 +628,19 @@ class NormalAbsorbGemm(QuantizedAbsorbGemmBase):
             requires_grad=False,
         )
 
-    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        contiguous_output: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # `out` is part of the shared absorb-GEMM contract. This class does not
+        # advertise `supports_strided_out`, so callers must not pass one here.
+        assert out is None, (
+            f"{type(self).__name__} does not support out=; "
+            "callers must check supports_strided_out() first"
+        )
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None
@@ -660,7 +672,19 @@ class NormalAbsorbGemmPermuted021(NativeLayoutMixin, NormalAbsorbGemm):
         self.apply_native_layout(self.weight, PermutedTensor, perm=(0, 2, 1))
 
     @override
-    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        contiguous_output: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # `out` is part of the shared absorb-GEMM contract. This class does not
+        # advertise `supports_strided_out`, so callers must not pass one here.
+        assert out is None, (
+            f"{type(self).__name__} does not support out=; "
+            "callers must check supports_strided_out() first"
+        )
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None

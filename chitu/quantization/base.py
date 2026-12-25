@@ -47,6 +47,21 @@ class QuantizedModuleBase(torch.nn.Module):
         self.weight_kwargs: dict[str, Any] = dict(weight_kwargs or {})
         self.act_kwargs: dict[str, Any] = dict(act_kwargs or {})
 
+    def try_convert_checkpoint_weight(
+        self,
+        state_dict: dict[str, Any],
+        name: str,
+        model_dtype: torch.dtype,
+    ) -> bool:
+        """Try to convert a checkpoint weight in place before loading.
+
+        Called when the checkpoint weight dtype differs from the model
+        parameter dtype. Return True if the module converted the weight.
+        Return False only when this module does not apply to the parameter;
+        invalid checkpoint formats must raise instead of returning False.
+        """
+        return False
+
 
 class QuantizedLinearBase(QuantizedModuleBase):
     """
@@ -586,6 +601,16 @@ class QuantizedAbsorbGemmBase(QuantizedModuleBase):
         self.n_heads = n_heads
         self.in_features_per_head = in_features_per_head
         self.out_features_per_head = out_features_per_head
+
+    def supports_strided_out(self) -> bool:
+        """Whether `forward(x, *, out=...)` writes into `out` without a copy.
+
+        The MLA decode path passes a column slice of a wider, pre-allocated q
+        buffer as `out`. Classes whose kernel cannot write into an arbitrary
+        strided destination return False; callers then let the class allocate
+        its own output.
+        """
+        return False
 
     def __repr__(self):
         inheritance_order = []

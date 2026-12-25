@@ -1375,6 +1375,13 @@ class Transformer(nn.Module):
                 model_dtype = param.dtype
             if name in state_dict and model_dtype != state_dict[name].dtype:
                 quantized_module = self._get_quantized_module_owning_param(name)
+                if (
+                    quantized_module is not None
+                    and quantized_module.try_convert_checkpoint_weight(
+                        state_dict, name, model_dtype
+                    )
+                ):
+                    continue
                 if quantized_module is not None and is_lossless_dtype_upcast(
                     state_dict[name].dtype, model_dtype
                 ):
