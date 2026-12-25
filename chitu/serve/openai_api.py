@@ -484,7 +484,10 @@ class AsyncResponse:
                         if first_delta:
                             delta["role"] = "assistant"
                             first_delta = False
-                        if self.req.logprobs:
+                        # A chunk carries no logprobs when its tokens arrived
+                        # without them, e.g. the first token a Decode engine
+                        # receives from Prefill in PD disaggregation.
+                        if self.req.logprobs and top_logprobs is not None:
                             logprobs = {"content": []}
                             logprobs["content"].append(
                                 {
@@ -578,7 +581,7 @@ class AsyncResponse:
                 tchunks.append(data)
             else:
                 chunks.append(data)
-            if self.req.logprobs:
+            if self.req.logprobs and top_logprobs is not None:
                 top_logprobs_list.append(top_logprobs)
                 top_tokens_list.append(top_tokens)
         message = {}

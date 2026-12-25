@@ -71,6 +71,7 @@ def make_data_stream():
     stream.data_event = asyncio.Event()
     stream.top_logprobs_list = []
     stream.top_tokens_list = []
+    stream._latest_logprobs = None
     stream.output_parser = SimpleNamespace(
         update=lambda token_id: [(token_id, OutputState.OUTPUT_OR_TOOL)],
         flush=lambda: [],
@@ -227,3 +228,131 @@ def test_response_final_token_logprob_matches_sampled_token(
         {"token": "1", "logprob": -1.7},
     ][: top_logprobs or 0]
     assert token_logprob["top_logprobs"] == expected_candidates
+
+
+class PartialCharTokenizer:
+    """Token 9 is the leading byte of a multi-byte character: alone it decodes
+    to U+FFFD, like a byte-level BPE token of an emoji."""
+
+    force_full_seq_decode = False
+
+    def decode(self, token_ids):
+        pieces = {1: "Hi", 2: " there", DELIMITER_TOKEN: "<|end|>", 9: "\ufffd"}
+        return "".join(pieces[token_id] for token_id in token_ids)
+
+
+DELIMITER_TOKEN = 5
+
+
+def make_partial_char_response(token_logprobs):
+    """A finished request whose chunks were fed one token per step, with the
+    given (token, logprob) pairs; DELIMITER_TOKEN is a structural marker."""
+    stream = make_data_stream()
+    stream.tokenizer = PartialCharTokenizer()
+    stream.output_parser = SimpleNamespace(
+        update=lambda token_id: [
+            (
+                token_id,
+                (
+                    OutputState.CLOSING_OUTPUT
+                    if token_id == DELIMITER_TOKEN
+                    else OutputState.OUTPUT_OR_TOOL
+                ),
+            )
+        ],
+        flush=lambda: [],
+        params=SimpleNamespace(enable_reasoning=False),
+    )
+    for token, logprob in token_logprobs:
+        stream.add_tokens([token], [logprob], [token], notify_server=False)
+    stream.stop_signal = True
+    with stream.lock:
+        stream._flush()
+    response = make_response()
+    response.req.async_stream = stream
+    response.req.finish_reason = FinishReason.LENGTH
+    return response
+
+
+async def _collect_logprobs(response, streaming):
+    """(chunk text, logprob of the chunk's token) pairs as the client sees them."""
+    if streaming:
+        chunks = [
+            json.loads(chunk.removeprefix("data: "))
+            for chunk in [
+                c async for c in response.stream_generator(include_usage=False)
+            ]
+            if chunk != "data: [DONE]\n\n"
+        ]
+        assert all("detail" not in c for c in chunks), chunks
+        choices = [c["choices"][0] for c in chunks if c["choices"][0].get("delta")]
+        choices = [c for c in choices if "content" in c["delta"]]
+        return [
+            (c["delta"]["content"], c["logprobs"]["content"][-1]["logprob"])
+            for c in choices
+        ]
+    choice = (await response.full_generator()).choices[0]
+    return [
+        (
+            choice["message"]["content"],
+            [e["logprob"] for e in choice["logprobs"]["content"]],
+        )
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_logprobs_survive_partial_character_flushed_at_stop(streaming):
+    """max_tokens can cut generation inside a multi-byte character; the final
+    flush emits the held-back bytes and the response still carries logprobs."""
+    response = make_partial_char_response([(1, -0.1), (9, -0.2)])
+    result = asyncio.run(_collect_logprobs(response, streaming))
+    if streaming:
+        assert result == [("Hi", -0.1), ("\ufffd", -0.2)]
+    else:
+        assert result == [("Hi\ufffd", [-0.1, -0.2])]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_logprobs_stay_aligned_after_delimiter_flushes_pending_text(streaming):
+    """A delimiter emits held-back text as its own chunk; later chunks must
+    keep their own logprobs."""
+    response = make_partial_char_response(
+        [(9, -0.3), (DELIMITER_TOKEN, -0.4), (2, -0.5)]
+    )
+    result = asyncio.run(_collect_logprobs(response, streaming))
+    if streaming:
+        assert result == [("\ufffd", -0.3), (" there", -0.5)]
+    else:
+        # The delimiter token's empty chunk keeps its own entry.
+        assert result == [("\ufffd there", [-0.3, -0.4, -0.5])]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_chunk_without_logprobs_is_skipped(streaming):
+    """Tokens delivered without logprobs (the Prefill first token in PD
+    disaggregation) yield a chunk without a logprobs entry, not an error."""
+    response = make_partial_char_response([])
+    stream = response.req.async_stream
+    stream.stop_signal = False
+    stream.add_tokens([1], notify_server=False)
+    stream.add_tokens([2], [-0.5], [2], notify_server=False)
+    stream.stop_signal = True
+
+    async def collect():
+        if streaming:
+            chunks = [
+                json.loads(c.removeprefix("data: "))
+                async for c in response.stream_generator(include_usage=False)
+                if c != "data: [DONE]\n\n"
+            ]
+            assert all("detail" not in c for c in chunks), chunks
+            return [c["choices"][0].get("logprobs") for c in chunks[:2]]
+        choice = (await response.full_generator()).choices[0]
+        return choice["logprobs"]["content"]
+
+    result = asyncio.run(collect())
+    if streaming:
+        assert result[0] is None
+        assert result[1]["content"][-1]["logprob"] == -0.5
+    else:
+        assert [e["logprob"] for e in result] == [-0.5]
