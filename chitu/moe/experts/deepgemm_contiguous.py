@@ -21,7 +21,8 @@ from chitu.moe.batched_expert_result import (
 )
 from chitu.ops import silu_and_mul
 from chitu.ops.quant import blockfp8_act_quant
-from chitu.ops.quant.blockfp8.matmul import blockfp8_gemm_wants_packed_ue8m0_scale
+from chitu.ops.quant.blockfp8.matmul import blockfp8_act_scale_format
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.ops.triton_ops.quant_gemm import tma_align_input_scale
 
 from chitu.lazy import eval_lazy
@@ -82,6 +83,14 @@ def _(
                 else block_shape[1]
             ),
             round_scale_to_pow2=act_round_scale_to_pow2,
+            packed_ue8m0=(
+                blockfp8_act_scale_format(
+                    weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                    act_round_scale_to_pow2=act_round_scale_to_pow2,
+                    scale_block_shape=block_shape,
+                )
+                is ActScaleFormat.PACKED_UE8M0
+            ),
         )
         return deepgemm_contiguous_fused_expert(
             IndexedBatchedRoutedActivationWithScaleAndPaddedPerExpertCnt(
@@ -314,14 +323,22 @@ def _(
     intermediate_cache1 = torch.empty(
         (n_tokens_padded, N), device=device, dtype=torch.bfloat16
     )
+    if classify_act_scale(blocked_activation_scale) is ActScaleFormat.PACKED_UE8M0:
+        # Already in DeepGEMM's packed UE8M0 sfa layout (MN-major, TMA
+        # aligned): pass it straight through.
+        sfa = blocked_activation_scale.view(
+            n_tokens_padded, blocked_activation_scale.shape[-1]
+        )
+    else:
+        sfa = tma_align_input_scale(
+            blocked_activation_scale.view(
+                n_tokens_padded, blocked_activation_scale.shape[-1]
+            )
+        )
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (
             blocked_activation.view(n_tokens_padded, blocked_activation.shape[-1]),
-            tma_align_input_scale(
-                blocked_activation_scale.view(
-                    n_tokens_padded, blocked_activation_scale.shape[-1]
-                )
-            ),
+            sfa,
         ),
         (w1, w1_scale),
         intermediate_cache1,
@@ -329,6 +346,7 @@ def _(
     )
     del blocked_activation
     del blocked_activation_scale
+    del sfa
 
     intermediate_cache2 = silu_and_mul(
         intermediate_cache1.view(-1, N),
@@ -347,9 +365,13 @@ def _(
         round_scale_to_pow2=act_round_scale_to_pow2,
         # `m_grouped_fp8_gemm_nt_contiguous` transforms the (ungrouped) sfa just
         # like the dense GEMM, so the packed UE8M0 layout is passed through.
-        packed_ue8m0=blockfp8_gemm_wants_packed_ue8m0_scale(
-            round_scale_to_pow2=weight_round_scale_to_pow2,
-            scale_block_shape=block_shape,
+        packed_ue8m0=(
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=act_round_scale_to_pow2,
+                scale_block_shape=block_shape,
+            )
+            is ActScaleFormat.PACKED_UE8M0
         ),
     )
     del intermediate_cache2
@@ -412,6 +434,14 @@ def _(
                     else block_shape[1]
                 ),
                 round_scale_to_pow2=act_round_scale_to_pow2,
+                packed_ue8m0=(
+                    blockfp8_act_scale_format(
+                        weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                        act_round_scale_to_pow2=act_round_scale_to_pow2,
+                        scale_block_shape=block_shape,
+                    )
+                    is ActScaleFormat.PACKED_UE8M0
+                ),
             )
         hidden_states = IndexedBatchedRoutedActivationWithScale(
             activation=hidden_states_fp8,

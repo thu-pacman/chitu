@@ -67,6 +67,34 @@ Prefill 通过 Mooncake Transfer Engine 执行 Device-to-Device 的 RDMA 写入�
 - **传输规划**：Prefill 初始化时通过 per-rank `CacheInfo` 交换预计算 `StaticTransferPlan`；per-request 利用 `base_ptrs + block_id × block_stride` 笛卡尔积生成地址，numpy sort/merge 后输出 `TransferPlan`
 - **首 token**：通过 `PrefillDone` 消息直接携带
 
+### DeepSeek-V4.1-Flash
+
+混部和 PD 分离均可用 `infer.cache_type=paged`、`infer.attn_type=flash_mla` 和 `infer.enable_prefix_caching=true` 启用前缀复用。普通解码设 `infer.mtp_size=1`，TP 或 PP 模式下的 DSpark 可设为 3。PD 两端的 `enable_prefix_caching` 和 `mtp_size` 需分别一致，前者决定压缩页的大小，后者决定 Engram 历史的列数和 DSpark 窗口的物理长度。
+
+DP+EP 模式可设 `infer.dp_size=8 infer.ep_size=8 infer.tp_size=1 infer.pp_size=1 infer.mtp_size=1`。每个 DP rank 独立管理前缀页和滑窗，调度器按各 rank 的命中率和负载选择请求去向。Engram 在跨 rank 汇集哈希前保存本地请求的历史。空闲 rank 参与分片查表和专家通信，不写入请求状态。DP+EP 暂不支持 DSpark。
+
+#### 前缀命中与状态恢复
+
+开启前缀复用后，`main` 管理器按每 2048 个输入 token 建立一个前缀块。两条压缩流和窗口快照共享块号、哈希、引用计数和淘汰顺序。`sliding_window` 管理器为每个活跃请求分配独立的可写槽。模型仍通过 `cache_dict["main"]` 访问实时滑窗。
+
+| 状态 | Prefill 或混部命中时 | PD 传输 |
+| --- | --- | --- |
+| `compressed_1`、`compressed_2` | 分别复用每页 2048、1024 条已完成的压缩记录 | 跳过 Decode 已命中的完整页，尾部只传覆盖 `L // ratio` 条记录的页 |
+| `indexer_compressed` | 和同一源层的压缩 KV 共用页表 | 与压缩 KV 同步跳页 |
+| 各层滑窗 KV | 从最后一个命中块恢复最近 128 行，分别拷贝 FlashMLA 数据和缩放因子到私有环 | 只传当前请求的实时环 |
+| 压缩器 `pending_kv_state`、`pending_score_state` | 块边界对齐完整的两 token 组，无需保存半组。后续奇数长度分块继续用请求私有状态 | 仍传实时状态，支持奇数长度的 prompt |
+| Engram | 恢复最后 3 个压缩 token ID，按新后缀重算 n-gram 哈希和查表结果 | 传实时历史槽 |
+| DSpark | 仅草稿所在流水段保存各阶段最近 128 行 KV，恢复时按带验证余量的环长换算偏移 | 传实时草稿环 |
+| Indexer 选择、候选掩码、位置索引 | 随当前查询重新计算 | 不传输 |
+
+仅发布 Prefill 写完的整块。同一批次里的请求不能读取彼此尚未生成的快照。Prefill 至少保留一个 token 计算首个输出的 logits，因此长度恰好为块大小整数倍的相同请求会重算最后一块。Decode 实例直接接收首个输出，可跳过全部命中的压缩页，首个 Decode 步才发布新接收的页。窗口快照仅在执行 Prefill 的实例分配，不进入 RDMA 注册和传输列表。
+
+#### 显存与重算取舍
+
+以 1214、TP8、PP1 为例，每卡每个 2048 token 块的压缩 KV 和 Indexer 约占 4.10 MiB。Prefill 端另需约 2.85 MiB 保存 40 层滑窗，24 字节保存 Engram 历史。开启 DSpark 后还需 384 KiB 保存 3 层草稿窗口。PP 按本地层分摊这些状态。加大块可以摊薄窗口开销，但会增加尾块浪费，短于 2048 token 的公共前缀无法命中。
+
+滑窗依赖各层的历史激活。DSpark 也需要主模型的历史输出，单靠压缩 KV 无法恢复。保留这两类窗口后，即使只剩一个新 token 也能直接续算。Engram 只保留跨边界的最小历史，哈希与查表结果都可由它和新 token 重新生成。
+
 ### KV Cache 的 split/replica 模型
 
 每个 cache 由 `split_size` 字段描述 dim3 在 TP ranks 间的分布：

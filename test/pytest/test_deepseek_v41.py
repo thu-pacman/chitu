@@ -4,21 +4,29 @@
 
 from types import SimpleNamespace
 
+import hydra
 import pytest
 import torch
 
 from chitu.attn_backend.flash_mla_backend import FlashMLABackend
 from chitu.batched_seq_len import BatchedSeqLenDelta
+from chitu.distributed import parallel_state
 from chitu.distributed.partition import compute_layer_dist_in_pp
 from chitu.kv_cache.providers.deepseek_v4 import build_deepseek_v4_cache_managers
 from chitu.models.registry import ModelType
-from chitu.models.deepseek_v41_engram import HistoryIndices, NgramHash
-from chitu.models.model_deepseek_v41 import Compressor, RuntimeContext, candidate_blocks
+from chitu.models.deepseek_v41_engram import Engram, HistoryIndices, NgramHash
+from chitu.models.model_deepseek_v41 import (
+    Compressor,
+    RuntimeContext,
+    TransformerDeepSeekV41,
+    candidate_blocks,
+)
 from chitu.ops.deepseek_v4_decode_plan import apply_per_position
 from chitu.ops.indexer_score_bf16 import bf16_index_score_paged_kv
 from chitu.ops.mhc import mhc_pre_torch
 from chitu.ops.quant.blockfp4.convert import fp4_rtn
 from chitu.optdep import triton
+from chitu.utils import get_config_dir_path
 
 cuda = pytest.mark.skipif(
     not (triton and torch.cuda.is_available()), reason="Requires CUDA Triton"
@@ -46,14 +54,132 @@ def test_pp_keeps_dspark_and_shared_kv_on_last_stage(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_pd_requires_complete_state_transfer(role):
+def test_pd_requires_matching_history_width(monkeypatch, role):
+    monkeypatch.setattr("chitu.global_vars.get_multi_inst_ids_by_role", lambda _: [1])
+    monkeypatch.setattr(
+        "chitu.global_vars.get_multi_inst_config",
+        lambda _: SimpleNamespace(infer=SimpleNamespace(mtp_size=1)),
+    )
     args = SimpleNamespace(
         models=SimpleNamespace(type=ModelType.DEEPSEEK_V41),
-        infer=SimpleNamespace(cache_type="paged", dcp_size=1),
+        infer=SimpleNamespace(cache_type="paged", dcp_size=1, mtp_size=3),
         multi_inst=SimpleNamespace(role=role),
     )
-    with pytest.raises(NotImplementedError, match="Engram"):
+    with pytest.raises(ValueError, match="matching mtp_size"):
         build_deepseek_v4_cache_managers(args, FlashMLABackend)
+
+
+@pytest.fixture
+def dp_ep_args(monkeypatch):
+    with hydra.initialize_config_dir(
+        version_base=None, config_dir=get_config_dir_path()
+    ):
+        args = hydra.compose(
+            config_name="serve_config",
+            overrides=[
+                "models=DeepSeek-V4.1-Flash-1214",
+                "infer.op_impl=cpu",
+                "infer.cache_type=paged",
+                "infer.attn_type=flash_mla",
+                "infer.max_batch_size=9",
+                "infer.max_seq_len=1024",
+                "infer.prefill_chunk_size=2048",
+                "infer.enable_prefix_caching=false",
+                "infer.dp_size=8",
+                "infer.ep_size=8",
+            ],
+        )
+    monkeypatch.setattr("chitu.global_vars._GLOBAL_ARGS", args)
+    return args
+
+
+def test_dp_ep_cache_ownership(dp_ep_args, monkeypatch):
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    bundle = build_deepseek_v4_cache_managers(dp_ep_args, FlashMLABackend)
+    # Nine requests on eight ranks require two local slots, even on the last rank.
+    assert len(bundle.cache_managers) == 8
+    assert len(bundle.cache_dict) == 5
+    for rank, managers in enumerate(bundle.cache_managers):
+        assert set(managers) == {"main", "compressed_1", "compressed_2"}
+        for cache in bundle.cache_dict.values():
+            manager = managers[cache.manager_name]
+            assert manager.dp_rank == rank
+            assert manager.num_hot_req == 2
+            assert cache.num_blocks == manager.num_blocks
+
+
+@pytest.mark.parametrize(
+    "override, reason",
+    [
+        ({"ep_size": 1}, "DP = EP"),
+        ({"dp_size": 1, "tp_size": 8}, "DP = EP"),
+        ({"tp_size": 2}, "TP = PP"),
+        ({"pp_size": 2}, "TP = PP"),
+        ({"pcp_size": 2}, "Prefill CP"),
+        ({"mtp_size": 3}, "DSpark"),
+    ],
+)
+def test_dp_ep_unsupported_modes(dp_ep_args, override, reason):
+    dp_ep_args.infer.update(override)
+    with pytest.raises(NotImplementedError, match=reason):
+        build_deepseek_v4_cache_managers(dp_ep_args, FlashMLABackend)
+
+
+@pytest.mark.parametrize("tp,dp", [(1, 1), (1, 8), (4, 1), (4, 2)])
+@pytest.mark.parametrize("rows", [3, 30, 32])
+def test_engram_table_shards(monkeypatch, tp, dp, rows):
+    # The projection stays TP-only. Exercise the checkpoint and lookup paths
+    # without instantiating its quantized kernels.
+    monkeypatch.setattr(
+        "chitu.models.deepseek_v41_engram.ColumnParallelLinear",
+        lambda *args, **kwargs: torch.nn.Identity(),
+    )
+    model = TransformerDeepSeekV41.__new__(TransformerDeepSeekV41)
+    model.mtp_size = 1
+    args = SimpleNamespace(
+        engram_layer_ids=[1],
+        engram_num_embeddings=[rows],
+        engram_head_dim=64,
+        engram_max_ngram_size=2,
+        engram_n_heads=1,
+        norm_eps=1e-6,
+        dim=8,
+        hc_mult=2,
+    )
+    weight = (
+        torch.arange(1, rows + 1).float()[:, None].repeat(1, 64).to(torch.float8_e4m3fn)
+    )
+    scale = (torch.arange(rows * 2) % 3 + 126).to(torch.uint8).view(rows, 2)
+    ids = torch.arange(rows).view(-1, 1)
+    parts = []
+    for rank in range(tp if tp > 1 else dp):
+        monkeypatch.setattr(
+            parallel_state,
+            "_TP_GROUP",
+            SimpleNamespace(group_size=tp, rank_in_group=rank % tp),
+        )
+        monkeypatch.setattr(
+            parallel_state,
+            "_DP_GROUP",
+            SimpleNamespace(group_size=dp, rank_in_group=rank % dp),
+        )
+        layer = Engram(1, args)
+        assert (layer.dp_group is not None) == (tp == 1 and dp > 1)
+        state = model._normalize_hf_state_dict_keys(
+            {
+                "model.layers.1.engram.embed.weight": weight,
+                "model.layers.1.engram.embed.weight_scale_inv": scale,
+            }
+        )
+        layer.table.load_state_dict(
+            {
+                "weight": state["layers.1.engram.table.weight"],
+                "scale": state["layers.1.engram.table.scale"],
+            }
+        )
+        parts.append(layer._lookup_local(ids, torch.float32).squeeze(1))
+    scales = torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
+    torch.testing.assert_close(sum(parts), weight.float() * scales)
 
 
 def test_engram_ragged_history(monkeypatch):

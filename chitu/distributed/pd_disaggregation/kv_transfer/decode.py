@@ -141,6 +141,7 @@ class KVManagerDecode(KVManagerBase):
         """
         info = self._info(req_id)
         recv_buffers = TransferBuffers()
+        info.recv_bytes = 0
 
         for cache_name, cache in Backend.cache_dict.items():
             assert isinstance(cache, PagedKVCache)
@@ -156,19 +157,20 @@ class KVManagerDecode(KVManagerBase):
                     f"{len(new_block_ids)} blocks for the request, expect "
                     f"mtp_size={cache.mtp_size}"
                 )
-                need = len(new_block_ids)
+                num_sequence_pages = len(new_block_ids)
                 skip = 0
             else:
-                need = ceil_div(info.prefix_len, cache.block_size * cache.dcp_size)
+                num_sequence_pages = cache.num_sequence_pages(info.prefix_len)
                 # Prefix hits are counted in block_size-token sequence pages.
                 skip = min(
                     max(
                         0,
                         info.cache_manager_hit_block_counts.get(cache.manager_name, 0),
                     ),
-                    ceil_div(info.prefix_len, cache.block_size),
+                    num_sequence_pages,
                 )
 
+            need = ceil_div(num_sequence_pages, cache.dcp_size)
             sequence_page_indices = None
             if cache.dcp_size > 1:
                 full_block_ids = new_block_ids[:need]
@@ -176,7 +178,6 @@ class KVManagerDecode(KVManagerBase):
                     raise ValueError(
                         f"KV transfer needs {need} logical blocks for decode cp, got {len(full_block_ids)}"
                     )
-                num_sequence_pages = ceil_div(info.prefix_len, cache.block_size)
                 # indices of page which belong to this rank
                 sequence_page_indices = [
                     page_index
@@ -198,8 +199,10 @@ class KVManagerDecode(KVManagerBase):
             info.cache_transfer_block_ids[cache_name] = transfer_block_ids
 
             ids = np.array(transfer_block_ids, dtype=np.int32)
-            for key in cache.paged_kv_cache:
+            for key, tensor, _ in cache.iter_transfer_tensors():
                 recv_buffers.cache_block_ids[key] = ids
+                block_bytes = tensor.stride(1) * tensor.element_size()
+                info.recv_bytes += len(ids) * tensor.shape[0] * block_bytes
                 if sequence_page_indices is not None:
                     recv_buffers.sequence_page_indices[key] = np.array(
                         sequence_page_indices, dtype=np.int32
@@ -227,16 +230,6 @@ class KVManagerDecode(KVManagerBase):
         info.is_decode_allocated_sent = True
 
         recv_buffers = self.get_recv_buffers(req_id)
-
-        # Record expected recv bytes for later verification (approximate)
-        info.recv_bytes = 0
-        for cache_name, cache in Backend.cache_dict.items():
-            if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
-                continue
-            ids = info.cache_transfer_block_ids.get(cache_name, [])
-            for tensor in cache.paged_kv_cache.values():
-                block_bytes = int(tensor.stride(1)) * tensor.element_size()
-                info.recv_bytes += len(ids) * tensor.shape[0] * block_bytes
 
         # Send DecodeAllocated to Prefill
         msg = DecodeAllocated(
@@ -283,23 +276,17 @@ class KVManagerDecode(KVManagerBase):
 
         logger.debug(f"handle_prefill_done {msg.req_id} dp_rank={info.dp_rank}")
 
-        # Verify sent bytes per session match expected recv bytes.
-        if self.session_id in msg.rank_bytes:
-            actual = msg.rank_bytes[self.session_id]
-            expected = info.recv_bytes
-            if actual != expected:
-                # Bytes mismatch means the decode side would insert corrupted KV
-                # pages. This is data corruption, not a recoverable request-level
-                # fault -> crash per the unified protocol.
-                logger.error(
-                    f"req_id={msg.req_id}: transfer bytes mismatch "
-                    f"for session {self.session_id}: sent={actual} recv_expected={expected}"
-                )
-                inc_kv_transfer_failures("decode")
-                report_and_exit(
-                    f"KV transfer bytes mismatch req_id={msg.req_id} "
-                    f"session={self.session_id} sent={actual} expected={expected}"
-                )
+        # Empty plans omit the session. Missing a nonempty transfer must
+        # never expose the previous contents of a reused slot to decode.
+        actual = msg.rank_bytes.get(self.session_id, 0)
+        expected = info.recv_bytes
+        if actual != expected:
+            inc_kv_transfer_failures("decode")
+            report_and_exit(
+                f"KV transfer bytes mismatch req_id={msg.req_id} "
+                f"session={self.session_id} sent={actual} expected={expected}"
+            )
+            return
 
         info.first_token = msg.first_token
         info.num_hit_tokens = msg.num_hit_tokens

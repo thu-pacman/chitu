@@ -133,11 +133,9 @@ def bf16_index_score_paged_kv_triton(
     )
     if batch_size == 0 or score_width == 0:
         return out
-    # Two 128-row BF16 pages at D=128 consume all 64 KiB of shared memory
-    # on MetaX, leaving no room for the query tile.
-    chunk_size = 2 * page_size
-    if is_muxi():
-        chunk_size = min(chunk_size, 128)
+    # Prefix pages can be larger than the shared memory tile. Subdivide
+    # them while keeping room for Q (K alone takes 256 bytes/row at D=128).
+    chunk_size = min(2 * page_size, 128 if is_muxi() else 512)
     grid = (batch_size, triton.cdiv(score_width, chunk_size))
     bf16_index_score_ragged_q_paged_k_dsv32_triton_kernel[grid](
         q,

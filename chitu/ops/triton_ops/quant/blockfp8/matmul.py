@@ -13,6 +13,7 @@ from triton import Config
 
 from chitu.lazy import single_dispatch_lazy_tensor
 from chitu.quant_kwargs import BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.ops.triton_ops.utils import (
     auto_retry_triton_compilation,
     to_triton_dtype,
@@ -48,6 +49,14 @@ def blockfp8_gemm_triton(
     assert (
         a_s.is_contiguous() and b_s.is_contiguous()
     ), "Scaling factor tensors must be contiguous"
+    a_scale_format = classify_act_scale(a_s)
+    if a_scale_format is not ActScaleFormat.FLOAT32:
+        raise TypeError(
+            f"The Triton blockfp8 kernels read FP32 act scales only, but got "
+            f"{a_scale_format}. A producer emitted packed UE8M0 scales for a "
+            f"chain that routes here - the dispatch-fused quantization and the "
+            f"experts implementation selection disagree."
+        )
     K = a.size(-1)
     M = a.numel() // K
     N = b.size(0)

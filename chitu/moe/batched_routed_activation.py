@@ -318,7 +318,9 @@ class IndexedBatchedRoutedActivation(BatchedRoutedActivation):
 class IndexedBatchedRoutedActivationWithScale(IndexedBatchedRoutedActivation):
     activation_scale: (
         torch.Tensor
-    )  # e.g. blockfp8 [batch_size, hidden_size // quant_block_size]
+    )  # e.g. blockfp8: FP32 [batch_size, hidden_size // quant_block_size], or
+    # DeepGEMM's packed UE8M0 int32 [batch_size, ceil(hidden_size / 512)] (see
+    # `chitu.scale_format.ActScaleFormat`)
 
     _: dataclasses.KW_ONLY
 
@@ -764,7 +766,10 @@ class ExpertBlockPermutedBatchedRoutedActivationWithScale(
 ):
     blocked_activation_scale: (
         torch.Tensor
-    )  # e.g. blockfp8 [n_blocks, block_size, hidden_size // quant_block_size]
+    )  # e.g. blockfp8: FP32 [n_blocks, block_size, hidden_size // quant_block_size],
+    # or DeepGEMM's packed UE8M0 int32 [n_blocks, block_size, ceil(hidden_size / 512)]
+    # in the MN-major, TMA-aligned layout (see
+    # `chitu.scale_format.ActScaleFormat`)
 
     _: dataclasses.KW_ONLY
 

@@ -17,8 +17,20 @@ from chitu.attn_backend.flash_mla_backend import (
 )
 from chitu.cuda_graph import make_dispatched_graphed_callables
 from chitu.distributed.parallel_state import get_tp_group
-from chitu.kv_cache import DeepSeekV4PagedKVCache, PagedKVCache, PagedKVCacheAccessor
-from chitu.models.deepseek_v41_engram import Engram, HistoryIndices, NgramHash
+from chitu.kv_cache import (
+    DeepSeekV4SlidingWindowPagedKVCache,
+    PagedKVCache,
+    PagedKVCacheAccessor,
+)
+from chitu.kv_cache.deepseek_v41_prefix import DeepSeekV41PrefixCache
+from chitu.models.deepseek_v41_engram import (
+    Engram,
+    EngramHashes,
+    HistoryIndices,
+    NgramHash,
+    engram_dp_group,
+    engram_table_slice,
+)
 from chitu.models.model import RMSNorm
 from chitu.models.model_deepseek_v4 import (
     DeepSeekV4AttentionBase,
@@ -41,6 +53,7 @@ from chitu.ops.mhc import mhc_post
 from chitu.optdep import chitu_backend, triton
 from chitu.quantization import NormalLinear
 from chitu.tensor_parallel import LocalLinear
+from chitu.utils import pad_tensor
 
 if triton:
     from chitu.ops.triton_ops.deepseek_v41 import quantize_activation_
@@ -67,7 +80,8 @@ def candidate_blocks(
 class RuntimeContext(DeepSeekV4RuntimeContext):
     """State shared by successive layers of one forward pass."""
 
-    hashes: torch.Tensor
+    hashes: EngramHashes
+    prefix: DeepSeekV41PrefixCache | None = None
 
     def reset(self, slots, h, pre=None):
         self.verify_width = 1
@@ -335,6 +349,8 @@ class Attention(DeepSeekV4AttentionBase):
     def _attend(self, q, kv, ctx: RuntimeContext, x, qr, freqs) -> torch.Tensor:
         assert isinstance(self.cache, PagedKVCache)
         window = self.cache.get_accessor(self.layer_id)
+        if ctx.prefix is not None:
+            ctx.prefix.save_window(self.layer_id, kv)
         if self.compressor is not None:
             self._publish(x, window, ctx)
         if self.indexer is not None:
@@ -447,12 +463,18 @@ class DSparkAttention(Attention):
             device=device,
             dtype=torch.bfloat16,
         )
+        assert isinstance(self.cache, DeepSeekV4SlidingWindowPagedKVCache)
+        self.cache.register_slot_state(
+            f"dspark.{self.layer_id}", self.layer_id, self.kv_cache
+        )
 
-    def seed(self, main_x, freqs, slots, positions, seq, mask):
+    def seed(self, main_x, freqs, slots, positions, seq, mask, prefix):
         kv = self.kv_norm(self.wkv(main_x))
         apply_rotary_emb_v4(kv.unsqueeze(0), freqs, rope_dim=self.rope_head_dim)
         quantize_activation_(kv, fp4=False)
         masked_write_kv_cache(kv, self.kv_cache, None, slots, positions, seq, mask)
+        if prefix is not None:
+            prefix.save_draft(self.layer_id, kv)
 
     def _attend(self, q, kv, ctx, x, qr, freqs):
         history = self.kv_cache[ctx.slots[:, None], ctx.window_positions]
@@ -533,7 +555,9 @@ class DSpark(nn.ModuleList):
         positions = ctx.positions % attn.kv_cache.size(1)
         mask = ctx.offsets >= ctx.lengths[ctx.seq] - self.window_size
         for stage in self.stages:
-            stage.draft_attention.seed(main_x, freqs, slots, positions, ctx.seq, mask)
+            stage.draft_attention.seed(
+                main_x, freqs, slots, positions, ctx.seq, mask, ctx.prefix
+            )
 
     def forward(self, tokens, starts, slots, embed, head, count):
         attn = self.stages[0].draft_attention
@@ -566,8 +590,8 @@ class TransformerDeepSeekV41(TransformerDeepSeekV4):
         return cast(DSpark, self.layers[-1])
 
     @property
-    def main_cache(self) -> DeepSeekV4PagedKVCache:
-        return cast(DeepSeekV4PagedKVCache, self.cache_dict["main"])
+    def main_cache(self) -> DeepSeekV4SlidingWindowPagedKVCache:
+        return cast(DeepSeekV4SlidingWindowPagedKVCache, self.cache_dict["main"])
 
     def _init_pre_layers(self):
         from chitu.backend import Backend
@@ -584,6 +608,9 @@ class TransformerDeepSeekV41(TransformerDeepSeekV4):
             self.max_batch_size_per_dp,
             self.device,
             self.mtp_size,
+        )
+        self.main_cache.register_slot_state(
+            "engram_history", 0, self.hash_ngrams.history
         )
 
     def _init_post_layers(self):
@@ -602,13 +629,85 @@ class TransformerDeepSeekV41(TransformerDeepSeekV4):
             )
         self.runtime_context.begin(delta, slots, h, self.mtp_size, pre)
         self.runtime_context.prepare_window(self.params.window_size, cache.block_size)
+        prefix = self.cache_dict.get("compressed_1")
+        self.runtime_context.prefix = (
+            prefix
+            if not delta.is_decode_stage
+            and isinstance(prefix, DeepSeekV41PrefixCache)
+            and prefix.recording
+            else None
+        )
 
     def _pre_layers(self, h, **args):
         x = super()._pre_layers(h, **args)
         self._begin_stage(x)
         ctx = self.runtime_context
-        ctx.hashes = self.hash_ngrams(h, ctx.history, ctx.delta)
+        hashes = self.hash_ngrams(h, ctx.history, ctx.delta, ctx.prefix)
+        ctx.hashes = self._gather_hashes(hashes, decode=ctx.delta.is_decode_stage)
         return x
+
+    def _gather_hashes(self, hashes: torch.Tensor, *, decode: bool) -> EngramHashes:
+        group = engram_dp_group()
+        if group is None:
+            return EngramHashes(hashes)
+        if decode:
+            width = self.max_batch_size_per_dp * self.mtp_size
+        else:
+            counts = hashes.new_empty(group.group_size)
+            group.all_gather_into_tensor(counts, hashes.new_tensor([len(hashes)]))
+            sizes = counts.tolist()
+            width = max(sizes)
+            if width == 0:
+                return EngramHashes(hashes)
+            # Uneven collectives cost more launches. Keep the fast path for
+            # small batches and when padding costs less than 1K embeddings.
+            total = sum(sizes)
+            if total > 1024 and group.group_size * width - total >= 1024:
+                gathered = group.all_gatherv_into_tensor(
+                    hashes.flatten(1).contiguous(), input_size_per_rank=sizes
+                )
+                return EngramHashes(gathered.unflatten(1, hashes.shape[1:]), sizes)
+        gathered = hashes.new_empty((group.group_size * width, *hashes.shape[1:]))
+        group.all_gather_into_tensor(gathered, pad_tensor(hashes, width).contiguous())
+        return EngramHashes(gathered)
+
+    def _requires_empty_token_collective(self) -> bool:
+        return (
+            engram_dp_group() is not None or super()._requires_empty_token_collective()
+        )
+
+    def _empty_forward(self, *, decode: bool) -> None:
+        # An idle rank still owns rows requested by peers. Interleave their
+        # lookups with the expert collectives in the same order as Block.forward.
+        hashes = None
+        if self.pp_stage == 0:
+            offsets = self.hash_ngrams.offsets
+            hashes = self._gather_hashes(
+                offsets.new_empty((0, *offsets.shape)), decode=decode
+            )
+        needs_ffn = super()._requires_empty_token_collective()
+        for layer in cast(Sequence[Block], self.non_mtp_layers):
+            if layer.engram is not None:
+                assert hashes is not None
+                layer.engram.lookup(hashes, self.dummy_input)
+            if needs_ffn:
+                layer.ffn(self.dummy_input)
+
+    @torch.inference_mode()
+    def empty_prefill(self):
+        """Participate in prefill collectives without changing request history."""
+        if engram_dp_group() is None:
+            return super().empty_prefill()
+        self.cp_context.set_step_active(False)
+        self._empty_forward(decode=False)
+
+    @torch.inference_mode()
+    def empty_decode(self):
+        """Participate in decode collectives without a local batch."""
+        if engram_dp_group() is None:
+            return super().empty_decode()
+        self._empty_forward(decode=True)
+        return self.graph_dummy_output
 
     def get_pipeline_payload_shape(self, num_tokens: int) -> list[int]:
         # Delayed mHC needs one FP32 pre-mix coefficient per BF16 stream.
@@ -723,15 +822,31 @@ class TransformerDeepSeekV41(TransformerDeepSeekV4):
     def _get_tensor_column_parallel_layer_names(self):
         return super()._get_tensor_column_parallel_layer_names() + [r"\.engram\.wkv\."]
 
+    def prefetch_state_dict(self, state_dict):
+        if not self.params.engram_offload:
+            return super().prefetch_state_dict(state_dict)
+
+        # Keep the mmap slices out of GPU staging and CPU prefetch clones.
+        # GPU preprocessing uses load_state_dict(assign=False) to copy them.
+        pending = {}
+        for name, tensor in state_dict.items():
+            if ".engram.table." not in name:
+                pending[name] = tensor
+            elif not self.gpu_preprocess:
+                dst = self.get_parameter(name).detach()
+                # Leave shape errors to load_state_dict. copy_ would broadcast.
+                if dst.shape == tensor.shape:
+                    state_dict[name] = dst.copy_(tensor)
+        state_dict.update(super().prefetch_state_dict(pending))
+        return state_dict
+
     def _normalize_hf_state_dict_keys(self, state_dict):
         checkpoint = super()._normalize_hf_state_dict_keys(state_dict)
         for name in list(checkpoint):
             if ".engram.embed." in name:
-                # Table row counts need not be divisible by TP. Slice the
-                # mmap before any device transfer or dtype conversion.
-                value = checkpoint.pop(name).chunk(self.tp_size, dim=0)[
-                    self.tp_group.rank_in_group
-                ]
+                # Slice the mmap before any device transfer or dtype conversion.
+                value = checkpoint.pop(name)
+                value = value[engram_table_slice(value.size(0))]
                 if name.endswith(".scale"):
                     value = value.view(torch.uint8)
                 checkpoint[name.replace(".engram.embed.", ".engram.table.")] = value

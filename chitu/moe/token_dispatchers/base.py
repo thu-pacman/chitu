@@ -15,6 +15,7 @@ import torch
 from chitu.moe.batched_expert_result import BatchedExpertResult
 from chitu.moe.batched_routed_activation import BatchedRoutedActivation
 from chitu.distributed.comm_group import CommGroup
+from chitu.scale_format import ActScaleFormat
 
 
 class MoETokenDispatcher(ABC):
@@ -53,6 +54,7 @@ class MoETokenDispatcher(ABC):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         """
@@ -68,6 +70,11 @@ class MoETokenDispatcher(ABC):
                 experts implementation (e.g. the blockfp8 scale block shape and
                 rounding); the communication carries activations only, so no weight
                 parameters take part in the fusion.
+            may_fuse_quant_scale_format: The storage format the selected experts
+                implementation's consumers prefer for the act scales, for this
+                dispatcher's fused quantization (an implementation detail the
+                experts module derives and publishes; FP32 when it publishes
+                nothing).
             layer_id: Layer id. Only for profiling purposes.
 
         Returns:
@@ -83,6 +90,7 @@ class MoETokenDispatcher(ABC):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -100,6 +108,11 @@ class MoETokenDispatcher(ABC):
                 experts implementation (e.g. the blockfp8 scale block shape and
                 rounding); the communication carries activations only, so no weight
                 parameters take part in the fusion.
+            may_fuse_quant_scale_format: The storage format the selected experts
+                implementation's consumers prefer for the act scales, for this
+                dispatcher's fused quantization (an implementation detail the
+                experts module derives and publishes; FP32 when it publishes
+                nothing).
             layer_id: Layer id. Only for profiling purposes.
 
         Returns:
@@ -112,6 +125,7 @@ class MoETokenDispatcher(ABC):
             topk_weights,
             may_fuse_quant=may_fuse_quant,
             may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+            may_fuse_quant_scale_format=may_fuse_quant_scale_format,
             layer_id=layer_id,
         )
         return result[0], result[1], None

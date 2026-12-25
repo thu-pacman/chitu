@@ -384,3 +384,155 @@ class _MemTransferEngine:
 
     def get_batch_transfer_status(self, batch_ids):
         return 0
+
+
+@pytest.mark.parametrize("prefix_len,width", [(1, 1), (512, 1), (513, 3), (514, 3)])
+@pytest.mark.parametrize("decode_stage", [None, 0, 1])
+def test_v41_pd_transfer(monkeypatch, prefix_len, width, decode_stage):
+    _check_v41_transfer(monkeypatch, prefix_len, width, decode_stage, dp_size=1)
+
+
+@pytest.mark.parametrize("prefix_len", [127, 128, 129, 255, 256, 257, 1024, 1025, 1026])
+def test_v41_dp_ep_transfer(monkeypatch, prefix_len):
+    _check_v41_transfer(monkeypatch, prefix_len, 1, None, dp_size=8)
+
+
+def _check_v41_transfer(monkeypatch, prefix_len, width, decode_stage, dp_size):
+    """Cross the window, compressed-page and incomplete-pair boundaries."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import chitu
+    from hydra import compose, initialize_config_dir
+    from chitu.attn_backend.flash_mla_backend import FlashMLABackend
+    from chitu.backend import Backend
+    from chitu.distributed.pd_disaggregation.kv_transfer.cache_info import (
+        collect_rank_cache_infos,
+        InstanceCacheInfos,
+    )
+    from chitu.distributed.pd_disaggregation.kv_transfer.decode import KVManagerDecode
+    from chitu.distributed.pd_disaggregation.kv_transfer.prefill import KVManagerPrefill
+    from chitu.distributed.pd_disaggregation.kv_transfer.static_transfer_plan import (
+        build_static_transfer_plan,
+    )
+    from chitu.distributed.pd_disaggregation.kv_transfer.task_info import TaskInfo
+    from chitu.kv_cache.builders import build_cache_managers
+    from chitu.kv_cache.providers import register_all_providers
+
+    register_all_providers()
+    config_dir = Path(chitu.__file__).resolve().parent / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        args = compose(
+            config_name="serve_config",
+            overrides=[
+                "models=DeepSeek-V4.1-Flash-1214",
+                "infer.op_impl=cpu",
+                "infer.cache_type=paged",
+                "infer.attn_type=flash_mla",
+                f"infer.mtp_size={width}",
+                f"infer.dp_size={dp_size}",
+                f"infer.ep_size={dp_size}",
+                f"infer.max_batch_size={2*dp_size}",
+                "infer.max_seq_len=1536",
+                "infer.num_blocks=12",
+                "infer.prefill_chunk_size=512",
+            ],
+        )
+    monkeypatch.setattr("chitu.global_vars._GLOBAL_ARGS", args)
+    monkeypatch.setattr("chitu.global_vars.get_multi_inst_ids_by_role", lambda _: [1])
+    monkeypatch.setattr("chitu.global_vars.get_multi_inst_config", lambda _: args)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        "chitu.distributed.parallel_state.get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, group_size=1),
+    )
+
+    def build(role, stage=None):
+        args.multi_inst.role = role
+        args.infer.pp_size = 1 if stage is None else 2
+        monkeypatch.setattr(
+            "chitu.kv_cache.utils.get_pp_group",
+            lambda: SimpleNamespace(rank_in_group=stage),
+        )
+        bundle = build_cache_managers(args, FlashMLABackend)
+        monkeypatch.setattr(Backend, "cache_dict", bundle.cache_dict)
+        main = bundle.cache_dict["main"]
+        if stage != 1:
+            main.register_slot_state(
+                "engram_history", 0, torch.zeros(2, width, 3, dtype=torch.long)
+            )
+        if width > 1 and stage != 0:
+            for i in range(args.models.dspark_n_layers):
+                layer = args.models.n_layers + i
+                main.register_slot_state(
+                    f"dspark.{layer}",
+                    layer,
+                    torch.zeros(
+                        2,
+                        args.models.window_size + width,
+                        args.models.head_dim,
+                        dtype=torch.bfloat16,
+                    ),
+                )
+        return bundle, collect_rank_cache_infos(role)
+
+    sender, local = build("prefill")
+    for cache in sender.cache_dict.values():
+        cache.block_table["r"] = list(range(cache.max_blocks_per_req))
+        cache.tid_to_cached_len["r"] = prefix_len
+        for _, tensor, layers in cache.iter_transfer_tensors():
+            for i, layer in enumerate(tensor):
+                for page in range(layer.size(0)):
+                    layer[page].fill_(layers.to_global(i) + page + 1)
+    send = object.__new__(KVManagerPrefill).get_send_buffers("r", None)
+    receiver, remote = build("decode", decode_stage)
+    info = TaskInfo(
+        req_id="r",
+        prefix_len=prefix_len,
+        cache_manager_new_block_ids={
+            "main": [1],
+            "compressed_1": [5, 4, 3, 2, 1, 0],
+            "compressed_2": [3, 2, 1],
+        },
+    )
+    decoder = object.__new__(KVManagerDecode)
+    decoder._task_infos = {"r": info}
+    recv = decoder.get_recv_buffers("r")
+    static = build_static_transfer_plan(
+        local, InstanceCacheInfos({"decode": remote.caches})
+    )
+    plan = create_transfer_plan(StaticTransferPlan(static), send, {"decode": recv})
+    assert plan.total_bytes_per_session() == {"decode": info.recv_bytes}
+    plan.execute_send(_MemTransferEngine())
+
+    assert local.caches["sliding_window.0"].layer_ids == [0, 1]
+    assert local.caches["pending_kv_state.2"].layer_ids == [2, 8, 14]
+    assert set(local.caches) >= {
+        "engram_history",
+        "sliding_window.0",
+        "sliding_window.1",
+        "sliding_window.2",
+        "compressed.1",
+        "compressed.2",
+        "indexer_compressed.1",
+        "indexer_compressed.2",
+        "pending_score_state.2",
+    }
+    assert ("engram_history" in remote.caches) == (decode_stage != 1)
+    assert "pending_kv_state.1" not in remote.caches
+    assert "mtp" not in receiver.cache_dict
+    assert "mtp" not in receiver.cache_managers[0]
+    assert sum(name.startswith("dspark.") for name in remote.caches) == (
+        args.models.dspark_n_layers if width > 1 and decode_stage != 0 else 0
+    )
+    for name, cache in receiver.cache_dict.items():
+        manager = receiver.cache_managers[dp_size - 1][cache.manager_name]
+        count = manager.num_token_mapped_blocks_for_seq_len(prefix_len)
+        blocks = info.cache_manager_new_block_ids[cache.manager_name][:count]
+        assert info.cache_transfer_block_ids[name] == blocks
+        for key, tensor, layers in cache.iter_transfer_tensors():
+            expected = torch.zeros_like(tensor)
+            for i, layer in enumerate(expected):
+                for page, block in enumerate(blocks):
+                    layer[block] = layers.to_global(i) + page + 1
+            torch.testing.assert_close(tensor, expected, msg=key)

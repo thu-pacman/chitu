@@ -31,6 +31,7 @@ from chitu.device_type import is_ascend_910b
 from chitu.global_vars import get_global_args
 
 from chitu.optdep import torch_npu
+from chitu.scale_format import ActScaleFormat
 
 
 class MoENpuDistributeTokenDispatcher(MoETokenDispatcher):
@@ -70,6 +71,7 @@ class MoENpuDistributeTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -84,6 +86,7 @@ class MoENpuDistributeTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[ConcatPermutedBatchedRoutedActivationMinimal, Optional[torch.Tensor]]:
         hidden_states = x.activation

@@ -30,6 +30,7 @@ from chitu.ops.quant import a8_per_token_act_quant
 from chitu.moe.token_dispatchers.buffercontroller import DeepEPBuffer
 
 from chitu.optdep import deep_ep
+from chitu.scale_format import ActScaleFormat
 
 logger = getLogger(__name__)
 
@@ -88,6 +89,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError(
@@ -102,6 +104,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         dispatch_use_fp8 = False
@@ -124,10 +127,18 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         if dispatch_use_fp8:
             from chitu.ops.quant.blockfp8 import blockfp8_act_quant
 
+            # DeepEP's normal dispatch carries int32 scales as opaque 4-byte
+            # elements and honors arbitrary 2-D strides, so the packed layout
+            # goes on the wire as-is (4x less scale bandwidth than FP32). The
+            # received scales come back row-major; the expert-block scatter
+            # re-rows them into the MN-major layout DeepGEMM consumes.
             hidden_states_fp8, scale = blockfp8_act_quant(
                 x.activation,
                 scale_block_size=BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
                 round_scale_to_pow2=round_scale_to_pow2,
+                packed_ue8m0=(
+                    may_fuse_quant_scale_format is ActScaleFormat.PACKED_UE8M0
+                ),
             )
             return self.enter_moe(
                 IndexedBatchedRoutedActivationWithScale(
@@ -141,6 +152,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
                 may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+                may_fuse_quant_scale_format=may_fuse_quant_scale_format,
                 layer_id=layer_id,
             )
 
@@ -273,6 +285,7 @@ class MoENormalTokenDispatcher(MoETokenDispatcher):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         IndexedBatchedRoutedActivationWithScaleAndPaddedPerExpertCnt,

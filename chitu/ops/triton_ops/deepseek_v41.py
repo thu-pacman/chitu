@@ -51,6 +51,44 @@ def quantize_activation_(x: torch.Tensor, *, fp4: bool, group_size: int = 32):
 
 
 @triton.jit
+def _engram_lookup(ids, weight, scale, out, start, rows, stride, DIM: tl.constexpr):
+    # A layer's hashes are a strided [token, head] view. The table exceeds 4 GiB.
+    token, head = tl.program_id(0), tl.program_id(1)
+    row = token * tl.num_programs(1) + head
+    idx = tl.load(ids + token * stride + head).to(tl.int64) - start
+    owned = (idx >= 0) & (idx < rows)
+    col = tl.arange(0, DIM)
+    w = tl.load(weight + idx * DIM + col, owned, 0.0)
+    # Load each scale once. Indexing by col // 32 can repeat PCIe reads.
+    groups = tl.arange(0, DIM // 32)
+    e = tl.load(scale + idx * (DIM // 32) + groups, owned, 127)
+    values = tl.reshape(w.to(tl.float32), (DIM // 32, 32))
+    # E8M0 byte 0 represents 2**-127, which tl.exp2 flushes to zero.
+    bits = tl.maximum(e.to(tl.int32) << 23, 1 << 22)
+    values *= bits.to(tl.float32, bitcast=True)[:, None]
+    tl.store(out + row * DIM + col, tl.reshape(values, (DIM,)))
+
+
+def engram_lookup(ids, weight, scale, start, dtype):
+    """Gather only locally owned rows without copying hash IDs to the CPU."""
+    dim = weight.size(1)
+    out = ids.new_empty((*ids.shape, dim), dtype=dtype)
+    if ids.numel():
+        _engram_lookup[ids.shape](
+            ids,
+            weight,
+            scale,
+            out,
+            start,
+            weight.size(0),
+            ids.stride(0),
+            dim,
+            num_warps=1,  # pyrefly: ignore[unexpected-keyword]
+        )
+    return out
+
+
+@triton.jit
 def _engram_gate(
     x,
     kv,

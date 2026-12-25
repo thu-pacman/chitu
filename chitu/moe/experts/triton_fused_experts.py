@@ -24,6 +24,7 @@ from chitu.moe.batched_expert_result import (
 )
 from chitu.ops.activation import silu_and_mul
 from chitu.ops.quant import blockfp8_act_quant, a8_per_token_act_quant
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.device_type import has_accelerator
 from chitu.lazy import single_dispatch_lazy_tensor
 from chitu.testing import AutotuneGraphTimer, Autotuner
@@ -962,6 +963,15 @@ def fused_experts_fp8(
     if isinstance(hidden_states, ExpertBlockIndexedBatchedRoutedActivationWithScale):
         hidden_states_activation = hidden_states.activation
         a1_scale = hidden_states.activation_scale
+        a1_scale_format = classify_act_scale(a1_scale)
+        if a1_scale_format is not ActScaleFormat.FLOAT32:
+            raise TypeError(
+                f"The Triton fused-experts kernels read FP32 act scales only, "
+                f"but got {a1_scale_format}. A producer emitted packed UE8M0 "
+                f"scales for a chain that routes here - the dispatch-fused "
+                f"quantization and the experts implementation selection "
+                f"disagree."
+            )
     elif not weight_only:
         block_n, block_k = block_shape
         hidden_states_activation, a1_scale = blockfp8_act_quant(

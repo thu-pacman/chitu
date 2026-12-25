@@ -22,7 +22,8 @@ from chitu.moe.batched_expert_result import (
     PerExpertDenseBatchedExpertResult,
 )
 from chitu.ops.quant import blockfp8_act_quant, silu_and_mul_and_blockfp8_act_quant
-from chitu.ops.quant.blockfp8.matmul import blockfp8_gemm_wants_packed_ue8m0_scale
+from chitu.ops.quant.blockfp8.matmul import blockfp8_act_scale_format
+from chitu.scale_format import ActScaleFormat
 
 from chitu.ops import silu_and_mul
 from chitu.lazy import eval_lazy
@@ -85,6 +86,14 @@ def _(
                 else block_shape[1]
             ),
             round_scale_to_pow2=act_round_scale_to_pow2,
+            packed_ue8m0=(
+                blockfp8_act_scale_format(
+                    weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                    act_round_scale_to_pow2=act_round_scale_to_pow2,
+                    scale_block_shape=block_shape,
+                )
+                is ActScaleFormat.PACKED_UE8M0
+            ),
         )
         return deepgemm_masked_fused_expert(
             IndexedBatchedRoutedActivationWithScale(
@@ -267,9 +276,13 @@ def _(
         # layout; producing them here removes one `pack_fp32_into_ue8m0` kernel
         # per masked grouped GEMM. (DeepEP's `use_ue8m0=True` dispatch already
         # hands us that layout for `activation_scale_per_expert`.)
-        packed_ue8m0 = blockfp8_gemm_wants_packed_ue8m0_scale(
-            round_scale_to_pow2=weight_round_scale_to_pow2,
-            scale_block_shape=block_shape,
+        packed_ue8m0 = (
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=act_round_scale_to_pow2,
+                scale_block_shape=block_shape,
+            )
+            is ActScaleFormat.PACKED_UE8M0
         )
         if isinstance(
             hidden_states, PerExpertDenseBatchedRoutedActivationWithScaleMinimal

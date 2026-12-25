@@ -2,13 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Optional
+
 import torch
 
 from chitu.lazy import single_dispatch_lazy_tensor
 from chitu.native_layout import DeepGemmScale
-from chitu.device_type import is_enflame
+from chitu.device_type import is_enflame, is_nvidia
 from chitu.optdep import ensure_gcu_c_ops
 from chitu.global_vars import get_global_args
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.ops.utils import make_op_dispatcher
 from chitu.quant_kwargs import BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE
 
@@ -63,20 +66,39 @@ def _auto_blockfp8_gemm(
     raise NotImplementedError("No supported implementation found for blockfp8_gemm")
 
 
-def blockfp8_gemm_wants_packed_ue8m0_scale(
+def blockfp8_act_scale_format(
     *,
-    round_scale_to_pow2: bool = False,
-    scale_block_shape: list = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
-) -> bool:
-    """Mirror the SM100 DeepGEMM selection in `_auto_blockfp8_gemm`."""
-    return (
-        round_scale_to_pow2
+    weight_round_scale_to_pow2: bool,
+    act_round_scale_to_pow2: bool,
+    scale_block_shape: Optional[list[int]] = BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
+) -> ActScaleFormat:
+    """The storage format every consumer in this module's blockfp8 chain accepts.
+
+    Returns `ActScaleFormat.PACKED_UE8M0` iff the SM100 DeepGEMM selection's
+    conditions hold (the same conditions `_auto_blockfp8_gemm` and the MoE
+    experts selection guards check): SM100, power-of-two scales on both the
+    weight and the act side, 128x128 scale blocks, a BF16 default dtype, and
+    DeepGEMM present. Returns `ActScaleFormat.FLOAT32` otherwise - including
+    every chain that routes to the Triton kernels, which read FP32 scales
+    only, and `scale_block_shape is None` (no block-quantized weights).
+    Producers that must commit to a scale representation before the
+    consumer runs (the dispatch-fused quantization) call this once where both
+    sides' kwargs are known and publish the result.
+    """
+    if (
+        weight_round_scale_to_pow2
+        and act_round_scale_to_pow2
+        and scale_block_shape is not None
         and list(scale_block_shape) == list(BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE)
         and torch.get_default_dtype() == torch.bfloat16
         and bool(deep_gemm)
-        and torch.cuda.is_available()
+        # `is_nvidia()` first: on NPU/GCU the torch.cuda compat shims report
+        # `is_available() == True` but `get_device_capability() is None`.
+        and is_nvidia()
         and torch.cuda.get_device_capability()[0] == 10
-    )
+    ):
+        return ActScaleFormat.PACKED_UE8M0
+    return ActScaleFormat.FLOAT32
 
 
 @blockfp8_gemm.register("deep_gemm", available=bool(deep_gemm))
@@ -106,8 +128,10 @@ def blockfp8_gemm_deep_gemm(
     # `a_s` may either be FP32 block scales (DeepGEMM converts them into the
     # packed UE8M0 layout itself, one extra kernel per GEMM) or already be in
     # that layout as an INT32 tensor, which DeepGEMM passes straight through.
-    # See `blockfp8_gemm_wants_packed_ue8m0_scale`.
-    if isinstance(a_s, torch.Tensor) and a_s.dtype == torch.int32:
+    # See `blockfp8_act_scale_format`.
+    if isinstance(a_s, torch.Tensor) and (
+        classify_act_scale(a_s) is ActScaleFormat.PACKED_UE8M0
+    ):
         assert (
             torch.cuda.get_device_capability()[0] == 10
         ), "Packed UE8M0 activation scales are only supported by DeepGEMM on sm_10x"

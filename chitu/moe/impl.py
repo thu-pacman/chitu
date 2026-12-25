@@ -11,6 +11,7 @@ import torch
 from chitu.lazy import eval_lazy
 from chitu.task_type import TaskType
 from chitu.utils import ceil_div
+from chitu.scale_format import ActScaleFormat
 from chitu.moe.token_dispatchers import (
     MoETokenDispatcher,
     MoEAllGatherTokenDispatcher,
@@ -343,6 +344,7 @@ class MoEImplBase:
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         raise NotImplementedError()
@@ -354,6 +356,7 @@ class MoEImplBase:
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -610,6 +613,7 @@ class MoEImplEP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         return self._get_current_token_dispatcher().enter_moe(
@@ -617,6 +621,7 @@ class MoEImplEP(MoEImplBase):
             topk_weights,
             may_fuse_quant=may_fuse_quant,
             may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+            may_fuse_quant_scale_format=may_fuse_quant_scale_format,
             layer_id=layer_id,
         )
 
@@ -628,6 +633,7 @@ class MoEImplEP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -637,6 +643,7 @@ class MoEImplEP(MoEImplBase):
             topk_weights,
             may_fuse_quant=may_fuse_quant,
             may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+            may_fuse_quant_scale_format=may_fuse_quant_scale_format,
             layer_id=layer_id,
         )
 
@@ -804,6 +811,7 @@ class MoEImplNoEP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         dispatcher = self._get_active_no_ep_dispatcher()
@@ -813,6 +821,7 @@ class MoEImplNoEP(MoEImplBase):
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
                 may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+                may_fuse_quant_scale_format=may_fuse_quant_scale_format,
                 layer_id=layer_id,
             )
         return x, topk_weights
@@ -825,6 +834,7 @@ class MoEImplNoEP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -836,6 +846,7 @@ class MoEImplNoEP(MoEImplBase):
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
                 may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+                may_fuse_quant_scale_format=may_fuse_quant_scale_format,
                 layer_id=layer_id,
             )
         return x, topk_weights, None
@@ -1012,6 +1023,7 @@ class MoEImplDPETP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[BatchedRoutedActivation, Optional[torch.Tensor]]:
         dispatcher = self._get_active_dp_etp_dispatcher()
@@ -1021,6 +1033,7 @@ class MoEImplDPETP(MoEImplBase):
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
                 may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+                may_fuse_quant_scale_format=may_fuse_quant_scale_format,
                 layer_id=layer_id,
             )
         return x, topk_weights
@@ -1033,6 +1046,7 @@ class MoEImplDPETP(MoEImplBase):
         *,
         may_fuse_quant: Optional[str] = None,
         may_fuse_quant_act_kwargs: dict = {},
+        may_fuse_quant_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32,
         layer_id: Optional[int] = None,
     ) -> tuple[
         BatchedRoutedActivation, Optional[torch.Tensor], Optional[torch.cuda.Stream]
@@ -1044,6 +1058,7 @@ class MoEImplDPETP(MoEImplBase):
                 topk_weights,
                 may_fuse_quant=may_fuse_quant,
                 may_fuse_quant_act_kwargs=may_fuse_quant_act_kwargs,
+                may_fuse_quant_scale_format=may_fuse_quant_scale_format,
                 layer_id=layer_id,
             )
         return x, topk_weights, None

@@ -27,8 +27,9 @@ from chitu.ops.quant import (
     weight_only_blockfp8_gemm_marlin,
 )
 from chitu.ops.utils import make_op_dispatcher
-from chitu.ops.quant.blockfp8.matmul import blockfp8_gemm_wants_packed_ue8m0_scale
-from chitu.device_type import get_device_name, is_muxi, is_nvidia
+from chitu.device_type import get_device_name, is_blackwell, is_muxi, is_nvidia
+from chitu.ops.quant.blockfp8.matmul import blockfp8_act_scale_format
+from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.utils import fp8_hw_instructions_allowed
 from chitu.quant_kwargs import (
     BLOCKFP8_DEFAULT_SCALE_BLOCK_SHAPE,
@@ -175,11 +176,13 @@ def linear_blockfp8(
         # On SM100 the GEMM below goes to DeepGEMM, which wants the scales in
         # its packed UE8M0 layout. Emitting them from the quant kernel avoids
         # DeepGEMM's `transpose_and_pack_fp32_into_ue8m0` kernel per GEMM.
-        packed_ue8m0 = act_round_scale_to_pow2 and (
-            blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=weight_round_scale_to_pow2,
+        packed_ue8m0 = (
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=act_round_scale_to_pow2,
                 scale_block_shape=scale_block_shape,
             )
+            is ActScaleFormat.PACKED_UE8M0
         )
         x, x_scale = blockfp8_act_quant(
             x,
@@ -194,12 +197,12 @@ def linear_blockfp8(
     elif x.dtype == torch.float8_e4m3fn:
         assert x_scale is not None
         x = x.view(-1, x_shape[-1])
-        if x_scale.dtype == torch.int32:
+        if classify_act_scale(x_scale) is ActScaleFormat.PACKED_UE8M0:
             # Already in DeepGEMM's packed UE8M0 sfa layout (Step 2c: the
             # producing RMSNorm emitted it). It is MN-major and TMA padded,
             # so it is deliberately not contiguous and must not be reshaped;
             # it is already 2D `[rows, ceil(sf_k / 4)]`.
-            assert x_scale.dim() == 2 and x_scale.shape[0] == x.shape[0], (
+            assert x_scale.shape[0] == x.shape[0], (
                 f"packed UE8M0 activation scale shape {tuple(x_scale.shape)} does "
                 f"not match activation rows {x.shape[0]}"
             )
@@ -878,6 +881,11 @@ class Blockfp8MoeExpertsUnmerged(QuantizedMoeExpertsUnmerged):
         self.act_scale_block_size = _blockfp8_act_scale_block_size(
             self.act_kwargs, self.scale_block_shape
         )
+        self.act_scale_format = blockfp8_act_scale_format(
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+            scale_block_shape=self.scale_block_shape,
+        )
         scale_dtype = blockfp8_scale_dtype(
             self.weight_round_scale_to_pow2, self.scale_block_shape
         )
@@ -1091,6 +1099,11 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         self.act_scale_block_size = _blockfp8_act_scale_block_size(
             self.act_kwargs, self.scale_block_shape
         )
+        self.act_scale_format = blockfp8_act_scale_format(
+            weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+            act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+            scale_block_shape=self.scale_block_shape,
+        )
         scale_dtype = blockfp8_scale_dtype(
             self.weight_round_scale_to_pow2, self.scale_block_shape
         )
@@ -1147,10 +1160,7 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         super().init_native_layout()
         if (
             self.gate_up_proj_weight.dtype == torch.float8_e4m3fn
-            and blockfp8_gemm_wants_packed_ue8m0_scale(
-                round_scale_to_pow2=self.weight_round_scale_to_pow2,
-                scale_block_shape=self.scale_block_shape,
-            )
+            and self.act_scale_format is ActScaleFormat.PACKED_UE8M0
         ):
             # Store the layout consumed by both DeepGEMM and Triton as the
             # parameter itself, so expert migration updates captured GEMMs too.
@@ -1476,22 +1486,19 @@ class Blockfp8MoeExpertsMergedWeightOnly(Blockfp8MoeExpertsMerged):
         )
 
 
-# The absorbing einsum quantizes activations with FP32 scales only, so this
-# The einsum does not route the act rounding - it computes FP32 act scales
-# whatever the fallback step carries - so the guard rejects the UE8M0 act
-# variant and
-# requests for it fall back to the FP32 variant through the chain.
+# Block-FP8 absorb GEMM does not quantize activations: it converts the weights
+# to 16-bit and multiplies them with 16-bit activations. All implementations
+# therefore register under ("blockfp8", None). Priority selects the fastest
+# available path: Blackwell BF16 BMM > FP8 hardware weight conversion >
+# software weight decoding.
 @QuantizationRegistry.register_absorb_gemm(
     "blockfp8",
-    "blockfp8",
-    when=lambda weight_kwargs, act_kwargs: (
-        fp8_hw_instructions_allowed()
-        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
-        and act_kwargs.get("round_scale_to_pow2") is not True
-    ),
+    None,
+    when=lambda weight_kwargs, act_kwargs: fp8_hw_instructions_allowed(),
+    priority=1,
 )
 @resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
-class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
+class Blockfp8AbsorbGemmEinsum(QuantizedAbsorbGemmBase):
     # See `Blockfp8Linear.weight_storage_dtype`.
     @property
     def weight_storage_dtype(self) -> torch.dtype:
@@ -1520,8 +1527,18 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
         dtype = self.weight_storage_dtype
 
         scale_block_shape = self.weight_kwargs["scale_block_shape"]
-        out_blk, in_blk = scale_block_shape
         self.scale_block_shape = scale_block_shape
+        out_blk, in_blk = scale_block_shape
+        if out_features_per_head % out_blk != 0:
+            raise NotImplementedError(
+                f"out_features_per_head({out_features_per_head}) must be a "
+                f"multiple of scale_block_shape[0]({out_blk})"
+            )
+        if in_features_per_head % in_blk != 0:
+            raise NotImplementedError(
+                f"in_features_per_head({in_features_per_head}) must be a "
+                f"multiple of scale_block_shape[1]({in_blk})"
+            )
         self.act_scale_block_size = _blockfp8_act_scale_block_size(
             self.act_kwargs, scale_block_shape
         )
@@ -1535,20 +1552,6 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
             requires_grad=False,
         )
 
-        if out_features_per_head % out_blk != 0:
-            raise NotImplementedError(
-                f"This model does not support infer.mla_absorb=absorb-without-precomp because otherwise "
-                f"out_features_per_head({out_features_per_head}) of the absorbing group gemm will not be "
-                f"a multiple of scale block out_blk({out_blk}). Please use infer.mla_absorb=none or "
-                f"infer.mla_absorb=absorb instead."
-            )
-        if in_features_per_head % in_blk != 0:
-            raise NotImplementedError(
-                f"This model does not support infer.mla_absorb=absorb-without-precomp because otherwise "
-                f"in_features_per_head({in_features_per_head}) of the absorbing group gemm will not be "
-                f"a multiple of scale block in_blk({in_blk}). Please use infer.mla_absorb=none or "
-                f"infer.mla_absorb=absorb instead."
-            )
         scale_rows, scale_cols = blockfp8_scale_shape(
             out_features_per_head,
             in_features_per_head,
@@ -1566,7 +1569,20 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
         self.group_n = group_n
         self.group_k = group_k
 
-    def forward(self, x: torch.Tensor, contiguous_output: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        contiguous_output: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # `out` is part of the shared absorb-GEMM contract. The block-FP8 einsum
+        # kernel allocates its own output; this class does not advertise
+        # `supports_strided_out`, so callers must not pass one here.
+        assert out is None, (
+            f"{type(self).__name__} does not support out=; "
+            "callers must check supports_strided_out() first"
+        )
         if x.dim() == 3:
             seq, n_head, n_hidden = x.shape
             bs = None
@@ -1593,16 +1609,155 @@ class Blockfp8AbsorbGemm(QuantizedAbsorbGemmBase):
         )
 
 
-# The no-activation-quantization selection of the blockfp8 chain: bf16 activations
-# computed against software-decoded FP8 weights. The chain walk prefers the
-# FP8-compute selections whenever their kernels are available, so this class
-# serves the requests that fall through to the no-activation-quantization
-# selection - including rules that explicitly request it on FP8-capable
-# platforms.
 @QuantizationRegistry.register_absorb_gemm(
-    "blockfp8", None, when=lambda weight_kwargs, act_kwargs: True
+    "blockfp8",
+    None,
+    when=lambda weight_kwargs, act_kwargs: (
+        is_blackwell() and fp8_hw_instructions_allowed()
+    ),
+    priority=2,
 )
-class Blockfp8AbsorbGemmWeightOnly(Blockfp8AbsorbGemm):
+@resolve_quant_defaults(WEIGHT_KWARGS["blockfp8"], _BLOCKFP8_ACT_KWARGS_DEFAULTS)
+class Blockfp8AbsorbGemmBmm(QuantizedAbsorbGemmBase):
+    """Block-FP8 absorb GEMM with a BF16 batched-GEMM fast path.
+
+    The checkpoint stores block-FP8 weight and scale. `Model.preprocess_state_dict`
+    dequantizes them into the module's BF16 `weight` before loading, so the
+    module keeps only one BF16 weight. Forward uses cuBLAS `torch.bmm`.
+    """
+
+    def __init__(
+        self,
+        n_heads: int,
+        in_features_per_head: int,
+        out_features_per_head: int,
+        *,
+        weight_kwargs: Optional[Mapping[str, Any]] = None,
+        act_kwargs: Optional[Mapping[str, Any]] = None,
+    ):
+        super().__init__(
+            n_heads,
+            in_features_per_head,
+            out_features_per_head,
+            weight_kwargs=weight_kwargs,
+            act_kwargs=act_kwargs,
+        )
+        scale_block_shape = self.weight_kwargs["scale_block_shape"]
+        self.scale_block_shape = scale_block_shape
+        out_blk, in_blk = scale_block_shape
+        if out_features_per_head % out_blk != 0:
+            raise NotImplementedError(
+                f"out_features_per_head({out_features_per_head}) must be a "
+                f"multiple of scale_block_shape[0]({out_blk})"
+            )
+        if in_features_per_head % in_blk != 0:
+            raise NotImplementedError(
+                f"in_features_per_head({in_features_per_head}) must be a "
+                f"multiple of scale_block_shape[1]({in_blk})"
+            )
+        # On Blackwell, the block-FP8 Triton einsum reads each 64x64 scale
+        # block repeatedly and cannot saturate bandwidth; it measured 1.6x to
+        # 8x slower than `torch.bmm`. Keep only the dequantized weight because
+        # the BMM path does not need the original block-FP8 tensors.
+        self.weight = torch.nn.Parameter(
+            torch.empty(
+                n_heads,
+                out_features_per_head,
+                in_features_per_head,
+                dtype=torch.get_default_dtype(),
+            ),
+            requires_grad=False,
+        )
+
+    def try_convert_checkpoint_weight(
+        self,
+        state_dict: dict[str, Any],
+        name: str,
+        model_dtype: torch.dtype,
+    ) -> bool:
+        if not name.endswith("weight"):
+            return False
+        weight = state_dict[name]
+        if weight.element_size() != 1:
+            raise ValueError(
+                f"Block-FP8 absorb checkpoint weight {name!r} must use "
+                f"1-byte storage, got {weight.dtype}"
+            )
+        scale_name = name[: -len("weight")] + "scale"
+        if scale_name not in state_dict:
+            raise ValueError(
+                f"Block-FP8 absorb checkpoint is missing {scale_name!r} for {name!r}"
+            )
+        scale = state_dict.pop(scale_name)
+        impl = "auto" if weight.is_cuda else "torch_emulated"
+        state_dict[name] = blockfp8_weight_dequant(
+            weight,
+            scale,
+            scale_block_shape=self.scale_block_shape,
+            impl=impl,
+        ).to(model_dtype)
+        return True
+
+    def supports_strided_out(self) -> bool:
+        """`forward(x, *, out=...)` 是否能直接写入 `out`，不做额外拷贝。"""
+        return True
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        contiguous_output: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """计算 `einsum("shc,hdc->shd", x, weight)`。
+
+        给出 `out` 时，它必须是 `[s, h, d]` 且最后一维连续的 tensor。它可以是
+        更宽 buffer 的列切片；decode 路径用这种方式把 q_nope 直接写进 FlashMLA
+        的 `[rows, h, 576]` query buffer。
+
+        BMM 路径分配的默认输出是连续的；`contiguous_output` 仅为保持共享
+        absorb GEMM 接口而保留。
+        """
+        assert x.dtype == self.weight.dtype
+        assert x.device == self.weight.device
+        assert x.stride(-1) == 1
+
+        if x.dim() == 3:
+            seq, n_head, n_hidden = x.shape
+            bs = None
+        else:
+            bs, seq, n_head, n_hidden = x.shape
+            x = x.view(bs * seq, n_head, n_hidden)
+            if out is not None:
+                out = out.view(bs * seq, out.shape[-2], out.shape[-1])
+
+        if out is None:
+            out = x.new_empty((x.shape[0], n_head, self.out_features_per_head))
+        assert out.stride(-1) == 1
+        # A: [h, s, c]（x 的视图），B: [h, c, d]（权重的视图），
+        # C: [h, s, d]（`out` 的视图）。cuBLAS strided-batched 可以直接处理
+        # head 和 token 交错的 stride，不需要拷贝。
+        torch.bmm(
+            x.transpose(0, 1),
+            self.weight.transpose(1, 2),
+            out=out.transpose(0, 1),
+        )
+        y = out
+
+        if bs is not None:
+            y = y.view(bs, seq, y.shape[-2], y.shape[-1])
+        return y
+
+
+# Fallback that decodes FP8 weights in software. It registers with the lowest
+# priority so it serves only requests where no hardware path is available.
+@QuantizationRegistry.register_absorb_gemm(
+    "blockfp8",
+    None,
+    when=lambda weight_kwargs, act_kwargs: True,
+    priority=0,
+)
+class Blockfp8AbsorbGemmWeightOnlyEinsum(Blockfp8AbsorbGemmEinsum):
     """
     blockfp8 quantized AbsorbGemm with unquantized (weight-only) 16-bit
     activations.

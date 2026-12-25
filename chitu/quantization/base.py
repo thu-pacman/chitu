@@ -11,6 +11,7 @@ import torch
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.quant_kwargs import WEIGHT_KWARGS
 from chitu.ops import silu_and_mul
+from chitu.scale_format import ActScaleFormat
 from chitu.moe.batched_expert_result import (
     BatchedExpertResult,
     PerTokenBatchedExpertResult,
@@ -45,6 +46,21 @@ class QuantizedModuleBase(torch.nn.Module):
         super().__init__()
         self.weight_kwargs: dict[str, Any] = dict(weight_kwargs or {})
         self.act_kwargs: dict[str, Any] = dict(act_kwargs or {})
+
+    def try_convert_checkpoint_weight(
+        self,
+        state_dict: dict[str, Any],
+        name: str,
+        model_dtype: torch.dtype,
+    ) -> bool:
+        """Try to convert a checkpoint weight in place before loading.
+
+        Called when the checkpoint weight dtype differs from the model
+        parameter dtype. Return True if the module converted the weight.
+        Return False only when this module does not apply to the parameter;
+        invalid checkpoint formats must raise instead of returning False.
+        """
+        return False
 
 
 class QuantizedLinearBase(QuantizedModuleBase):
@@ -84,6 +100,29 @@ class QuantizedMoeExpertsBase(QuantizedModuleBase):
 
     Inherit from this class for quantization.
     """
+
+    # The act-quantization contract the token dispatchers may fuse into
+    # communication, resolved at construction. `act_type` and
+    # `act_quant_kwargs` describe the act quantization's semantics; the
+    # registry wrapper records them per instance. `act_scale_format` is the
+    # storage format the module's consumers prefer for the act scales, for
+    # producers that must commit to a representation before the consumer runs
+    # (the dispatch-fused quantization): an implementation detail derived from
+    # the semantics plus platform facts, never configured. Act schemes with a
+    # packed storage variant (blockfp8 on SM100) override `act_scale_format`
+    # in `__init__` once their kwargs are resolved.
+    act_type: str | None = None
+    act_scale_format: ActScaleFormat = ActScaleFormat.FLOAT32
+
+    @property
+    def act_quant_kwargs(self) -> dict[str, Any]:
+        """Semantic parameters of this module's act quantization.
+
+        The dispatch fusion quantizes activations with exactly these
+        parameters before communicating them. Empty for act schemes without
+        dispatch-fusable parameters.
+        """
+        return {}
 
     def __init__(
         self,
@@ -562,6 +601,16 @@ class QuantizedAbsorbGemmBase(QuantizedModuleBase):
         self.n_heads = n_heads
         self.in_features_per_head = in_features_per_head
         self.out_features_per_head = out_features_per_head
+
+    def supports_strided_out(self) -> bool:
+        """Whether `forward(x, *, out=...)` writes into `out` without a copy.
+
+        The MLA decode path passes a column slice of a wider, pre-allocated q
+        buffer as `out`. Classes whose kernel cannot write into an arbitrary
+        strided destination return False; callers then let the class allocate
+        its own output.
+        """
+        return False
 
     def __repr__(self):
         inheritance_order = []

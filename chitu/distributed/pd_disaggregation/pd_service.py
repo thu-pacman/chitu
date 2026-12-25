@@ -24,7 +24,9 @@ import zmq.asyncio
 import chitu.serve.event_loop as event_loop_module
 
 from chitu.backend import Backend, BackendState
+from chitu.kv_cache import DeepSeekV4PagedKVCache
 from chitu.kv_cache.manager_names import MAIN_CACHE_NAME, SUPPORTED_CACHE_NAMES
+from chitu.models.registry import ModelType
 from chitu.distributed.parallel_state import (
     get_pcp_group,
     get_dp_group,
@@ -223,12 +225,17 @@ class PDSchedulerService:
         # Initialize ZMQ sockets on TP main rank only
         await self._init_sockets()
 
-        # Set cache for KVManager so that PD path can access KV buffers
         if self.scheduler is not None:
-            for keys in Backend.cache_dict:
-                if keys not in SUPPORTED_CACHE_NAMES:
+            for name, cache in Backend.cache_dict.items():
+                if name in SUPPORTED_CACHE_NAMES:
+                    continue
+                # V4.1 names its sliding and compressed streams by ratio.
+                if not (
+                    isinstance(cache, DeepSeekV4PagedKVCache)
+                    and self.args.models.type == ModelType.DEEPSEEK_V41
+                ):
                     raise NotImplementedError(
-                        f"cache {keys} is not supported for PD-disaggregation"
+                        f"cache {name} is not supported for PD-disaggregation"
                     )
 
         # Initialize DP token manager for streaming tokens back to Router.
