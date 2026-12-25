@@ -132,69 +132,49 @@ class InstanceCacheInfos:
 
 def collect_rank_cache_infos(session_id: str) -> RankCacheInfos:
     """Build :class:`RankCacheInfos` from all local KV cache tensors."""
-    import torch
     from chitu.backend import Backend
-    from chitu.global_vars import get_global_args
     from chitu.distributed.parallel_state import get_tp_group, get_pcp_group
     from chitu.kv_cache.kv_cache import PagedKVCache
 
     per_rank = RankCacheInfos(session_id=session_id)
+    args = get_global_args()
+    assert args is not None
+    if args.infer.pcp_size > 1:
+        assert get_tp_group().group_size == 1, "CP+TP not implemented"
+        group = get_pcp_group()
+    else:
+        group = get_tp_group()
+    rank, gsize = int(group.rank_in_group), int(group.group_size)
 
     for cache in Backend.cache_dict.values():
         if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
             continue
-        for tensor_name, tensor in cache.paged_kv_cache.items():
+        if cache.dcp_size > 1:
+            # Decode CP reuses the TP group.
+            assert cache.dcp_rank == rank and cache.dcp_size == gsize
+
+        # A replicated cache has a single shard shared by the whole group.
+        shards = cache.split_size or 1
+        assert gsize % shards == 0
+        replica_size = gsize // shards
+        shard, replica_id = divmod(rank, replica_size)
+        for name, tensor, layers in cache.iter_transfer_tensors():
+            if name in per_rank.caches:
+                raise ValueError(f"Duplicate KV transfer tensor name {name!r}")
             elem_size = tensor.element_size()
-            split_size = cache.split_size
             split_len = int(tensor.shape[3])
-
-            if get_global_args().infer.pcp_size > 1:
-                assert get_tp_group().group_size == 1, "CP+TP not implemented"
-                group = get_pcp_group()
-            else:
-                group = get_tp_group()
-            rank, gsize = int(group.rank_in_group), int(group.group_size)
-
-            if cache.dcp_size > 1:
-                # Decode CP currently reuse TP group
-                assert cache.dcp_rank == rank  # Decode-CP owner编号
-                assert cache.dcp_size == gsize
-
-            if split_size == 0:
-                ci = CacheInfo(
-                    split_len=split_len,
-                    split_id=0,
-                    split_size=0,
-                    replica_id=rank,
-                    replica_size=gsize,
-                    base_ptr=tensor.data_ptr(),
-                    layer_ids=[
-                        cache.layer_id_map.to_global(l) for l in range(cache.num_layers)
-                    ],
-                    layer_stride=int(tensor.stride(0)) * elem_size,
-                    block_stride=int(tensor.stride(1)) * elem_size,
-                    block_tokens=cache.block_size,
-                )
-            else:
-                assert gsize % split_size == 0
-                replica_size = gsize // split_size
-                split_id = (rank // replica_size) * split_len
-                replica_id = rank % replica_size
-                ci = CacheInfo(
-                    split_len=split_len,
-                    split_id=split_id,
-                    split_size=split_size,
-                    replica_id=replica_id,
-                    replica_size=replica_size,
-                    base_ptr=tensor.data_ptr(),
-                    layer_ids=[
-                        cache.layer_id_map.to_global(l) for l in range(cache.num_layers)
-                    ],
-                    layer_stride=int(tensor.stride(0)) * elem_size,
-                    block_stride=int(tensor.stride(1)) * elem_size,
-                    block_tokens=cache.block_size,
-                )
-            per_rank.caches[tensor_name] = ci
+            per_rank.caches[name] = CacheInfo(
+                split_len=split_len,
+                split_id=shard * split_len,
+                split_size=cache.split_size,
+                replica_id=replica_id,
+                replica_size=replica_size,
+                base_ptr=tensor.data_ptr(),
+                layer_ids=[layers.to_global(i) for i in range(len(layers))],
+                layer_stride=tensor.stride(0) * elem_size,
+                block_stride=tensor.stride(1) * elem_size,
+                block_tokens=cache.block_size,
+            )
     return per_rank
 
 

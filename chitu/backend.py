@@ -729,7 +729,9 @@ class Backend:
             device = torch.cuda.current_device()
             for mod in module.modules():
                 for name, param in list(mod._parameters.items()):
-                    if param is None:
+                    if param is None or (
+                        isinstance(param, CPUParameter) and param.is_pinned()
+                    ):
                         continue
 
                     if NpuFractalZnTensor.check_tensor(param):
@@ -761,9 +763,11 @@ class Backend:
                         new_param.native_layout = param.native_layout
                     mod._parameters[name] = new_param
         else:
-            state_dict = {}
+            state_dict: dict[str, torch.Tensor] = {}
             for name, param in module.named_parameters():
-                if isinstance(param, TensorWithNativeLayout):
+                if isinstance(param, CPUParameter) and param.is_pinned():
+                    state_dict[name] = param
+                elif isinstance(param, TensorWithNativeLayout):
                     t = param.native_layout
                     state_dict[name] = torch.empty(
                         t.state_dict_shape, dtype=t.state_dict_dtype

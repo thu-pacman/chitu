@@ -34,6 +34,14 @@ class KVCacheManagerBase:
     block metadata that the executor later consumes in ``prepare_cache_*``.
     """
 
+    defer_batch_publish = False
+    _deferred_prefix_publish: dict[str, int]
+
+    def publish_deferred_prefix(self, task: "Task") -> None:
+        length = self._deferred_prefix_publish.pop(task.task_id, None)
+        if length is not None:
+            self.publish_prefix_cache_blocks(task, length)
+
     def publish_prefix_cache_blocks(self, *args, **kwargs) -> None:
         pass
 
@@ -118,11 +126,9 @@ class PagedKVCacheManager(KVCacheManagerBase):
         # Incremental evicted block hashes, consumed by scheduler stats reporter.
         self.evicted_blk_hashes: deque[str] = deque()
 
-        # PD分离Decode-Only: 记录KV传输+reorder尚未就绪的prefix block，
-        # 数据含义: {task_id: target_seq_len}。在该任务首个decode step
-        # (prepare_metadata_before_decode)发布，届时recv_kv_cache_and_insert
-        # (KV插入 + kv_recv_reorder)必然已完成。
-        self._deferred_prefix_publish: dict[str, int] = {}
+        # Delay visibility until the prefill batch is closed, or until
+        # the first decode step for pages arriving via PD transfer.
+        self._deferred_prefix_publish = {}
 
         # 请求的 KV 传输还在途时不能释放它的块：RDMA 还在读写这些内存，提前释放后
         # 下一个请求会覆盖它们。所以第一次尝试释放时记下时刻，延后期内先不释放
@@ -199,6 +205,12 @@ class PagedKVCacheManager(KVCacheManagerBase):
             task
         )
 
+    def _prefill_blocks(self, task: "Task", cached_len: int) -> int:
+        # A private ring cannot inherit pages when another manager hits.
+        if not self.enable_prefix_caching:
+            return self._num_owned_token_mapped_blocks(task)
+        return self.num_token_mapped_blocks_for_seq_len(cached_len)
+
     def num_blocks_to_reserve(
         self, task: "Task", *, cached_len: int, target_len: int
     ) -> int:
@@ -211,9 +223,9 @@ class PagedKVCacheManager(KVCacheManagerBase):
           也要算进来，这些块同时被 ``num_cached_idle_blocks`` 从可用容量里扣掉）。
           否则固定部分会在相减时抵消，请求还没拿到它的固定块就被判定为容量充足。
         """
-        accounted = self._num_owned_fixed_blocks(
-            task
-        ) + self.num_token_mapped_blocks_for_seq_len(cached_len)
+        accounted = self._num_owned_fixed_blocks(task) + self._prefill_blocks(
+            task, cached_len
+        )
         return self.num_blocks_for_seq_len(target_len) - accounted
 
     def _make_task_identities(
@@ -427,9 +439,7 @@ class PagedKVCacheManager(KVCacheManagerBase):
             New cache indices allocated or reactivated for this step.
         """
         new_cache_ids: list[int] = []
-        task_num_cached_blocks = self.num_token_mapped_blocks_for_seq_len(
-            task.consumed_req_tokens
-        )
+        task_num_cached_blocks = self._prefill_blocks(task, task.consumed_req_tokens)
         target_seq_len = task.alloc_seq_len
         num_target_blocks = self.num_token_mapped_blocks_for_seq_len(target_seq_len)
         num_identity_blocks = max(task_num_cached_blocks, num_target_blocks)
@@ -485,13 +495,9 @@ class PagedKVCacheManager(KVCacheManagerBase):
             owned_ids.add(cache_idx)
             token_blocks.append(block)
 
-        if eager_prefix_cache_insert:
-            # 非PD-Decode-Only节点调用prepare_metadata_before_prefill后立刻进入 prefill 前向，可视为cache就绪可复用
+        if eager_prefix_cache_insert and not self.defer_batch_publish:
             self.publish_prefix_cache_blocks(task, target_seq_len)
         else:
-            # PD分离Decode-Only节点：此时KV cache还未从prefill传输并reorder就绪，
-            # 不能视为可复用的cache blocks。推迟到该任务首个decode step
-            # (prepare_metadata_before_decode)再发布。
             self._deferred_prefix_publish[task.task_id] = min(
                 target_seq_len, task.prefix_tokens_len
             )
@@ -508,9 +514,7 @@ class PagedKVCacheManager(KVCacheManagerBase):
         # (在同一step稍后的before_decode_step->recv_kv_cache_and_insert中执行)
         # 即将在本step完成，且其它请求最早只能在下一个step的调度阶段
         # (_do_pd_scheduler)观察到这些block，故在此发布prefix block可复用是安全的。
-        deferred_seq_len = self._deferred_prefix_publish.pop(task.task_id, None)
-        if deferred_seq_len is not None:
-            self.publish_prefix_cache_blocks(task, deferred_seq_len)
+        self.publish_deferred_prefix(task)
 
         new_cache_ids: list[int] = []
 
@@ -605,6 +609,9 @@ class PagedKVCacheManager(KVCacheManagerBase):
         ), f"{task_id} postponed for {now - started_at:.3f}s, defer={defer_s}s"
         return True
 
+    def _publishable_seq_len(self, task: "Task") -> int:
+        return task.cached_seq_len
+
     def finalize_metadata_all_decode(self, task: "Task") -> bool:
         """释放 `task` 的 KV 块和 prefix 元数据。
 
@@ -630,7 +637,7 @@ class PagedKVCacheManager(KVCacheManagerBase):
         publishable_blocks = (
             min(
                 len(identities),
-                task.cached_seq_len // (self.block_size * self.dcp_size),
+                self._publishable_seq_len(task) // (self.block_size * self.dcp_size),
             )
             if task.task_id not in self._deferred_prefix_publish
             else 0

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import zmq
 
-from chitu.utils import DaemonThreadPoolExecutor, ceil_div
+from chitu.utils import DaemonThreadPoolExecutor
 from chitu.backend import Backend
 from chitu.kv_cache.kv_cache import PagedKVCache, SingletonPagedKVCache
 from chitu.global_vars import get_global_args
@@ -248,7 +248,7 @@ class KVManagerPrefill(KVManagerBase):
                     f"MTP slot (mtp_size={cache.mtp_size}). "
                 )
                 ids = np.array(block_indices, dtype=np.int32)
-                for key in cache.paged_kv_cache:
+                for key, _, _ in cache.iter_transfer_tensors():
                     send_buffers.cache_block_ids[key] = ids
                 continue
             block_indices = cache.block_table.get(req_id)
@@ -267,7 +267,7 @@ class KVManagerPrefill(KVManagerBase):
                     cache.manager_name,
                 )
                 continue
-            need = ceil_div(cached_len, cache.block_size)
+            need = cache.num_sequence_pages(cached_len)
             page_end = slice(None, need).indices(len(block_indices))[1]
             skip = 0
             if info is not None:
@@ -280,7 +280,7 @@ class KVManagerPrefill(KVManagerBase):
                 )
             ids = np.array(block_indices[skip:page_end], dtype=np.int32)
             sequence_page_indices = np.arange(skip, page_end, dtype=np.int32)
-            for key in cache.paged_kv_cache:
+            for key, _, _ in cache.iter_transfer_tensors():
                 send_buffers.cache_block_ids[key] = ids
                 send_buffers.sequence_page_indices[key] = sequence_page_indices
         return send_buffers

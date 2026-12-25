@@ -997,6 +997,12 @@ class Scheduler:
             sched_out_task_ids.append(task_id)
             self._prepare_prefill_metadata(task, num_cached_tokens)
 
+        # A recurrent checkpoint produced by this batch is first readable by
+        # the following batch. PD decode allocations use a separate path.
+        for manager in (self.cache_manager_dict or {}).values():
+            if getattr(manager, "defer_batch_publish", False):
+                for tid in sched_out_task_ids:
+                    manager.publish_deferred_prefix(TaskPool.pool[tid])
         return sched_out_task_ids
 
     def _evict_lowest_priority_inflight_prefill(

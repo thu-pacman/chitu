@@ -649,9 +649,14 @@ def _build_multimodal_cache(
     )
 
 
+def _uses_mtp_hidden_states(args) -> bool:
+    # DSpark seeds its draft windows directly from the target layers.
+    return args.infer.mtp_size > 1 and args.models.type != ModelType.DEEPSEEK_V41
+
+
 def _inject_mtp_cache(args, bundle: CacheBuildBundle) -> None:
     """Build MTP cache and add it to the bundle (last PP stage only)."""
-    if not (args.infer.mtp_size > 1):
+    if not _uses_mtp_hidden_states(args):
         return
 
     from chitu.distributed.parallel_state import get_pp_group
@@ -716,7 +721,7 @@ def _inject_singleton_manager(args, bundle: CacheBuildBundle) -> None:
                 cache.num_blocks, cache.checkpoint_interval, cache.manager_name
             ),
         )
-    if mtp_size > 1:
+    if _uses_mtp_hidden_states(args):
         add(
             MTP_CACHE_NAME,
             manager_kwargs(num_hot_req * mtp_size, None, MTP_CACHE_NAME),

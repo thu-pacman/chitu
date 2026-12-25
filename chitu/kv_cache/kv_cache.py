@@ -1235,6 +1235,17 @@ class PagedKVCache(KVCacheBase):
         """Return current allocated page indices for a request, empty if not found."""
         return self.block_table.get(req_id, [])
 
+    def iter_transfer_tensors(
+        self,
+    ) -> Iterable[tuple[str, torch.Tensor, GlobalLocalMap]]:
+        """Yield wire name, [layer, block, ...] storage and its global layer mapping."""
+        for name, tensor in self.paged_kv_cache.items():
+            yield name, tensor, self.layer_id_map
+
+    def num_sequence_pages(self, prefix_len: int) -> int:
+        """Sequence pages containing prompt data, before Decode CP sharding."""
+        return ceil_div(prefix_len, self.block_size)
+
     def insert_kv_cache_from_transfer(
         self, tid: str, page_indices: list[int], prefix_length: int
     ):
@@ -2295,12 +2306,38 @@ class DeepSeekV4DenseKVCache(DenseKVCache):
 class DeepSeekV4PagedKVCache(PagedKVCache):
     """Paged KV cache with block-backed DeepSeek-V4 compressor request state."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        *args,
+        compress_ratio: int = 1,
+        request_layer_id_map: Optional[GlobalLocalMap] = None,
+        **kwargs,
+    ):
+        self.compress_ratio = compress_ratio
         self.request_shape_dict = kwargs.pop("request_shape_dict", {})
         self.request_dtype_dict = kwargs.pop("request_dtype_dict", {})
         super().__init__(*args, **kwargs)
+        self.request_layer_id_map = (
+            self.layer_id_map if request_layer_id_map is None else request_layer_id_map
+        )
         self.request_buffer: dict[str, torch.Tensor] = {}
         self._allocate_request_buffer()
+
+    @override
+    def num_sequence_pages(self, prefix_len: int) -> int:
+        # Only completed compression groups have a KV row.
+        return super().num_sequence_pages(prefix_len // self.compress_ratio)
+
+    @override
+    def iter_transfer_tensors(self):
+        # The same tensor names occur at several ratios, even on one PP rank.
+        for tensors, layers in (
+            (self.paged_kv_cache, self.layer_id_map),
+            (self.request_buffer, self.request_layer_id_map),
+        ):
+            if len(layers):
+                for name, tensor in tensors.items():
+                    yield f"{name}.{self.compress_ratio}", tensor, layers
 
     def _allocate_request_buffer(self):
         self.request_buffer.clear()
@@ -2310,7 +2347,7 @@ class DeepSeekV4PagedKVCache(PagedKVCache):
             # sliding-window KV page. The first block of each request is the
             # anchor slot used by model_deepseek_v4.py.
             self.request_buffer[key] = torch.zeros(
-                (self.num_layers, self.num_blocks) + tuple(shape),
+                (len(self.request_layer_id_map), self.num_blocks) + tuple(shape),
                 dtype=dtype,
                 device=self.device,
             )
@@ -2366,7 +2403,7 @@ class DeepSeekV4PagedKVCache(PagedKVCache):
                 n_elem_per_block *= int(dim)
             dtype = self.request_dtype_dict.get(key, torch.get_default_dtype())
             elem_size = torch.empty((), dtype=dtype).element_size()
-            total += int(self.num_layers) * n_elem_per_block * elem_size
+            total += len(self.request_layer_id_map) * n_elem_per_block * elem_size
         return int(total)
 
     @override
@@ -2380,10 +2417,10 @@ class DeepSeekV4PagedKVCache(PagedKVCache):
     @override
     def get_accessor(self, layer_id: int, is_mtp: bool = False) -> PagedKVCacheAccessor:
         accessor = super().get_accessor(layer_id, is_mtp)
-        local_layer_id = self.layer_id_map.to_local(layer_id)
-        accessor.kv.update(
-            {key: cache[local_layer_id] for key, cache in self.request_buffer.items()}
-        )
+        if self.request_buffer and layer_id in self.request_layer_id_map:
+            local_layer_id = self.request_layer_id_map.to_local(layer_id)
+            for key, cache in self.request_buffer.items():
+                accessor.kv[key] = cache[local_layer_id]
         return accessor
 
     def get_deepseek_v4_cache_slots(self, seq_delta) -> list[int]:
@@ -2430,6 +2467,7 @@ class DeepSeekV4SlidingWindowPagedKVCache(DeepSeekV4PagedKVCache):
         block_size: Optional[int] = None,
         **kwargs,
     ):
+        self.slot_states: dict[str, tuple[torch.Tensor, GlobalLocalMap]] = {}
         self.window_size = int(window_size)
         if self.window_size <= 0:
             raise ValueError(f"window_size must be > 0, got {window_size}")
@@ -2463,6 +2501,26 @@ class DeepSeekV4SlidingWindowPagedKVCache(DeepSeekV4PagedKVCache):
         # has exactly one entry per request.
         self.allocatable_max_num_blocks = self.max_num_blocks
         self.fixed_num_blocks = True
+
+    def register_slot_state(
+        self, name: str, layer_id: int, state: torch.Tensor
+    ) -> None:
+        """Transfer model-owned state using the same page ids as the window."""
+        assert state.size(0) == self.num_blocks
+        self.slot_states[name] = (
+            state.unsqueeze(0),
+            GlobalLocalMap.from_list([layer_id]),
+        )
+
+    @override
+    def num_sequence_pages(self, prefix_len: int) -> int:
+        return int(prefix_len > 0)
+
+    @override
+    def iter_transfer_tensors(self):
+        yield from super().iter_transfer_tensors()
+        for name, (tensor, layers) in self.slot_states.items():
+            yield name, tensor, layers
 
     @override
     def prepare_mtp_cache_decode(self, tasks: "PackedTasksBase", draft_offset: int):

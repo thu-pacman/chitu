@@ -7,7 +7,6 @@ import time
 import traceback
 from logging import getLogger
 from typing import Optional, Callable
-import re
 from tqdm import tqdm
 import math
 
@@ -131,26 +130,6 @@ def init_cache_static():
         torch.cuda.reset_peak_memory_stats()
 
 
-def _deepseek_v4_compressed_ratio_from_manager_name(manager_name: str) -> Optional[int]:
-    """Extract the compression ratio from a DeepSeek-V4 KV cache manager name.
-
-    DeepSeek-V4 compressed cache manager names encode the compression ratio:
-        - "compressed_csa" -> 4x
-        - "compressed_hca" -> 128x
-        - "compressed_<ratio>" -> that ratio
-
-    Returns None if the manager does not represent a compressed cache.
-    """
-    if manager_name == "compressed_csa":
-        return 4
-    if manager_name == "compressed_hca":
-        return 128
-    match = re.fullmatch(r"compressed_(\d+)", str(manager_name))
-    if match:
-        return int(match.group(1))
-    return None
-
-
 def _deepseek_v4_compressed_blocks_for_seq_len(
     seq_len: int,
     *,
@@ -220,7 +199,7 @@ def _cache_consumes_direct_warmup_new_cache_ids(cache) -> bool:
     if not bool(getattr(cache, "has_token_block_table", False)):
         # SingletonPagedKVCache 没有 token -> block 的页表（block_table 属性会直接报错），
         # 但它同样按 new_cache_ids_list 里的 [in-place block | ckpt block] 分配页
-        return type(cache).__name__ == "SingletonPagedKVCache"
+        return is_singleton_kv_cache(cache)
 
     if not all(
         hasattr(cache, attr) for attr in ("block_size", "num_blocks", "manager_name")
@@ -235,11 +214,7 @@ def _cache_consumes_direct_warmup_new_cache_ids(cache) -> bool:
     return True
 
 
-def _direct_warmup_num_blocks_for_cache(
-    cache,
-    manager_name: str,
-    target_len: int,
-) -> int:
+def _direct_warmup_num_blocks_for_cache(cache, target_len: int) -> int:
     target_len = int(target_len)
     if target_len <= 0:
         return 0
@@ -247,22 +222,14 @@ def _direct_warmup_num_blocks_for_cache(
     # SingletonPagedKVCache: mtp_size 个 in-place block；开了 linear 的 prefix
     # caching（checkpoint_interval 不为 None）时，target_len 这一路上每个 checkpoint
     # 都要一个 ckpt block（cache 的 block_size 固定是 1，不能按它算）
-    if type(cache).__name__ == "SingletonPagedKVCache":
+    if is_singleton_kv_cache(cache):
         checkpoint_interval = getattr(cache, "checkpoint_interval", None)
         if checkpoint_interval is None:
             return int(cache.mtp_size)
         return int(cache.mtp_size) + ceil_div(target_len, int(checkpoint_interval))
 
-    # DeepSeek-V4 sliding-window cache is scheduler-managed even though each
-    # request owns exactly one ring-buffer page.
-    if bool(getattr(cache, "fixed_num_blocks", False)):
-        return 1
-
-    ratio = _deepseek_v4_compressed_ratio_from_manager_name(manager_name)
-    storage_len = target_len // int(ratio) if ratio is not None else target_len
-    if storage_len <= 0:
-        return 0
-    return ceil_div(storage_len, kv_cache_block_layout(cache)[1])
+    # Warmup and PD must agree on the pages occupied by the same prefix.
+    return ceil_div(cache.num_sequence_pages(target_len), cache.dcp_size)
 
 
 def _build_direct_warmup_new_cache_ids_list(
@@ -304,9 +271,7 @@ def _build_direct_warmup_new_cache_ids_list(
             for req_idx, target_len in enumerate(target_lens):
                 blocks_per_req[req_idx] = max(
                     blocks_per_req[req_idx],
-                    _direct_warmup_num_blocks_for_cache(
-                        cache, manager_name, target_len
-                    ),
+                    _direct_warmup_num_blocks_for_cache(cache, target_len),
                 )
 
         total_blocks = sum(blocks_per_req)
@@ -382,9 +347,7 @@ def _solve_deepseek_v4_kv_targets_from_seq_len(
 
     for manager_name, info in group_infos.items():
         cap = int(info["cap"])
-        ratio = info.get("compress_ratio")
-        if ratio is None:
-            ratio = _deepseek_v4_compressed_ratio_from_manager_name(manager_name)
+        ratio = info["compress_ratio"]
         if ratio is not None:
             block_size = int(info["block_size"])
             one_req_blocks = _deepseek_v4_compressed_blocks_for_seq_len(
@@ -514,7 +477,15 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
                 sorted(block_counts),
             )
         cap = min(int(cache.get_allocatable_max_num_blocks()) for _, cache in caches)
-        block_sizes = {int(cache.block_size * cache.dcp_size) for _, cache in caches}
+        fixed = any(getattr(cache, "fixed_num_blocks", False) for _, cache in caches)
+        # A shared prefix manager covers the same input span at each ratio.
+        # Size it using the least compressed stream, including its partial page.
+        ratio = None if fixed else min(cache.compress_ratio for _, cache in caches)
+        block_sizes = {
+            int(cache.block_size * cache.dcp_size)
+            * (cache.compress_ratio // ratio if ratio else 1)
+            for _, cache in caches
+        }
         if len(block_sizes) != 1:
             logger.warning(
                 "DeepSeek-V4 manager group %s has mismatched block sizes: %s; "
@@ -538,12 +509,8 @@ def _auto_set_deepseek_v4_num_blocks_after_warmup(
             "bytes_per_block": bytes_per_block,
             "cap": int(cap),
             "block_size": max(block_sizes),
-            "compress_ratio": _deepseek_v4_compressed_ratio_from_manager_name(
-                manager_name
-            ),
-            "fixed_num_blocks": any(
-                bool(getattr(cache, "fixed_num_blocks", False)) for _, cache in caches
-            ),
+            "compress_ratio": ratio,
+            "fixed_num_blocks": fixed,
             "max_blocks_per_req": max(1, ceil_div(int(cap), int(num_hot_req))),
         }
 
@@ -697,7 +664,7 @@ def _auto_set_num_blocks_after_warmup(args):
         return
 
     if is_pd_decode_role and not full_warmup:
-        if args.models.type == ModelType.DEEPSEEK_V4:
+        if args.models.type in (ModelType.DEEPSEEK_V4, ModelType.DEEPSEEK_V41):
             current_targets = {}
             for name, cache in paged_caches.items():
                 manager_name = getattr(cache, "manager_name", name)

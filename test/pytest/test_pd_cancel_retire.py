@@ -63,12 +63,13 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import torch
 import zmq
 from omegaconf import OmegaConf
 
-import chitu.distributed.pd_disaggregation.kv_transfer.decode as decode_module
 import chitu.distributed.pd_disaggregation.kv_transfer.prefill as prefill_module
 from chitu.backend import Backend
+from chitu.kv_cache import GlobalLocalMap, PagedKVCache
 from chitu.distributed.pd_disaggregation.kv_transfer.base import (
     DisaggregationMode,
     KVManagerBase,
@@ -945,7 +946,7 @@ def test_deferred_kv_teardown_drops_the_id_when_the_broadcast_raises():
 # --------------------------------------------------------------------------
 
 
-class _FakePagedCache:
+class _FakePagedCache(PagedKVCache):
     """The slice of ``PagedKVCache`` that ``get_send_buffers`` reads."""
 
     def __init__(
@@ -956,12 +957,18 @@ class _FakePagedCache:
         cached_len: dict | None = None,
         block_size: int = 4,
         keys: tuple[str, ...] | None = None,
+        dcp_size: int = 1,
     ):
         self.manager_name = name
         self.block_table = dict(block_table or {})
         self.tid_to_cached_len = dict(cached_len or {})
         self.block_size = block_size
-        self.paged_kv_cache = {key: None for key in (keys or (name,))}
+        self.layer_id_map = GlobalLocalMap.from_range(0, 1)
+        self.paged_kv_cache = {
+            key: torch.empty(1, 1, block_size, 1, device="meta")
+            for key in (keys or (name,))
+        }
+        self.dcp_size = dcp_size
 
 
 class _FakeSingletonPagedCache(_FakePagedCache):
@@ -974,20 +981,40 @@ class _FakeSingletonPagedCache(_FakePagedCache):
         inplace_block_ids: dict | None = None,
         mtp_size: int = 1,
         keys: tuple[str, ...] | None = None,
+        dcp_size: int = 1,
     ):
-        super().__init__(name, keys=keys)
+        super().__init__(name, keys=keys, dcp_size=dcp_size)
         self.inplace_block_ids = dict(inplace_block_ids or {})
         self.mtp_size = mtp_size
 
 
 def _install_caches(monkeypatch, caches: dict) -> None:
-    # get_send_buffers dispatches on these two classes, so replacing the module
-    # globals is enough; the same trick keeps the test off GPU tensors.
-    monkeypatch.setattr(prefill_module, "PagedKVCache", _FakePagedCache)
     monkeypatch.setattr(
         prefill_module, "SingletonPagedKVCache", _FakeSingletonPagedCache
     )
     monkeypatch.setattr(Backend, "cache_dict", caches)
+
+
+@pytest.mark.parametrize(
+    "expected,reported", [(0, {}), (16, {"worker": 16}), (16, {}), (16, {"worker": 8})]
+)
+def test_decode_checks_local_transfer_completion(monkeypatch, expected, reported):
+    from chitu.distributed.pd_disaggregation.kv_transfer import decode as decode_module
+    from chitu.distributed.pd_disaggregation.kv_transfer.protocol import PrefillDone
+
+    kv = object.__new__(KVManagerDecode)
+    kv.is_ctrl_rank = False
+    kv.session_id = "worker"
+    info = _info("req", recv_bytes=expected)
+    kv._task_infos = {"req": info}
+    monkeypatch.setattr(kv, "_trace", lambda *args, **kwargs: None)
+    errors = []
+    monkeypatch.setattr(decode_module, "report_and_exit", errors.append)
+    monkeypatch.setattr(decode_module, "inc_kv_transfer_failures", lambda *_: None)
+    kv.handle_prefill_done(ProtocolSerializer.pack(PrefillDone("req", 42, 0, reported)))
+    valid = expected == reported.get("worker", 0)
+    assert bool(errors) != valid
+    assert info.prefill_done_event.is_set() == valid
 
 
 def test_get_send_buffers_skips_a_cache_without_bookkeeping(monkeypatch):
@@ -1112,7 +1139,6 @@ def test_recv_buffers_keep_lookahead_out_of_transferred_pages(
     cache = _FakePagedCache("kv", block_size=4, dcp_size=dcp_size)
     cache.dcp_rank = dcp_size - 1
     monkeypatch.setattr(Backend, "cache_dict", {"kv": cache})
-    monkeypatch.setattr(decode_module, "PagedKVCache", _FakePagedCache)
     info = _info(
         "req",
         prefix_len=20,

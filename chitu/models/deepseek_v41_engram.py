@@ -4,11 +4,20 @@
 
 """DeepSeek-V4.1 Engram. Hash bucket order and normalization are checkpoint data."""
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 from torch import nn
 
-from chitu.distributed.parallel_state import get_tp_group
+from chitu.distributed.comm_group import CommGroup
+from chitu.distributed.parallel_state import (
+    get_dp_group,
+    get_dp_size,
+    get_tp_group,
+    get_tp_size,
+)
+from chitu.hybrid_device import CPUParameter
 from chitu.tensor_parallel import ColumnParallelLinear
 from chitu.utils import ceil_div
 
@@ -112,7 +121,7 @@ class NgramHash:
         self.primes = torch.tensor(buckets, device=device).view(len(buckets), n - 1, -1)
         self.offsets = self.primes.flatten(1).cumsum(-1) - self.primes.flatten(1)
 
-    def __call__(self, ids, indices: HistoryIndices, delta):
+    def __call__(self, ids, indices: HistoryIndices, delta, prefix=None):
         seq = delta.delta_seq_ids_tensor_device
         pos = delta.delta_position_ids_tensor_device
         ids = self.token_map[ids.flatten()]
@@ -129,6 +138,8 @@ class NgramHash:
         )
         tokens = torch.where(pos[:, None] >= self.shifts, tokens, self.pad)
         indices.save(self.history, tokens[:, :-1])
+        if prefix is not None:
+            prefix.save_history(tokens[:, :-1])
 
         products = tokens[:, None, :] * self.multipliers
         rolling = products[..., 0]
@@ -141,27 +152,49 @@ class NgramHash:
         ) + self.offsets
 
 
+def engram_dp_group() -> CommGroup | None:
+    """Shard tables across DP only when TP does not already split them."""
+    return get_dp_group() if get_tp_size() == 1 and get_dp_size() > 1 else None
+
+
+def engram_table_slice(rows: int) -> slice:
+    """Use the same row interval for allocation, checkpoint loading and lookup."""
+    group = engram_dp_group() or get_tp_group()
+    width = ceil_div(rows, group.group_size)
+    start = min(group.rank_in_group * width, rows)
+    return slice(start, min(start + width, rows))
+
+
+class EngramHashes(NamedTuple):
+    """Hash IDs for all layers, with rank lengths only for unpadded uneven batches."""
+
+    ids: torch.Tensor
+    split_sizes: list[int] | None = None
+
+
 class Engram(nn.Module):
+    """Look up sharded n-gram embeddings and gate them into local hidden states."""
+
     def __init__(self, layer_id, args):
         super().__init__()
         self.index = args.engram_layer_ids.index(layer_id)
         self.eps = args.norm_eps
-        self.group = get_tp_group()
-        rows = args.engram_num_embeddings[self.index]
-        shard = ceil_div(rows, self.group.group_size)
-        self.start = self.group.rank_in_group * shard
-        self.end = min(self.start + shard, rows)
+        self.dp_group = engram_dp_group()
+        shard = engram_table_slice(args.engram_num_embeddings[self.index])
+        self.start, self.end = shard.start, shard.stop
         dim = args.engram_head_dim
+
+        def table_param(width, dtype):
+            shape = (self.end - self.start, width)
+            if getattr(args, "engram_offload", False):
+                data = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+                return CPUParameter(data, requires_grad=False)
+            return nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
+
         self.table = nn.ParameterDict(
             {
-                "weight": nn.Parameter(
-                    torch.empty(self.end - self.start, dim, dtype=torch.float8_e4m3fn),
-                    requires_grad=False,
-                ),
-                "scale": nn.Parameter(
-                    torch.empty(self.end - self.start, dim // 32, dtype=torch.uint8),
-                    requires_grad=False,
-                ),
+                "weight": table_param(dim, torch.float8_e4m3fn),
+                "scale": table_param(dim // 32, torch.uint8),
             }
         )
         self.wkv = ColumnParallelLinear(
@@ -174,16 +207,45 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.empty(args.hc_mult, args.dim))
         self.k_weight = nn.Parameter(torch.empty(args.hc_mult, args.dim))
 
-    def forward(self, x, hashes):
-        from chitu.ops.triton_ops.deepseek_v41 import engram_gate
+    def _lookup_local(self, ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        weight, scale = self.table["weight"], self.table["scale"]
+        if self.start == self.end:
+            return ids.new_zeros((*ids.shape, weight.size(1)), dtype=dtype)
+        if isinstance(weight, CPUParameter):
+            from chitu.ops.triton_ops.deepseek_v41 import engram_lookup
 
-        ids = hashes[:, self.index]
+            return engram_lookup(ids, weight, scale, self.start, dtype)
         owned = (ids >= self.start) & (ids < self.end)
         local = torch.where(owned, ids - self.start, 0)
         # Gather bytes before decoding. The two full tables occupy ~189 GiB.
-        rows = self.table["weight"].view(torch.uint8)[local].view(torch.float8_e4m3fn)
-        scale = torch.exp2(self.table["scale"][local].float() - 127)
-        rows = (rows.float().unflatten(-1, (-1, 32)) * scale[..., None]).flatten(-2)
-        rows = rows.masked_fill(~owned[..., None], 0).to(x.dtype)
-        kv = self.wkv(self.group.all_reduce(rows.flatten(1)))
+        rows = weight.view(torch.uint8)[local].view(torch.float8_e4m3fn)
+        scale = torch.exp2(scale[local].float() - 127)
+        rows = rows.float()
+        rows.unflatten(-1, (-1, 32)).mul_(scale[..., None])
+        return rows.masked_fill_(~owned[..., None], 0).to(dtype)
+
+    def lookup(self, hashes: EngramHashes, x: torch.Tensor) -> torch.Tensor:
+        """Return only this rank's embeddings, in its original token order."""
+        rows = self._lookup_local(hashes.ids[:, self.index], x.dtype).flatten(1)
+        if self.dp_group is None:
+            return get_tp_group().all_reduce(rows)
+        if len(rows) == 0:
+            return rows
+        if hashes.split_sizes is not None:
+            # Ranks with no local tokens still contribute their table rows.
+            local = rows.new_empty((len(x), rows.size(1)))
+            torch.distributed.reduce_scatter(
+                local,
+                list(rows.split(hashes.split_sizes)),
+                group=self.dp_group.gpu_group,
+            )
+            return local
+        local = rows.new_empty((len(rows) // self.dp_group.group_size, rows.size(1)))
+        self.dp_group.reduce_scatter_tensor(local, rows)
+        return local[: len(x)]
+
+    def forward(self, x, hashes):
+        from chitu.ops.triton_ops.deepseek_v41 import engram_gate
+
+        kv = self.wkv(self.lookup(hashes, x))
         return engram_gate(x, kv, self.q_weight, self.k_weight, self.eps)

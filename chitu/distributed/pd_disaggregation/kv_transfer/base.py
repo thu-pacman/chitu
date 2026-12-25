@@ -160,12 +160,12 @@ class KVManagerBase:
         if torch.cuda.is_available():
             set_cuda_device()
 
-        for name, cache in Backend.cache_dict.items():
-            if cache is None or cache.paged_kv_cache is None:
+        for cache in Backend.cache_dict.values():
+            if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
                 continue
-            for _tensor in cache.paged_kv_cache.values():
-                ptr = _tensor.data_ptr()
-                nbytes = _tensor.numel() * _tensor.element_size()
+            for _, tensor, _ in cache.iter_transfer_tensors():
+                ptr = tensor.data_ptr()
+                nbytes = tensor.numel() * tensor.element_size()
                 self.transfer_engine.register(ptr, nbytes)
 
     def _info(self, req_id: str, create=False) -> TaskInfo:
