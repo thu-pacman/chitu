@@ -21,9 +21,12 @@
 | DeepSeek-V3.2-Exp | ✓ | `models=DeepSeek-V3.2-Exp` | https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp |
 | DeepSeek-V3.2-Exp-kv-fp8 | ✓ | `models=DeepSeek-V3.2-Exp-kv-fp8` | https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp |
 | DeepSeek-V3.2-kv-fp8 | ✓ | `models=DeepSeek-V3.2-kv-fp8` | https://huggingface.co/deepseek-ai/DeepSeek-V3.2 |
+| DeepSeek-V4-Flash | ✓ | `models=DeepSeek-V4-Flash` | https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash |
 | DeepSeek-V4-Flash-Base | ✓ | `models=DeepSeek-V4-Flash-Base` | https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Base |
 | DeepSeek-V4-Flash-FP8 | ✓ | `models=DeepSeek-V4-Flash-FP8` | https://huggingface.co/sgl-project/DeepSeek-V4-Flash-FP8 |
 | DeepSeek-V4-Pro | ✓ | `models=DeepSeek-V4-Pro` | https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro |
+| DeepSeek-V4.1-Flash | ✓ | `models=DeepSeek-V4.1-Flash` | https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash |
+| DeepSeek-V4.1-Flash-1214 | ✓ | `models=DeepSeek-V4.1-Flash-1214` | https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214 |
 | glm-4-32b |  | `models=GLM-4-32B-0414` | https://modelscope.cn/models/ZhipuAI/GLM-4-32B-0414 |
 | glm-4-9b |  | `models=GLM-4-9B-0414` | https://www.modelscope.cn/models/ZhipuAI/GLM-4-9B-0414 |
 | GLM-4.5 | ✓ | `models=GLM-4.5` | https://huggingface.co/zai-org/GLM-4.5 |
@@ -157,9 +160,6 @@
 | DeepSeek-R1-w4a8-hygon | ✓ | `models=DeepSeek-R1-w4a8-hygon` |
 | DeepSeek-V3-ascend-int8 | ✓ | `models=DeepSeek-V3-int8-ascend` |
 | DeepSeek-V3.1-Terminus-ascend-int8 | ✓ | `models=DeepSeek-V3.1-Terminus-int8-ascend` |
-| DeepSeek-V4-Flash | ✓ | `models=DeepSeek-V4-Flash` |
-| DeepSeek-V4.1-Flash | ✓ | `models=DeepSeek-V4.1-Flash` |
-| DeepSeek-V4.1-Flash-1214 | ✓ | `models=DeepSeek-V4.1-Flash-1214` |
 | GLM-4.5-Air-qc-fp8 | ✓ | `models=GLM-4.5-Air-qc-fp8` |
 | GLM-4.5-qc-fp8 | ✓ | `models=GLM-4.5-qc-fp8` |
 | QwQ-32B-simple-w8a8 |  | `models=QwQ-32B-simple-w8a8` |

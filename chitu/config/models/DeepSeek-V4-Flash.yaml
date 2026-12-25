@@ -12,4 +12,3 @@ defaults:
 # Access info
 name: DeepSeek-V4-Flash
 source: "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash" # Just for displaying. No automatic download.
-is_pro: True
