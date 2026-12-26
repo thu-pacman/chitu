@@ -226,6 +226,7 @@ class QuantizationRegistry:
         "w4_g128_symm_a8_symm",
         "blockint4",
         "hygon_w4a8",
+        "llmint8",
         None,
     ]
     _allowed_weight_type_for_merge_qkv: list = [
@@ -237,6 +238,7 @@ class QuantizationRegistry:
         "mixq",
         "w4_g128_symm_a8_symm",
         "hygon_w4a8",
+        "llmint8",
         None,
     ]
 

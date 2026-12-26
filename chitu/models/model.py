@@ -87,6 +87,7 @@ from chitu.quantization import (
     get_weight_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
+from chitu.quantization.llmint8 import prepare_llmint8_checkpoint
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.hybrid_device import CPUParameter
@@ -669,6 +670,8 @@ class Transformer(nn.Module):
             ret += ["weight_scale"]
         elif weight_type == "simple_w8a8_muxi":
             ret += ["scale_channel"]
+        elif weight_type == "llmint8":
+            ret += ["SCB"]
         elif weight_type == "w4a8_per_token_per_channel_asymm":
             ret += ["s1_scales", "s1_szeros"]
         elif weight_type == "w4a8_per_token_per_group_asymm":
@@ -883,7 +886,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             elif any(is_layer(s, name) for s in rpl_names):
@@ -938,7 +940,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-2)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             else:
@@ -1140,6 +1141,14 @@ class Transformer(nn.Module):
                 + _1d_in_tensor_names
             )
 
+            if weight_type == "llmint8" and k.endswith(f".{src_layer}.weight_format"):
+                prefix = k[: -len(f".{src_layer}.weight_format")]
+                layout = checkpoint.pop(k)
+                for tgt_layer in tgt_layers:
+                    assert f"{prefix}.{tgt_layer}.weight_format" not in checkpoint
+                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layout.clone()
+                continue
+
             if any(
                 k.endswith(f".{src_layer}.{tensor_name}")
                 for tensor_name in all_tensor_names
@@ -1227,6 +1236,29 @@ class Transformer(nn.Module):
                 + _1d_in_tensor_names
             )
 
+            if weight_type == "llmint8" and k.endswith(
+                f".{src_layers[0]}.weight_format"
+            ):
+                prefix = k[: -len(f".{src_layers[0]}.weight_format")]
+                callback_checkpoint_prefix = CheckpointPrefix.merged(
+                    *(f"{prefix}.{src_layer}" for src_layer in src_layers)
+                )
+                if not enable_callback(callback_checkpoint_prefix):
+                    continue
+                layouts = [
+                    checkpoint.pop(f"{prefix}.{src_layer}.weight_format", None)
+                    for src_layer in src_layers
+                ]
+                layouts = [layout for layout in layouts if layout is not None]
+                if layouts:
+                    layout_value = layouts[0].item()
+                    if any(layout.item() != layout_value for layout in layouts):
+                        raise ValueError(
+                            f"Inconsistent LLM.int8 weight_format across {src_layers} at {prefix}"
+                        )
+                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layouts[0]
+                continue
+
             if any(
                 k.endswith(f".{src_layers[0]}.{tensor_name}")
                 for tensor_name in all_tensor_names
@@ -1313,6 +1345,7 @@ class Transformer(nn.Module):
             state_dict = convert_state_dict_quantization_on_load(
                 state_dict, self.params.weight_act_quant.rules
             )
+            prepare_llmint8_checkpoint(state_dict, self.params.weight_act_quant.rules)
             if self.tp_size > 1:
                 # QKV and gate/up layers might already be merged in the checkpoint, but they should be split
                 # for TP. After we process for TP, we merge them back.
