@@ -145,7 +145,11 @@ class TaskSampleState:
         if state.enable_frequency_penalty:
             if tokens:
                 block_num = ceil_div(len(tokens), TOKEN_BLOCK_SIZE)
-                padding = [0] * (TOKEN_BLOCK_SIZE - len(tokens) % TOKEN_BLOCK_SIZE)
+                # Pad only up to the next block boundary. A length that is already a
+                # multiple of TOKEN_BLOCK_SIZE needs no padding, otherwise `chunk`
+                # splits the extra padding block across all blocks and every block
+                # ends up longer than TOKEN_BLOCK_SIZE.
+                padding = [0] * (-len(tokens) % TOKEN_BLOCK_SIZE)
                 blocks = create_tensor(
                     tokens + padding, device=get_op_device(), dtype=torch.int64
                 )

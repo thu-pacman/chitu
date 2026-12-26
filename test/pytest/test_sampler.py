@@ -537,6 +537,47 @@ class TestTaskSampleState:
         assert state.token_blocks[0][1].item() == 20
         assert state.token_blocks[0][2].item() == 30
 
+    @pytest.mark.parametrize("num_blocks", [1, 2, 3])
+    def test_from_task_rebuilds_full_blocks_for_block_aligned_output(
+        self, global_args, monkeypatch, num_blocks
+    ):
+        """Rebuilding the state of a task whose output length is a multiple of
+        TOKEN_BLOCK_SIZE (e.g. after a KV-cache eviction) must still produce
+        blocks of exactly TOKEN_BLOCK_SIZE tokens, so that the penalty counts
+        each output token once and later appends land in the right block."""
+        monkeypatch.setattr("chitu.sampling.sampler.get_op_device", lambda: "cpu")
+        num_tokens = num_blocks * TOKEN_BLOCK_SIZE
+        vocab_size = num_tokens + 2
+        task = _make_task(_make_sample_params(frequency_penalty=1.0), prompt_len=0)
+        task.prefix_tokens = list(range(1, num_tokens + 1))
+
+        state = TaskSampleState.from_task(task)
+        assert state.output_len == num_tokens
+        assert [len(b) for b in state.token_blocks] == [TOKEN_BLOCK_SIZE] * num_blocks
+
+        logits = torch.zeros(1, vocab_size)
+        ops = FrequencyPenaltyOps(logits=logits)
+        state.apply_frequency_penalty(0, ops)
+        ops.execute()
+        expected = torch.zeros(vocab_size)
+        expected[1 : num_tokens + 1] = -1.0
+        torch.testing.assert_close(logits[0], expected)
+
+        # The next output token starts a new block instead of overwriting
+        # (or being hidden behind) padding of the rebuilt blocks.
+        ops = AppendTokenOps()
+        state.append_tokens(ops, [num_tokens + 1])
+        ops.execute()
+        state.output_len += 1
+        assert len(state.token_blocks) == num_blocks + 1
+
+        logits = torch.zeros(1, vocab_size)
+        ops = FrequencyPenaltyOps(logits=logits)
+        state.apply_frequency_penalty(0, ops)
+        ops.execute()
+        expected[num_tokens + 1] = -1.0
+        torch.testing.assert_close(logits[0], expected)
+
 
 # ========================================================
 #  PackedTasksResult
