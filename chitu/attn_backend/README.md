@@ -84,7 +84,7 @@ False.
 | FlashInfer | `flash_infer` | MLA only | paged MLA only | `flash_infer_backend.py:394` |
 | hybrid | what `auto` falls back to; no separate name | yes | yes, via its FlashAttention sub-backend | `hybrid_attn_backend.py:64` |
 | Hunyuan | `hunyuan_attn` | no | no | `hunyuan_attn_backend.py:107` |
-| Ascend / NPU | `npu`, and `auto` on Ascend | yes unless `cache_type=paged` | no | `npu_attn_backend.py:139` |
+| Ascend / NPU | `npu`, and `auto` on Ascend | yes; paged requires an `index_topk` sparse model | no | `npu_attn_backend.py:138` |
 | dLLM | `dllm` | yes, inherited and unused | no | `dllm_backend.py:41` |
 | reference / CPU | `ref`, `auto` with `op_impl=cpu` | no | no | `ref_attn_backend.py:30` |
 
@@ -139,11 +139,15 @@ False must keep the loop on the host.
   all, but the decode op does not take a verify phase, and the prefill-shaped
   entry point that a verify step lands on sizes its query extent and mask from
   the host `delta_max_len` mirror.
-- **Ascend** (`npu_attn_backend.py:139`): the Ascend operator takes its KV
-  lengths as a host list (`actual_seq_lengths_kv`) and the decode prepare sizes
-  its mask from `new.max_len` / `delta_max_len`. A capture feeds the refreshed
-  host list through `cpu_update_input` instead, so the preparation stays outside
-  the graph.
+- **Ascend** (`npu_attn_backend.py:138`): dense paged decode assumes one query
+  token per sequence, so a verify step uses the prefill path unless the model
+  has an `index_topk` sparse indexer; sparse decode addresses each query token
+  through its own top-k indices and KV lengths, so it accepts a verify phase.
+  The Ascend operator takes its KV lengths as a host list
+  (`actual_seq_lengths_kv`) and the decode prepare sizes its mask from
+  `new.max_len` / `delta_max_len`. A capture feeds the refreshed host list
+  through `cpu_update_input` instead, so the preparation stays outside the
+  graph.
 - **dLLM** (`dllm_backend.py:41`): block-wise bidirectional decoding whose
   per-block metadata is written from the host in `prepare_decode` /
   `init_static_tensors_for_decode`; it opts out explicitly even though its

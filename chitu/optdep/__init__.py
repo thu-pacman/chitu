@@ -380,6 +380,18 @@ def _load_torch_npu() -> Any:
 
     # Make "torch.cuda" point to NPU devices
     torch.cuda.CUDAGraph = torch.npu.NPUGraph  # type: ignore[misc, attr-defined]
+    # torch.distributed.broadcast() reads the capability to choose NCCL-only
+    # paths, but torch_npu returns None for NPU devices.
+    original_get_device_capability = torch.cuda.get_device_capability
+
+    def get_device_capability(device=None):
+        try:
+            capability = original_get_device_capability(device)
+        except Exception:
+            capability = None
+        return (0, 0) if capability is None else capability
+
+    torch.cuda.get_device_capability = get_device_capability
     # Allow using NpuFractalNzTensor and NpuFractalZnTensor
     torch_npu.npu.config.allow_internal_format = True
     # Setup paths to op libraries
