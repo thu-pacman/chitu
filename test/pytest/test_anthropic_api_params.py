@@ -608,6 +608,137 @@ class TestAnthropicMessageToInternal:
         assert "That is 4." not in prompt
         assert "<｜Assistant｜></think>4<｜end▁of▁sentence｜>" in prompt
 
+    def test_assistant_thinking_only_is_kept_as_its_own_message(self):
+        message = AnthropicMessage(
+            role="assistant",
+            content=[{"type": "thinking", "thinking": "Hmm.", "signature": ""}],
+        )
+        assert anthropic_message_to_internal(message) == [
+            {"role": "assistant", "content": "", "reasoning_content": "Hmm."}
+        ]
+
+    def test_thinking_tool_use_then_tool_result_keeps_reasoning_on_tool_call(self):
+        history = [
+            AnthropicMessage(role="user", content="Weather in Paris?"),
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    {"type": "thinking", "thinking": "Need the weather."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "get_weather",
+                        "input": {"city": "Paris"},
+                    },
+                ],
+            ),
+            AnthropicMessage(
+                role="user",
+                content=[
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "Sunny",
+                    }
+                ],
+            ),
+        ]
+        internal = [m for msg in history for m in anthropic_message_to_internal(msg)]
+        assert [m["role"] for m in internal] == ["user", "assistant", "tool"]
+        assistant = internal[1]
+        assert assistant["content"] == ""
+        assert assistant["reasoning_content"] == "Need the weather."
+        assert assistant["tool_calls"][0]["id"] == "toolu_1"
+        assert internal[2] == {
+            "role": "tool",
+            "tool_call_id": "toolu_1",
+            "content": "Sunny",
+        }
+
+    def test_tool_result_in_same_message_flushes_reasoning_with_tool_call(self):
+        message = AnthropicMessage(
+            role="assistant",
+            content=[
+                {"type": "thinking", "thinking": "Call it."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "input": {},
+                },
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                {"type": "thinking", "thinking": "Done."},
+                {"type": "text", "text": "It is ok."},
+            ],
+        )
+        first, tool, last = anthropic_message_to_internal(message)
+        assert first["reasoning_content"] == "Call it."
+        assert first["tool_calls"][0]["id"] == "toolu_1"
+        assert tool["role"] == "tool"
+        assert last == {
+            "role": "assistant",
+            "content": "It is ok.",
+            "reasoning_content": "Done.",
+        }
+
+    @staticmethod
+    def _two_assistant_turns():
+        return [
+            AnthropicMessage(role="user", content="What is 2+2?"),
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    {"type": "thinking", "thinking": "First thought."},
+                    {"type": "text", "text": "4"},
+                ],
+            ),
+            AnthropicMessage(role="user", content="And 3+3?"),
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    {"type": "thinking", "thinking": "Second thought."},
+                    {"type": "text", "text": "6"},
+                ],
+            ),
+        ]
+
+    def test_two_turns_earlier_thinking_dropped_without_tools(self):
+        internal = [
+            m
+            for msg in self._two_assistant_turns()
+            for m in anthropic_message_to_internal(msg)
+        ]
+        prompt = encode_messages_dsv4(
+            messages=internal, thinking_mode="thinking", drop_thinking=True
+        )
+        assert "First thought." not in prompt
+        assert "<｜Assistant｜></think>4<｜end▁of▁sentence｜>" in prompt
+        assert "<think>Second thought.</think>6<｜end▁of▁sentence｜>" in prompt
+
+    def test_two_turns_thinking_kept_when_tools_present(self):
+        internal = [
+            m
+            for msg in self._two_assistant_turns()
+            for m in anthropic_message_to_internal(msg)
+        ]
+        # Same shape the tokenizer builds when the request has tools.
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the weather",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        messages = [{"role": "system", "tools": tools}, *internal]
+        prompt = encode_messages_dsv4(
+            messages=messages, thinking_mode="thinking", drop_thinking=True
+        )
+        assert "<think>First thought.</think>4<｜end▁of▁sentence｜>" in prompt
+        assert "<think>Second thought.</think>6<｜end▁of▁sentence｜>" in prompt
+
 
 class TestApplyStopSequencesWeak:
     def test_no_stop_sequences(self):
