@@ -1600,10 +1600,9 @@ def test_messages_json_empty_signature_can_be_passed_back(monkeypatch):
     assert blocks[0] == {"type": "thinking", "thinking": "thought", "signature": ""}
     assert "signature" not in blocks[1]
     message = anthropic.AnthropicMessage(role="assistant", content=blocks)
-    assert (
-        anthropic.anthropic_message_to_internal(message)[0]["content"]
-        == "thoughtanswer"
-    )
+    internal = anthropic.anthropic_message_to_internal(message)[0]
+    assert internal["content"] == "answer"
+    assert internal["reasoning_content"] == "thought"
 
 
 @pytest.mark.parametrize("streaming", [False, True])

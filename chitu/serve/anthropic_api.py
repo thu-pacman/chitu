@@ -443,16 +443,20 @@ def anthropic_message_to_internal(message: AnthropicMessage) -> list[dict]:
 
     results: list[dict] = []
     text_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_calls: list[dict] = []
 
     def flush_message():
-        if not text_parts and not tool_calls:
+        if not text_parts and not reasoning_parts and not tool_calls:
             return
         msg = {"role": message.role, "content": "".join(text_parts)}
+        if reasoning_parts:
+            msg["reasoning_content"] = "".join(reasoning_parts)
         if tool_calls:
             msg["tool_calls"] = list(tool_calls)
         results.append(msg)
         text_parts.clear()
+        reasoning_parts.clear()
         tool_calls.clear()
 
     for item in message.content:
@@ -467,7 +471,16 @@ def anthropic_message_to_internal(message: AnthropicMessage) -> list[dict]:
             text_parts.append(str(item.get("text", "")))
             continue
         if t == "thinking":
-            text_parts.append(str(item.get("thinking", "")))
+            # Thinking blocks of an assistant message are the reasoning that
+            # this server returned as thinking blocks. They go to
+            # `reasoning_content`, the same field the Chat Completions API
+            # uses, so the chat template renders them inside the reasoning
+            # delimiters (or drops them for earlier turns) instead of as the
+            # answer text.
+            if message.role == "assistant":
+                reasoning_parts.append(str(item.get("thinking", "")))
+            else:
+                text_parts.append(str(item.get("thinking", "")))
             continue
         if t == "tool_use":
             name = str(item.get("name", ""))

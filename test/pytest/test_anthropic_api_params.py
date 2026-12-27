@@ -18,11 +18,13 @@ from chitu.serve.anthropic_api import (
     AnthropicMessage,
     AnthropicToolChoice,
     anthropic_content_to_text,
+    anthropic_message_to_internal,
     apply_stop_sequences_weak,
     normalize_anthropic_tools,
     map_anthropic_tool_choice,
 )
 from chitu.serve.common import parse_api_key_from_headers
+from chitu.encoding_dsv4 import encode_messages as encode_messages_dsv4
 
 # ============================================================
 # AnthropicThinking model tests
@@ -554,6 +556,57 @@ class TestAnthropicContentToText:
     def test_invalid_block_type_raises(self):
         with pytest.raises(ValueError, match="Invalid content block type"):
             anthropic_content_to_text([123])
+
+
+class TestAnthropicMessageToInternal:
+    def test_assistant_thinking_is_reasoning_content(self):
+        message = AnthropicMessage(
+            role="assistant",
+            content=[
+                {"type": "thinking", "thinking": "2+2 is 4.", "signature": ""},
+                {"type": "text", "text": "4"},
+            ],
+        )
+        assert anthropic_message_to_internal(message) == [
+            {"role": "assistant", "content": "4", "reasoning_content": "2+2 is 4."}
+        ]
+
+    def test_assistant_thinking_with_tool_use(self):
+        message = AnthropicMessage(
+            role="assistant",
+            content=[
+                {"type": "thinking", "thinking": "Need the weather.", "signature": ""},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "input": {"city": "Paris"},
+                },
+            ],
+        )
+        (internal,) = anthropic_message_to_internal(message)
+        assert internal["content"] == ""
+        assert internal["reasoning_content"] == "Need the weather."
+        assert internal["tool_calls"][0]["function"]["name"] == "get_weather"
+
+    def test_earlier_turn_thinking_is_not_rendered_as_the_answer(self):
+        history = [
+            AnthropicMessage(role="user", content="What is 2+2?"),
+            AnthropicMessage(
+                role="assistant",
+                content=[
+                    {"type": "thinking", "thinking": "That is 4.", "signature": ""},
+                    {"type": "text", "text": "4"},
+                ],
+            ),
+            AnthropicMessage(role="user", content="And 3+3?"),
+        ]
+        internal = [m for msg in history for m in anthropic_message_to_internal(msg)]
+        prompt = encode_messages_dsv4(
+            messages=internal, thinking_mode="thinking", drop_thinking=True
+        )
+        assert "That is 4." not in prompt
+        assert "<｜Assistant｜></think>4<｜end▁of▁sentence｜>" in prompt
 
 
 class TestApplyStopSequencesWeak:
