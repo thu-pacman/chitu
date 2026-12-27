@@ -11,6 +11,7 @@ from chitu.global_vars import set_global_args
 from pydantic import ValidationError
 
 import chitu.serve.responses_api as responses_api
+from chitu.encoding_dsv4 import encode_messages as encode_messages_dsv4
 from chitu.serve.responses_api import (
     ResponsesCreateRequest,
     ResponsesTextConfig,
@@ -132,6 +133,71 @@ def test_responses_input_to_internal_reasoning_between_tool_calls():
         "tool",
     ]
     assert len(with_reasoning_between[1]["tool_calls"]) == 2
+
+
+def test_responses_input_to_internal_text_and_tool_calls_are_one_message():
+    # One assistant turn comes back from the Responses API as a message item
+    # followed by function_call items. Codex replays both in the next request.
+    user = {"type": "message", "role": "user", "content": "Weather in Paris?"}
+    text = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Let me check."}],
+    }
+    call = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": '{"city":"Paris"}',
+    }
+    output = {"type": "function_call_output", "call_id": "call_1", "output": "18C"}
+
+    internal = responses_input_to_internal([user, text, call, output])
+
+    assert internal == [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": "Let me check.",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city":"Paris"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+    ]
+
+    # The prompt has no end-of-sentence token between the text and the calls.
+    prompt = encode_messages_dsv4(
+        messages=internal, thinking_mode="chat", drop_thinking=False
+    )
+    assert "Let me check.\n\n<｜DSML｜tool_calls>" in prompt
+
+
+def test_responses_input_to_internal_keeps_answered_turns_apart():
+    # Calls after a tool result start a new assistant message; they do not
+    # join an assistant message from before the result.
+    text = {"type": "message", "role": "assistant", "content": "Checking."}
+    call_a = {
+        "type": "function_call",
+        "call_id": "call_a",
+        "name": "get_val",
+        "arguments": "{}",
+    }
+    out_a = {"type": "function_call_output", "call_id": "call_a", "output": "1"}
+    call_b = dict(call_a, call_id="call_b")
+
+    internal = responses_input_to_internal([text, call_a, out_a, call_b])
+
+    assert [m["role"] for m in internal] == ["assistant", "tool", "assistant"]
+    assert [c["id"] for c in internal[0]["tool_calls"]] == ["call_a"]
+    assert [c["id"] for c in internal[2]["tool_calls"]] == ["call_b"]
 
 
 def test_normalize_response_tools_accepts_flat_shape():

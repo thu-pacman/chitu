@@ -693,6 +693,20 @@ def responses_input_to_internal(
     def flush_tool_calls():
         if not pending_tool_calls:
             return
+        # The Responses API returns one assistant turn as a message item
+        # followed by its function_call items. The model generated them as a
+        # single assistant message, so the calls join the preceding assistant
+        # message. Rendering them as a second assistant message would put an
+        # end-of-turn token between the text and the calls in the prompt.
+        last = results[-1] if results else None
+        if (
+            last is not None
+            and last["role"] == "assistant"
+            and not last.get("tool_calls")
+        ):
+            last["tool_calls"] = list(pending_tool_calls)
+            pending_tool_calls.clear()
+            return
         results.append(
             {
                 "role": "assistant",
