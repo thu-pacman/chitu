@@ -4,7 +4,7 @@ This is the Chitu repo. Chitu is an LLM inference engine. See `README.md` for de
 
 1. Check "Coding style rules" below.
 2. Run `mypy chitu` for static type checking. It is only a hint for you, and you don't need to fix them all. You don't need to suppress them or work around them either. Only fix real bugs in the code you have modified.
-3. Use `black` to format Python code. Use `clang-format` to format C-like (C/C++/CUDA) code.
+3. Use `black` to format Python code. Use `clang-format` to format C-like (C/C++/CUDA) code. Use `cargo fmt` in `csrc/rust` to format Rust code.
 4. Run `./script/generate_cli_docs.py`, `./script/generate_http_api_docs.py`, `./script/generate_metrics_docs.py`, and `./script/generate_supported_models_docs.py` to update auto-generated docs.
 
 # Coding style rules

@@ -1,0 +1,26 @@
+[package]
+name = "chitu-rs-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native extension module that exposes the chitu_rs Python package"
+
+[lib]
+name = "chitu_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chitu-rs-frontend = { path = "../frontend" }
+chitu-rs-parse = { path = "../parse" }
+pyo3 = { version = "0.22", features = ["abi3-py310"], optional = true }
+
+[features]
+default = []
+python = [
+    "dep:pyo3",
+    "chitu-rs-frontend/python",
+    "chitu-rs-parse/python",
+]
+# `extension-module` drops the libpython link. It must not be on by default, or
+# `cargo test` stops linking.
+extension-module = ["python", "pyo3/extension-module"]

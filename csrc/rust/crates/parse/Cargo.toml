@@ -1,0 +1,17 @@
+[package]
+name = "chitu-rs-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Empty parser implementation used to verify the Rust image build path"
+
+[lib]
+name = "chitu_rs_parse"
+crate-type = ["rlib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["abi3-py310"], optional = true }
+
+[features]
+default = []
+python = ["dep:pyo3"]

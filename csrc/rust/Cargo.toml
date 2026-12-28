@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/frontend", "crates/parse", "crates/native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# Thin LTO keeps the link step short. This crate is small, so "fat" would only
+# add link time without a measurable win.
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"

@@ -105,3 +105,7 @@ log/*
 
 # skills
 .claude/*
+
+# Rust extension module built by script/build_rust.sh; shipped as a top-level
+# module in the wheel, never committed from a checkout
+/chitu_rs.abi3.so
