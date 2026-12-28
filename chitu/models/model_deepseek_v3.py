@@ -2141,9 +2141,16 @@ class TransformerDeepSeekV3(Transformer):
             if key_split[0] != "layers":
                 continue
             layer_id = int(key_split[1])
+            # Keys are renumbered to local layer IDs by PP chunking, so map
+            # back to the global layer ID for the dense/MoE layer checks and
+            # expert-index lookup.
+            global_layer_id = layer_id + self.local_begin_layer_id
+            if global_layer_id < n_dense_layers:
+                # Dense MLP layers have no routed experts.
+                continue
             if any(
                 k.endswith(
-                    f"{layer_id}.mlp.experts.{local_experts[layer_id - n_dense_layers][0]}.{w}.{part}"
+                    f"{layer_id}.mlp.experts.{local_experts[global_layer_id - n_dense_layers][0]}.{w}.{part}"
                 )
                 for w in ["gate_proj", "down_proj", "up_proj", "gate_up_proj"]
                 for part in self._get_2d_out_x_in_tensor_names(
@@ -2156,7 +2163,7 @@ class TransformerDeepSeekV3(Transformer):
                 w, part = k.split(".")[-2:]
                 prefix = f"layers.{layer_id}.mlp."
                 parts = []
-                for i in local_experts[layer_id - n_dense_layers]:
+                for i in local_experts[global_layer_id - n_dense_layers]:
                     if i < self.args.models.n_routed_experts:
                         parts.append(prefix + f"experts.{i}.{w}.{part}")
                     elif i == self.args.models.n_routed_experts:
@@ -2753,11 +2760,23 @@ class TransformerDeepSeekV3(Transformer):
             if is_hygon() or is_ascend():
                 self._normalize_w8a8_kv_b_proj_checkpoint(state_dict)
 
+            # Some blockfp8 checkpoints (e.g. ModelSlim W8A8_MXFP8 exports) store the
+            # weight scale as `weight_scale`; rename it to the canonical `scale` that
+            # blockfp8 modules and the quantization-on-load pass expect. Decide per
+            # weight from its quantization rule: other formats (e.g. mxfp4,
+            # fp8_per_channel) use `weight_scale` as their real parameter name.
+            rules = self.params.weight_act_quant.rules
             for k in list(state_dict.keys()):
                 value = state_dict.pop(k)
                 if "self_attn.rotary_emb.inv_freq" not in k:
                     name = k
                     name = name.replace(".weight_scale_inv", ".scale")
+                    if name.endswith(".weight_scale"):
+                        weight_type, _ = get_quant_types_from_checkpoint_prefix(
+                            k, rules
+                        )
+                        if weight_type == "blockfp8":
+                            name = k[: -len(".weight_scale")] + ".scale"
                     name = name.replace(".indexer.wq_b", ".indexer_wq_b")
                     name = name.replace(".indexer.wk", ".indexer_wk")
                     state_dict[name] = value

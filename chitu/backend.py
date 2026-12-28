@@ -1113,6 +1113,20 @@ class Backend:
                     (".bias_vl", ".confidence_head.proj.weight")
                 ):
                     return False
+            if args.infer.mtp_size > 1:
+                # A tied (shared with the backbone) MTP layer may still carry its
+                # own `embed_tokens` / `shared_head.head` copies in the checkpoint.
+                # Chitu does not create those modules in the tied case, so the strict
+                # layer load would reject the copies.
+                mtp_layer = int(args.models.n_layers)
+                if getattr(args.models, "mtp_tie_lm_head", False) and k.startswith(
+                    f"model.layers.{mtp_layer}.shared_head.head."
+                ):
+                    return False
+                if getattr(
+                    args.models, "mtp_tie_word_embeddings", False
+                ) and k.startswith(f"model.layers.{mtp_layer}.embed_tokens."):
+                    return False
             if args.infer.mtp_size == 1:
                 if args.models.type in [
                     ModelType.DEEPSEEK_V3,

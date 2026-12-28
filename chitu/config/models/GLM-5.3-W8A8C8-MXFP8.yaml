@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.3-W8A8C8-MXFP8 is a ModelSlim W8A8 quantization of GLM-5.3-BF16.
+defaults:
+  - GLM-5.3-BF16
+  - weight_act_quant: glm53-w8a8c8-mxfp8
+  - _self_
+
+name: GLM-5.3-W8A8C8-MXFP8
+source: "https://modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8" # Just for displaying. No automatic download.

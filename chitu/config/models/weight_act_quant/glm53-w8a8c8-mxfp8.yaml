@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.3-W8A8C8-MXFP8 uses Ascend ModelSlim's W8A8C8 naming: W8 = 8-bit
+# weights, A8 = 8-bit activations, C8 = 8-bit KV cache. Weights and activations
+# are FP8 E4M3 with UE8M0 (unsigned, 8-bit exponent-only) scale bytes
+# `[N, K/32]` (per output row, 32-wide K blocks). C8 is only a runtime KV-cache
+# quantization plan recorded in the checkpoint metadata
+# (`*.self_attn.quant_type = MXFP8_DYNAMIC`).
+#
+# Ascend 950 runs these natively: dense linears through `npu_quant_matmul`
+# and routed experts through `npu_grouped_matmul`.
+#
+# GLM-5.3 merges q_a/kv_a/indexer.wk/q_b/indexer.wq_b into one attention
+# projection. A merged path must share one quantization, so the checkpoint's
+# BF16 indexer.wk is quantized to MXFP8 on load. kv_b_proj stays BF16.
+- model: '.'
+  rules:
+    # BF16 indexer.wk -> MXFP8, so all tensors merged into the attention
+    # projection are blockfp8.
+    - regex: '\.self_attn\.indexer(?:\.wk|_wk)\.'
+      from_weight_type: null
+      weight_type: blockfp8
+      act_type: blockfp8
+      weight_kwargs:
+        round_scale_to_pow2: true
+        scale_block_shape: [1, 32]
+      act_kwargs:
+        round_scale_to_pow2: true
+        scale_block_size: 32
+
+    # Every FP8 tensor of the checkpoint stays native MXFP8 W8A8.
+    - regex: '(\.mlp\.(?:gate_proj|up_proj|down_proj|gate_up_proj)\.|\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj|gate_up_proj)\.|\.mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj|gate_up_proj)\.|\.self_attn\.(?:q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)\.|\.self_attn\.indexer(?:\.wq_b|_wq_b)\.)'
+      weight_type: blockfp8
+      act_type: blockfp8
+      weight_kwargs:
+        round_scale_to_pow2: true
+        scale_block_shape: [1, 32]
+      act_kwargs:
+        round_scale_to_pow2: true
+        scale_block_size: 32
