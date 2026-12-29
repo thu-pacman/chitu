@@ -150,6 +150,40 @@ def _read_deepseek_v4_flashmla_paged_cache(
     return torch.cat([nope, rope], dim=-1).reshape(*out_shape, 512)
 
 
+def merged_q_nope_pe_view(
+    q_nope: torch.Tensor, q_pe: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """返回 `q_nope`/`q_pe` 的合并且无需拷贝的视图；不满足条件时返回 None。
+
+    FlashMLA 需要 `[rows, h, d_nope + d_pe]` 的连续 query。如果调用方
+    已经把两者写进同一个预分配 buffer，这里直接给出视图，省掉每层 `torch.cat`。
+    """
+    if q_nope.dtype != q_pe.dtype:
+        return None
+    if q_nope.dim() != 3 or q_pe.dim() != 3:
+        return None
+    if q_nope.shape[:2] != q_pe.shape[:2]:
+        return None
+    if q_nope.stride() != q_pe.stride() or q_nope.stride(-1) != 1:
+        return None
+    if q_nope.untyped_storage().data_ptr() != q_pe.untyped_storage().data_ptr():
+        return None
+
+    d_nope = q_nope.shape[-1]
+    total = d_nope + q_pe.shape[-1]
+    # 两个视图必须相邻，且每个 head 的跨度正好等于合并后的宽度。
+    if q_pe.storage_offset() != q_nope.storage_offset() + d_nope:
+        return None
+    if q_nope.stride(1) != total:
+        return None
+
+    merged = q_nope.as_strided(
+        (q_nope.shape[0], q_nope.shape[1], total),
+        (q_nope.stride(0), q_nope.stride(1), 1),
+    )
+    return merged if merged.is_contiguous() else None
+
+
 class FlashMLABackend(TritonAttnBackend):
     def __init__(
         self,
@@ -279,6 +313,13 @@ class FlashMLABackend(TritonAttnBackend):
             and self.args.models.kv_lora_rank == 512
             and self.args.models.qk_rope_head_dim == 64
             and self.index_topk == 2048
+        )
+        # 非 split-q 的 decode 入口会把 q_nope/q_pe 合成一个连续 tensor，
+        # 模型可以复用一块预分配 buffer，省掉每层 torch.cat。
+        self.prefers_merged_q_nope_pe = not self.use_e5m2_cache and (
+            not self.sparse_fp8_split_q_supported
+            if self.use_fp8_cache
+            else not self.sparse_split_q_supported
         )
 
         logger.info(
@@ -1943,7 +1984,9 @@ class FlashMLABackend(TritonAttnBackend):
                     seq_len_delta,
                     softmax_scale,
                 )
-            q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
+            q_nope_pe = merged_q_nope_pe_view(q_nope, q_pe)
+            if q_nope_pe is None:
+                q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
             return self.flashmla_dense_fwd_bf16(
                 q_nope_pe,
                 kv_lora_k_pe,
@@ -2037,7 +2080,9 @@ class FlashMLABackend(TritonAttnBackend):
                 topk_indices,
             )
 
-        q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
+        q_nope_pe = merged_q_nope_pe_view(q_nope, q_pe)
+        if q_nope_pe is None:
+            q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
         return self.flashmla_sparse_fwd_bf16(
             q_nope_pe,
             kv_lora_k_pe,

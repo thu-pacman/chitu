@@ -892,8 +892,14 @@ class AttentionDeepSeekV3(Attention):
         *,
         cp_active: bool = False,
         seq_len_delta: Optional[BatchedSeqLenDelta] = None,
+        q_rotary_out: Optional[torch.Tensor] = None,
     ):
-        """Project Q and latent MLA KV once for absorb/none/reconstruct paths."""
+        """Project Q and latent MLA KV once for absorb/none/reconstruct paths.
+
+        ``q_rotary_out``, when given, receives the RoPE'd q_pe instead of the
+        rotary columns of ``q``. Return value ``q`` is then only valid
+        on its non-rotary columns, so only the absorb paths may use it.
+        """
         assert self.q_lora_rank > 0
         indexer_k = None
         has_indexer_weights = self.index_topk is not None and self.has_local_indexer
@@ -954,6 +960,7 @@ class AttentionDeepSeekV3(Attention):
                 q_rotary_begin=q.shape[-1] - self.qk_rope_head_dim,
                 k_rotary_begin=self.kv_lora_rank,
                 rotary_type="interleaved",
+                q_rotary_out=q_rotary_out,
             )
         else:
             # NoPE: split the latent q/kv into (nope, rope) parts without rotating.
@@ -1138,6 +1145,50 @@ class AttentionDeepSeekV3(Attention):
 
         return self._final_output(x, attn_input, bs_seq)
 
+    def _alloc_q_out(
+        self,
+        x: torch.Tensor,
+        n_tokens: int,
+        seq_len_delta: BatchedSeqLenDelta,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Allocate the output slots for the absorb-1 GEMM and the q RoPE.
+
+        Returns ``(q_nope_out, q_pe_out)``. Both may be None:
+
+        * ``q_nope_out``: destination of the absorb-1 GEMM. None means the GEMM
+          allocates its own output.
+        * ``q_pe_out``: destination of the rotated q. None means the RoPE writes
+          in place into q's own rotary columns.
+
+        When both are non-None they are two views of one
+        ``[rows, h, kv_lora_rank + qk_rope_head_dim]`` buffer. The absorb-1 GEMM
+        writes columns ``[0, kv_lora_rank)`` and the q RoPE writes
+        ``[kv_lora_rank, ...)``, so the attention backend gets the single
+        contiguous q tensor FlashMLA wants without the per-layer ``torch.cat``
+        (`CatArrayBatchedCopy`, ~3 us x 78 layers per decode step).
+
+        Returns ``(None, None)`` whenever any producer or consumer cannot do
+        this, in which case the caller keeps the plain (cat-based) path.
+
+        Decode only: at prefill token counts this buffer would be hundreds of MB
+        and the cat is a negligible share of the step.
+        """
+        merge = (
+            self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only")
+            and not self._use_hygon_split_q_absorb_output
+            and seq_len_delta.is_decode_stage
+            and getattr(self.attn_backend, "prefers_merged_q_nope_pe", False)
+            and self.kv_b_proj_absorb_1.out_features_per_head == self.kv_lora_rank
+        )
+        if not (merge and self.kv_b_proj_absorb_1.supports_strided_out()):
+            return None, None
+        buf = torch.empty(
+            (n_tokens, self.n_local_heads, self.kv_lora_rank + self.qk_rope_head_dim),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        return buf[..., : self.kv_lora_rank], buf[..., self.kv_lora_rank :]
+
     def make_indexer(
         self,
         args,
@@ -1237,6 +1288,7 @@ class AttentionDeepSeekV3(Attention):
                 x = self.kv_b_proj_absorb_2(x, contiguous_output=True)
 
         else:  # standard path (non-CP w/o torch_npu, or CP mode)
+            q_nope_out, q_pe_out = self._alloc_q_out(x, n_tokens, seq_len_delta)
             (
                 q,
                 kv,
@@ -1253,6 +1305,7 @@ class AttentionDeepSeekV3(Attention):
                 n_tokens,
                 cp_active=cp_active,
                 seq_len_delta=seq_len_delta,
+                q_rotary_out=q_pe_out,
             )
 
             # ---- MLA absorb ----
@@ -1298,10 +1351,15 @@ class AttentionDeepSeekV3(Attention):
                 "absorb",
             ]:
                 if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
-                    if self._use_hygon_split_q_absorb_output:
-                        q_nope = self.kv_b_proj_absorb_1(q_nope, contiguous_output=True)
-                    else:
-                        q_nope = self.kv_b_proj_absorb_1(q_nope)
+                    # One call, two independent flags: `contiguous_output` is
+                    # what the Hygon split-q backend wants; `out` is None unless
+                    # `_alloc_q_out` found a merged buffer and the class
+                    # advertises `supports_strided_out()`.
+                    q_nope = self.kv_b_proj_absorb_1(
+                        q_nope,
+                        contiguous_output=self._use_hygon_split_q_absorb_output,
+                        out=q_nope_out,
+                    )
 
                 # KV layernorm
                 self.kv_a_layernorm(kv_lora, compute_dtype=kv.dtype, out=kv_lora)
