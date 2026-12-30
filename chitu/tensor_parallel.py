@@ -265,7 +265,12 @@ class ColumnParallelLinearMixIn:
         self.tp_size = tp_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = super().forward(x)
+        # A quantized projection may need the global output width for its
+        # local computation. Gathering the result remains the mixin's job.
+        if self.tp_size > 1 and getattr(self, "supports_forward_parallel", False):
+            y = super().forward_parallel(x, self.tp_group, row_parallel=False)
+        else:
+            y = super().forward(x)
         if self.gather_output and self.tp_size > 1:
             y_transposed = y.permute(-1, *range(y.dim() - 1)).contiguous()
             y_gathered = y.new_empty(
@@ -431,12 +436,25 @@ class RowParallelLinearMixIn:
 
         self.input_is_parallel = input_is_parallel
         self.reduce_output = reduce_output
+        self.global_has_bias = has_bias
         self.local_in_features = local_in_features
         self.tp_group = tp_group
         self.tp_size = tp_size
         self.rank = rank
 
     def forward(self, x: torch.Tensor, dst=-1) -> torch.Tensor:
+        # A projection that reduces accumulators before converting to the
+        # output dtype must own both input partitioning and output reduction.
+        if self.tp_size > 1 and getattr(self, "supports_forward_parallel", False):
+            return super().forward_parallel(
+                x,
+                self.tp_group,
+                row_parallel=True,
+                reduce_output=self.reduce_output,
+                input_is_parallel=self.input_is_parallel,
+                has_bias=self.global_has_bias,
+                dst=dst,
+            )
         if not self.input_is_parallel and self.tp_size > 1:
             shape = list(x.shape)
             this_rank_dim = shape[-1] // self.tp_size

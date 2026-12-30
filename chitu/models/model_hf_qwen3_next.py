@@ -831,20 +831,19 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
     def process_state_dict_for_splitting_q_gate(self, checkpoint):
         checkpoint_keys = list(checkpoint.keys())
         for k in checkpoint_keys:
-            if k.endswith(".q_proj.weight"):
-                prefix = k[: -len("q_proj.weight")]
-                q_proj = checkpoint[k]
-                q_proj, gate = torch.chunk(
-                    q_proj.view(self.params.n_heads, self.params.head_dim * 2, -1),
-                    2,
-                    dim=1,
-                )
-                checkpoint[k] = q_proj.reshape(
-                    self.params.n_heads * self.params.head_dim, -1
-                )
-                checkpoint[prefix + "attn_gate.weight"] = gate.reshape(
-                    self.params.n_heads * self.params.head_dim, -1
-                )
+            if k.endswith((".q_proj.weight", ".q_proj.SCB", ".q_proj.weight_scale")):
+                prefix, name = k.rsplit(".q_proj.", 1)
+                tensor = checkpoint[k]
+                if name != "SCB":
+                    tensor = tensor.reshape(
+                        self.params.n_heads * self.params.head_dim * 2, -1
+                    )
+                # Each head interleaves query and gate rows, including their scales.
+                q, gate = tensor.unflatten(
+                    0, (self.params.n_heads, self.params.head_dim * 2)
+                ).chunk(2, dim=1)
+                checkpoint[k] = q.flatten(0, 1)
+                checkpoint[f"{prefix}.attn_gate.{name}"] = gate.flatten(0, 1)
             if get_quant_types_from_checkpoint_prefix(
                 k, self.params.weight_act_quant.rules
             )[0] == "blockfp8" and k.endswith(".q_proj.weight_scale_inv"):
@@ -863,21 +862,6 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
                 checkpoint[prefix + "attn_gate.weight_scale_inv"] = gate.reshape(
                     self.params.n_heads * self.params.head_dim // 128, -1
                 )
-            if k.endswith(".q_proj.weight_scale"):
-                prefix = k[: -len("q_proj.weight_scale")]
-                q_scale = checkpoint[k]
-                q_scale, gate = torch.chunk(
-                    q_scale.view(self.params.n_heads, self.params.head_dim * 2, -1),
-                    2,
-                    dim=1,
-                )
-                checkpoint[k] = q_scale.reshape(
-                    self.params.n_heads * self.params.head_dim, -1
-                )
-                checkpoint[prefix + "attn_gate.weight_scale"] = gate.reshape(
-                    self.params.n_heads * self.params.head_dim, -1
-                )
-
         return checkpoint
 
     def chunk_checkpoint_for_tensor_parallelize_attn_weights(
@@ -946,10 +930,13 @@ class TransformerHFQwen3Next(TransformerHFQwen3Moe):
             _2d_out_x_in_tensor_names = self._get_2d_out_x_in_tensor_names(
                 weight_type, weight_quant_kwargs
             )
+            _1d_out_tensor_names = self._get_1d_out_tensor_names(
+                weight_type, weight_quant_kwargs
+            )
             for layer_name in split_args.keys():
                 if any(
                     k.endswith(f".{layer_name}.{tensor_name}")
-                    for tensor_name in _2d_out_x_in_tensor_names
+                    for tensor_name in _2d_out_x_in_tensor_names + _1d_out_tensor_names
                 ):
                     try:
                         tensor_name = k.split(".")[-1]

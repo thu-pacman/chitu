@@ -3566,6 +3566,7 @@ class TransformerDeepSeekV4(Transformer):
         state_dict = convert_state_dict_quantization_on_load(
             state_dict, self.params.weight_act_quant.rules
         )
+        self._prepare_llmint8_weights(state_dict)
         if self.tp_size > 1:
             state_dict = self._chunk_checkpoint_for_tensor_parallel(
                 state_dict,

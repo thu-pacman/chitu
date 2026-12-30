@@ -80,6 +80,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     QuantizedLinearBase,
+    LLMInt8Linear,
     QuantizedMoeExpertsBase,
     QuantizedAbsorbGemmBase,
     is_lossless_dtype_upcast,
@@ -669,6 +670,8 @@ class Transformer(nn.Module):
             ret += ["weight_scale"]
         elif weight_type == "simple_w8a8_muxi":
             ret += ["scale_channel"]
+        elif weight_type == "llmint8":
+            ret += ["SCB"]
         elif weight_type == "w4a8_per_token_per_channel_asymm":
             ret += ["s1_scales", "s1_szeros"]
         elif weight_type == "w4a8_per_token_per_group_asymm":
@@ -800,6 +803,18 @@ class Transformer(nn.Module):
 
         return partial_checkpoint
 
+    def _prepare_llmint8_weights(self, checkpoint):
+        # Only convert real linear modules. Embeddings can also have 2D weights
+        # and match the same quantization rule.
+        if not any(
+            rule.get("weight_type") == "llmint8"
+            for rule in self.params.weight_act_quant.rules
+        ):
+            return
+        for name, module in self.named_modules():
+            if isinstance(module, LLMInt8Linear) and f"{name}.weight" in checkpoint:
+                module.prepare_weight(checkpoint, f"{name}.")
+
     def _chunk_checkpoint_for_tensor_parallel(
         self,
         checkpoint: dict[str, Any],
@@ -883,7 +898,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-1)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             elif any(is_layer(s, name) for s in rpl_names):
@@ -938,7 +952,6 @@ class Transformer(nn.Module):
                         chunks = torch.chunk(param, tp_or_etp_size, dim=-2)
                         partial_checkpoint[name] = chunks[tp_or_etp_rank]
                 else:
-                    # FIXME: Support weight_type=llmint8 for TP
                     assert False, f"Illegal parallel tensor {name}"
 
             else:
@@ -1313,6 +1326,8 @@ class Transformer(nn.Module):
             state_dict = convert_state_dict_quantization_on_load(
                 state_dict, self.params.weight_act_quant.rules
             )
+            # Quantize each output row while its input dimension is still intact.
+            self._prepare_llmint8_weights(state_dict)
             if self.tp_size > 1:
                 # QKV and gate/up layers might already be merged in the checkpoint, but they should be split
                 # for TP. After we process for TP, we merge them back.
