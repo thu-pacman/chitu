@@ -121,6 +121,7 @@ class ServeConfigRules(Callback):
                 "kimi-k2-5",
                 "kimi-k3",
                 "glm-5-2",
+                "glm-5-4",
                 "glm-5-next",
             ]:
                 self._exit_with_error(

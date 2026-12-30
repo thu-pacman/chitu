@@ -148,28 +148,15 @@ def test_nonempty_prefill_does_not_prepare_moe_again(model_class, pp_stage):
         mtp_size=1,
         pp_stage=pp_stage,
         pp_end_stage=1,
-        _clear_backbone_indexer_buffer=lambda: None,
         prepare_freqs_cis=lambda: None,
+        _prefill_freqs=lambda *args: None,
         _pre_layers=lambda tokens, **args: torch.ones(len(tokens), 1, 4),
         _post_layers=lambda h: h,
-        _layer_expects_residual_input=lambda: False,
-        non_mtp_layers=[],
         _run_non_mtp_layers=lambda h, freqs: mlp(h),
         _run_layers=lambda h, freqs, block_residual=None: (mlp(h), None),
         _final_attn_res=lambda h, residual: h,
         _pack_pipeline=lambda h, residual: h,
         _unpack_pipeline=lambda h: (h, None),
-        _cross_stage_recv_topk=False,
-        _cross_stage_send_topk=False,
-    )
-    # The base and GLM52 implementations run their layer loops directly.
-    if model_class is Transformer:
-        model.non_mtp_layers = [lambda h, freqs: mlp(h)]
-    elif model_class is TransformerGLM52:
-        model.non_mtp_layers = [lambda h, freqs: (mlp(h), None)]
-    model._has_visual_payload = TransformerGLM5Next._has_visual_payload
-    model._prepare_prefill_inputs = (
-        lambda *args: TransformerGLM5Next._prepare_prefill_inputs(model, *args)
     )
     executor = SimpleNamespace(
         moe_impl=moe,

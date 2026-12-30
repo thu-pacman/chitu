@@ -166,6 +166,8 @@ pip install -U torch --index-url https://download.pytorch.org/whl/cu124
 
 #### 4. 安装赤兔
 
+运行下面的 `pip install` 命令前需要先安装 [rustup](https://rustup.rs/)。`setup.py` 在打包时会自动调用 `script/build_rust.sh` 编译 `chitu_rs` 扩展，并把生成的 `chitu_rs.abi3.so` 放进仓库根目录；不需要手动执行编译命令。Rust 版本由 `csrc/rust/rust-toolchain.toml` 固定，rustup 会按这个文件使用对应的工具链。如果已经单独编译好 `chitu_rs.abi3.so`，设置 `CHITU_RUST_PREBUILT=1` 可以跳过编译，直接打包。
+
 **英伟达平台：**
 
 ```bash
@@ -260,6 +262,8 @@ TORCH_CUDA_ARCH_LIST=9.0 CHITU_WITH_CYTHON=1 pip install --no-build-isolation .
 - 同时设置了 `-e` 和 `CHITU_WITH_CYTHON=1` 时，`-e` 不会起作用。如果已经这么做了，需要 `rm chitu/*.so` 恢复。
 
 ### 构建 `.whl` 分发产物
+
+`script/build_for_dist.sh` 通过 `setup.py` 打包，`setup.py` 会自动调用 `script/build_rust.sh` 编译 Rust 扩展（需要安装 rustup）。如果已经预编译好 `chitu_rs.abi3.so`，设置 `CHITU_RUST_PREBUILT=1` 后 `setup.py` 会跳过编译直接打包。
 
 可按如下步骤构建分发产物：
 

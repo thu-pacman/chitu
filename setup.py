@@ -7,6 +7,8 @@
 
 import os
 import glob
+import subprocess
+import sys
 
 import setuptools
 from setuptools import Extension, setup, find_packages
@@ -101,7 +103,39 @@ def get_setup_jobs():
     return os.cpu_count() or 1
 
 
-class SkipBuildPy(build_py):
+class ChituBuildPy(build_py):
+    def run(self):
+        repo_root = os.path.dirname(os.path.abspath(__file__))
+        if os.environ.get("CHITU_RUST_PREBUILT") != "1":
+            env = os.environ.copy()
+            env["PYO3_PYTHON"] = sys.executable
+            try:
+                subprocess.run(
+                    ["bash", os.path.join(repo_root, "script", "build_rust.sh")],
+                    cwd=repo_root,
+                    env=env,
+                    check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError(
+                    "Failed to build the Rust extension. Make sure rustup is "
+                    "installed and the toolchain in csrc/rust/rust-toolchain.toml "
+                    "is available."
+                ) from e
+
+        src = os.path.join(repo_root, "chitu_rs.abi3.so")
+        if not os.path.isfile(src):
+            raise RuntimeError(
+                "chitu_rs.abi3.so was not found. Set CHITU_RUST_PREBUILT=1 only "
+                "when the prebuilt extension is in the repository root."
+            )
+
+        super().run()
+        os.makedirs(self.build_lib, exist_ok=True)
+        self.copy_file(src, os.path.join(self.build_lib, "chitu_rs.abi3.so"))
+
+
+class SkipBuildPy(ChituBuildPy):
     def find_package_modules(self, package, package_dir):
         modules = super().find_package_modules(package, package_dir)
         filtered_modules = [
@@ -144,7 +178,7 @@ class HybridBuildExtension(BuildExtension):
             self._chitu_building_cython_extensions = False
 
 
-my_build_py = build_py
+my_build_py = ChituBuildPy
 if os.environ.get("CHITU_WITH_CYTHON", "0") != "0":
     nthreads = get_setup_jobs()
     cython_extensions = cythonize(create_cython_extensions("chitu"), nthreads=nthreads)
@@ -171,6 +205,9 @@ setup(
     packages=find_packages(),
     ext_modules=ext_modules,
     cmdclass={"build_ext": HybridBuildExtension, "build_py": my_build_py},
+    # `chitu_rs` is a top-level extension module built by script/build_rust.sh
+    # (or the Dockerfile's rust_builder stage) and copied into the wheel root by
+    # ChituBuildPy. It is not an ext_modules entry because cargo builds it.
     # `optdep/*.pyi` is the type stub for `chitu.optdep`. Without it, an
     # installed wheel has no completion for optional dependencies.
     package_data={"chitu": ["config/**/*.yaml", "optdep/*.pyi"]},

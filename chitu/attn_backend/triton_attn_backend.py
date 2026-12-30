@@ -447,10 +447,8 @@ class TritonAttnBackend(RefAttnBackend):
                 q_nope, q_pe, kv_cache, kv, seq_len_delta, softmax_scale, topk_indices
             )
 
-        B, local_n_heads, kv_lora_rank = q_nope.shape
-        assert q_pe.shape[0] == B
-        assert q_pe.shape[1] == local_n_heads
-        _, _, qk_rope_head_dim = q_pe.shape
+        B, _, kv_lora_rank = q_nope.shape
+        assert q_pe.shape[:2] == q_nope.shape[:2]
 
         s_q = 1 if seq_len_delta.is_classic_decoding else self.mtp_size
         assert B == seq_len_delta.batch_size * s_q
@@ -466,6 +464,54 @@ class TritonAttnBackend(RefAttnBackend):
         kv_c_cache, k_pe_cache = _append_mla_kv_to_paged_cache(
             kv_cache, kv, append_position_ids, append_seq_ids, kv_lora_rank
         )
+        return self._mla_paged(
+            q_nope,
+            q_pe,
+            kv_c_cache,
+            k_pe_cache,
+            attn_page_table,
+            attn_seqlens,
+            topk_indices,
+            softmax_scale,
+            kv_cache.use_i64_offsets,
+        )
+
+    @override
+    def mla_dcp_local(
+        self, q_nope, q_pe, kv_cache, flash_indices, topk_length, softmax_scale=None
+    ):
+        """Consume compact physical slots directly in the paged MLA kernel."""
+        rank = q_nope.shape[-1]
+        lse = q_nope.new_empty(q_nope.shape[:2], dtype=torch.float32)
+        output = self._mla_paged(
+            q_nope,
+            q_pe,
+            kv_cache[..., :rank],
+            kv_cache[..., rank:],
+            None,
+            topk_length,
+            flash_indices,
+            softmax_scale,
+            kv_cache.numel() >= 2**31,
+            lse=lse,
+        )
+        return output, lse
+
+    def _mla_paged(
+        self,
+        q_nope,
+        q_pe,
+        kv_c_cache,
+        k_pe_cache,
+        attn_page_table,
+        attn_seqlens,
+        topk_indices,
+        softmax_scale,
+        use_i64_offsets,
+        lse=None,
+    ):
+        B, local_n_heads, kv_lora_rank = q_nope.shape
+        qk_rope_head_dim = q_pe.shape[-1]
         PAGE_SIZE = kv_c_cache.size(1)
 
         o = torch.zeros(
@@ -505,7 +551,8 @@ class TritonAttnBackend(RefAttnBackend):
             softmax_scale,
             PAGE_SIZE,
             topk_indices,
-            use_i64_offsets=kv_cache.use_i64_offsets,
+            use_i64_offsets=use_i64_offsets,
+            lse=lse,
         )
 
         return o.view(B, local_n_heads, kv_lora_rank)

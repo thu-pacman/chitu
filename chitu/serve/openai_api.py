@@ -73,8 +73,18 @@ class MessageImageURLContentBlock(BaseModel):
     )
 
 
+class MessageVideoURLContentBlock(BaseModel):
+    type: Literal["video_url"] = DocField(
+        "video_url", en="Video content block.", zh="视频内容块。"
+    )
+    video_url: str | dict[str, str] = DocField(
+        en="Base64 video data URL or URL object for GLM-5.4.",
+        zh="GLM-5.4 的 Base64 视频数据 URL 或 URL 对象。",
+    )
+
+
 MessageContentBlock = Annotated[
-    MessageTextContentBlock | MessageImageURLContentBlock,
+    MessageTextContentBlock | MessageImageURLContentBlock | MessageVideoURLContentBlock,
     Field(discriminator="type"),
 ]
 

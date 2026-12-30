@@ -202,11 +202,10 @@ def _decode_ue8m0_scales(scale: torch.Tensor) -> torch.Tensor:
     return torch.exp2(exponent - 127.0)
 
 
-def _dequantize_blockfp8_source(
+def dequantize_blockfp8_source(
     group: dict[str, torch.Tensor], source_kwargs: dict[str, Any]
 ) -> torch.Tensor:
-    # Called after `_validate_blockfp8_source_group` checked the group against the
-    # claimed config.
+    """Expand a block-FP8 weight using its checkpoint scale layout."""
     weight, scale = group["weight"], group["scale"]
     scale_block_shape = _resolved_blockfp8_kwargs(source_kwargs)["scale_block_shape"]
     # The scale storage is the one source property no config field expresses: pow2
@@ -242,7 +241,7 @@ def _dequantize_source(
             )
         return weight
     if source == "blockfp8":
-        return _dequantize_blockfp8_source(group, source_kwargs)
+        return dequantize_blockfp8_source(group, source_kwargs)
     raise NotImplementedError(
         f"Not implemented to convert from quantization {_display_quant_name(source)} "
         f"on load"

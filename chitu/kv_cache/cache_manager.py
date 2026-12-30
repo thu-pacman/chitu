@@ -242,8 +242,12 @@ class PagedKVCacheManager(KVCacheManagerBase):
         number of metadata blocks being prepared; those managers honor
         ``required_identity_blocks`` in their override.
         """
+        # Equal placeholder token IDs can represent unrelated images. Keep
+        # visual requests private until block keys include a media identity.
         identities = self.identity_builder.make_identity_chain(
-            task, canonical_prefix_hashes=self.enable_prefix_caching
+            task,
+            canonical_prefix_hashes=self.enable_prefix_caching
+            and getattr(task, "pixel_values", None) is None,
         )
         if (
             required_identity_blocks is not None

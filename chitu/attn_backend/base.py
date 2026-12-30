@@ -330,18 +330,12 @@ class AttnBackend(abc.ABC):
             f"{type(self).__name__} does not implement local MLA for DCP"
         )
 
-    def mla(
-        self,
+    @staticmethod
+    def _unpack_mla_inputs(
         q_nope: torch.Tensor,
         q_pe: torch.Tensor | ColumnOddEvenSeparatedTensor,
-        kv_cache: KVCacheAccessor,
-        kv: PartialColumnOddEvenSeparatedTensor,
-        seq_len_delta: BatchedSeqLenDelta | BatchedSeqLenDeltaView,
-        causal: bool = False,
-        softmax_scale=None,
-        topk_indices: Optional[torch.Tensor] = None,
-        topk_page_table: Optional[torch.Tensor] = None,
-    ):
+        kv: torch.Tensor | PartialColumnOddEvenSeparatedTensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # If Q and K has the same layout on their columns, no matter what layout
         # they have, the result will be the same, because the operation between
         # Q and K is dot.
@@ -359,6 +353,22 @@ class AttnBackend(abc.ABC):
             raise NotImplementedError(f"Unsupported type {type(q_pe)} for q_pe")
         if not isinstance(kv, torch.Tensor):
             raise NotImplementedError(f"Unsupported type {type(kv)} for kv")
+
+        return q_pe, kv
+
+    def mla(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor | ColumnOddEvenSeparatedTensor,
+        kv_cache: KVCacheAccessor,
+        kv: torch.Tensor | PartialColumnOddEvenSeparatedTensor,
+        seq_len_delta: BatchedSeqLenDelta | BatchedSeqLenDeltaView,
+        causal: bool = False,
+        softmax_scale=None,
+        topk_indices: Optional[torch.Tensor] = None,
+        topk_page_table: Optional[torch.Tensor] = None,
+    ):
+        q_pe, kv = self._unpack_mla_inputs(q_nope, q_pe, kv)
 
         if self._should_use_dcp(kv_cache):
             # DCP partitions KV pages by owner, so every owner must compute all
@@ -1600,23 +1610,44 @@ class AttnBackend(abc.ABC):
             kv_cache.dcp_size,
             cache_tensor.shape[0],
         )
-        # Gather the query heads assigned to this DCP group.
-        q_nope_full, q_pe_full = self._all_gather_q(q_nope, q_pe, comm_group)
+        return self.mla_from_slots(
+            q_nope,
+            q_pe,
+            cache_tensor,
+            compact_indices,
+            topk_length,
+            softmax_scale=softmax_scale,
+            comm_group=comm_group,
+        )
+
+    def mla_from_slots(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        cache_tensor: torch.Tensor,
+        compact_indices: torch.Tensor,
+        topk_length: torch.Tensor,
+        *,
+        softmax_scale=None,
+        comm_group: Optional[CommGroup] = None,
+    ) -> torch.Tensor:
+        """Attend to compact physical KV slots, optionally combining DCP owners."""
+        if comm_group is not None:
+            q_nope, q_pe = self._all_gather_q(q_nope, q_pe, comm_group)
 
         # Compute local partial results for this rank
         partial_o, partial_lse = self.mla_dcp_local(
-            q_nope_full,
-            q_pe_full,
+            q_nope,
+            q_pe,
             cache_tensor,
             compact_indices,
             topk_length,
             softmax_scale=softmax_scale,
         )
 
-        # A2A communication: Get Complete Output for current head
-        output = dcp_exchange_and_combine_partials(partial_o, partial_lse, comm_group)
-
-        return output
+        if comm_group is None:
+            return partial_o
+        return dcp_exchange_and_combine_partials(partial_o, partial_lse, comm_group)
 
     def _mla_to_mqa(
         self,

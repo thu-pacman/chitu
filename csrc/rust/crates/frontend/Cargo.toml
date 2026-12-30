@@ -1,0 +1,17 @@
+[package]
+name = "chitu-rs-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Empty frontend implementation used to verify the Rust image build path"
+
+[lib]
+name = "chitu_rs_frontend"
+crate-type = ["rlib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["abi3-py310"], optional = true }
+
+[features]
+default = []
+python = ["dep:pyo3"]

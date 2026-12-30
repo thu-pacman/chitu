@@ -1678,11 +1678,34 @@ class Transformer(nn.Module):
         prev_h = prev_h_full[local_flat_indices]
         _ = self.layers[-1](x, freqs_cis, prev_h, is_mtp=False)
 
+    def _prefill_freqs(self, tokens, args) -> BatchedFreqsCis:
+        return self.prepare_freqs_cis()
+
+    def _run_residual_layers(self, layers, h, freqs_cis: BatchedFreqsCis):
+        residual = None
+        for layer in layers:
+            h, residual = layer(h, freqs_cis, residual=residual)
+        return h + residual if residual is not None else h
+
+    def _run_non_mtp_layers(self, h, freqs_cis: BatchedFreqsCis):
+        if self._layer_expects_residual_input():
+            return self._run_residual_layers(self.non_mtp_layers, h, freqs_cis)
+        for layer in self.non_mtp_layers:
+            h = layer(h, freqs_cis)
+        return h
+
+    def _post_decode(self, h):
+        if self.mtp_size > 1:
+            self.update_mtp_hidden_states(
+                self.norm(h, compute_dtype=h.dtype), is_draft=False
+            )
+        return self._post_layers(h).float()
+
     @torch.inference_mode()
     def prefill_no_pipeline(
         self, tokens: torch.Tensor, output_token_offsets: torch.Tensor, **args
     ) -> torch.Tensor:
-        freqs_cis = self.prepare_freqs_cis()
+        freqs_cis = self._prefill_freqs(tokens, args)
 
         delta_total = self.cache_dict["main"].seq_len_delta.delta_total_len
         tokens, _, freqs_cis = self.cp_context.split_prefill(
@@ -1700,17 +1723,7 @@ class Transformer(nn.Module):
 
         h = self._pre_layers(tokens, **args)
 
-        residual = None
-        for it, layer in enumerate(self.non_mtp_layers):
-            if self._layer_expects_residual_input():
-                if it == 0:
-                    h, residual = layer(h, freqs_cis)
-                else:
-                    h, residual = layer(h, freqs_cis, residual=residual)
-            else:
-                h = layer(h, freqs_cis)
-        if residual is not None:
-            h = h + residual
+        h = self._run_non_mtp_layers(h, freqs_cis)
         if self.mtp_size > 1:
             self.mtp_prefill(
                 x=self._pre_layers_mtp(tokens, **args),
@@ -1728,25 +1741,8 @@ class Transformer(nn.Module):
     @torch.inference_mode()
     def decode_no_pipeline(self, tokens, freqs_cis: BatchedFreqsCis):
         h = self._pre_layers(tokens)
-        residual = None
-        for it, layer in enumerate(self.non_mtp_layers):
-            if self._layer_expects_residual_input():
-                if it == 0:
-                    h, residual = layer(h, freqs_cis)
-                else:
-                    h, residual = layer(h, freqs_cis, residual=residual)
-            else:
-                h = layer(h, freqs_cis)
-        if residual is not None:
-            h = h + residual
-        if self.mtp_size > 1:
-            # 主模型 decode：一份 state 一个位置，写满 mtp_size 列
-            self.update_mtp_hidden_states(
-                self.norm(h, compute_dtype=h.dtype), is_draft=False
-            )
-        h = self._post_layers(h)
-        h = h.float()
-        return h
+        h = self._run_non_mtp_layers(h, freqs_cis)
+        return self._post_decode(h)
 
     @torch.inference_mode()
     def mtp_decode_no_pipeline(self, tokens, freqs_cis: BatchedFreqsCis):
@@ -2241,7 +2237,7 @@ class Transformer(nn.Module):
         output_token_offsets: torch.Tensor,
         **args,
     ) -> torch.Tensor:
-        freqs_cis = self.prepare_freqs_cis()
+        freqs_cis = self._prefill_freqs(tokens, args)
 
         delta_total = self.cache_dict["main"].seq_len_delta.delta_total_len
 
@@ -2282,17 +2278,7 @@ class Transformer(nn.Module):
                 is_decode_stage=False,
             )
 
-        residual = None
-        for it, layer in enumerate(self.non_mtp_layers):
-            if self._layer_expects_residual_input():
-                if it == 0:
-                    h, residual = layer(h, freqs_cis)
-                else:
-                    h, residual = layer(h, freqs_cis, residual=residual)
-            else:
-                h = layer(h, freqs_cis)
-        if residual is not None:
-            h = h + residual
+        h = self._run_non_mtp_layers(h, freqs_cis)
 
         if self.pp_stage == self.pp_end_stage:
             if self.mtp_size > 1:
@@ -2315,25 +2301,14 @@ class Transformer(nn.Module):
             h = self._pre_layers(tokens)
         else:
             h = tokens
-        residual = None
-        for it, layer in enumerate(self.non_mtp_layers):
-            if self._layer_expects_residual_input():
-                if it == 0:
-                    h, residual = layer(h, freqs_cis)
-                else:
-                    h, residual = layer(h, freqs_cis, residual=residual)
-            else:
-                h = layer(h, freqs_cis)
-        if residual is not None:
-            h = h + residual
-        if self.pp_stage == self.pp_end_stage:
-            if self.mtp_size > 1:
-                self.update_mtp_hidden_states(
-                    self.norm(h, compute_dtype=h.dtype), is_draft=False
-                )
-            h = self._post_layers(h)
-            h = h.float()
-        return h
+        h = self._run_non_mtp_layers(h, freqs_cis)
+        return self._post_decode(h) if self.pp_stage == self.pp_end_stage else h
+
+    def _run_empty_moe_layers(self, layers):
+        for it, layer in enumerate(layers):
+            if self.local_begin_layer_id + it < self.moe_impl.n_dense_layers:
+                continue
+            layer.mlp(self.dummy_input)
 
     @torch.inference_mode()
     def empty_prefill(self) -> torch.Tensor:
@@ -2347,10 +2322,7 @@ class Transformer(nn.Module):
                 self.embed_tokens_cum_num_tokens,
             )
         if self._requires_empty_token_collective():
-            for it, layer in enumerate(self.layers):
-                if self.local_begin_layer_id + it < self.moe_impl.n_dense_layers:
-                    continue
-                layer.mlp(self.dummy_input)
+            self._run_empty_moe_layers(self.layers)
         if (
             self.specialize_embed_tokens_lm_head_parallel
             and self.pp_stage == self.pp_end_stage
@@ -2385,11 +2357,7 @@ class Transformer(nn.Module):
                 self.global_embed_num_tokens,
                 self.embed_tokens_cum_num_tokens,
             )
-        layer_main = self.non_mtp_layers
-        for it, layer in enumerate(layer_main):
-            if self.local_begin_layer_id + it < self.moe_impl.n_dense_layers:
-                continue
-            layer.mlp(self.dummy_input)
+        self._run_empty_moe_layers(self.non_mtp_layers)
         if (
             self.specialize_embed_tokens_lm_head_parallel
             and self.pp_stage == self.pp_end_stage

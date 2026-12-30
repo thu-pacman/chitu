@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import accumulate
 from typing import Optional
 
 from chitu.moe.impl import MoEImplBase, MoEImplEP
@@ -74,6 +75,27 @@ def compute_layer_dist_in_pp(pp_size: int):
         if pp_size > 2 and num_layers_of_each_rank[0] > num_layers_of_each_rank[-2]:
             num_layers_of_each_rank[0] -= 1
             num_layers_of_each_rank[-2] += 1
+    if pp_size > 1 and getattr(args.models, "type", None) == "glm-5-4":
+        # Both passes use the same weights, residuals and sparse index groups.
+        # Move automatic cuts to a loop boundary so no activation has to travel
+        # backwards through the pipeline.
+        start = args.models.loop_prelude_layers
+        end = start + args.models.loop_layers
+        cuts = [0, *accumulate(num_layers_of_each_rank)]
+        for i in range(1, pp_size):
+            if start < cuts[i] < end:
+                if args.infer.pp_layer_partition is not None:
+                    raise ValueError(
+                        f"GLM-5.4 PP cannot split loop layers [{start}, {end})"
+                    )
+                cuts[i] = min(
+                    (start, end), key=lambda boundary: abs(cuts[i] - boundary)
+                )
+        num_layers_of_each_rank = [b - a for a, b in zip(cuts, cuts[1:])]
+        if min(num_layers_of_each_rank) <= 0:
+            raise ValueError(
+                f"Set infer.pp_layer_partition to keep GLM-5.4 layers [{start}, {end}) on one stage"
+            )
     return num_layers_of_each_rank
 
 

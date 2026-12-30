@@ -36,7 +36,7 @@ class CacheInfo:
     base_ptr: int = 0
     """Tensor GPU data_ptr."""
     layer_ids: list[int] = field(default_factory=list)
-    """Global layer IDs held by this rank (sorted ascending)."""
+    """Global layer IDs in the physical order of the local cache tensor."""
     layer_stride: int = 0
     """stride(0) × element_size (cross-layer byte stride)."""
     block_stride: int = 0

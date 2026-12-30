@@ -6,7 +6,7 @@ from typing import Optional
 import torch
 
 from chitu.batched_seq_len import BatchedSeqLenDelta
-from chitu.kv_cache import KVCacheAccessor, PagedKVCacheAccessor
+from chitu.kv_cache import DenseKVCacheAccessor, KVCacheAccessor, PagedKVCacheAccessor
 from .base import DSAIndexer
 
 from chitu.ops import (
@@ -15,6 +15,22 @@ from chitu.ops import (
     bf16_index_score_ragged_qk_dsv32,
     bf16_index_score_paged_kv,
 )
+
+
+def _indexer_pages(cache: KVCacheAccessor) -> PagedKVCacheAccessor:
+    """Expose each dense request as one page of the prepared batch."""
+    if isinstance(cache, DenseKVCacheAccessor):
+        keys = cache.kv["indexer_k"]
+        return PagedKVCacheAccessor(
+            block_table=torch.arange(
+                keys.shape[0], device=keys.device, dtype=torch.int32
+            )[:, None],
+            kv=cache.kv,
+            block_size=keys.shape[1],
+            use_i64_offsets=cache.use_i64_offsets,
+        )
+    assert isinstance(cache, PagedKVCacheAccessor)
+    return cache
 
 
 class BF16Indexer(DSAIndexer):
@@ -31,7 +47,7 @@ class BF16Indexer(DSAIndexer):
         """Append this step's indexer K (and scale) to the KV cache once."""
         delta_pos = seq_len_delta.delta_position_ids_tensor_device
         delta_seq = seq_len_delta.delta_seq_ids_tensor_device
-        assert isinstance(cache_accessor, PagedKVCacheAccessor)
+        cache_accessor = _indexer_pages(cache_accessor)
         append_to_paged_kv_cache(
             cache_accessor.kv["indexer_k"],
             cache_accessor.block_table,
@@ -59,7 +75,7 @@ class BF16Indexer(DSAIndexer):
         context_lens=None,
         score_width=None,
     ):
-        assert isinstance(cache_accessor, PagedKVCacheAccessor)
+        cache_accessor = _indexer_pages(cache_accessor)
         score_impl = {"torch_bf16": "torch", "triton_bf16": "triton"}[self.impl]
 
         if seq_len_delta.is_decode_stage or context_lens is not None:

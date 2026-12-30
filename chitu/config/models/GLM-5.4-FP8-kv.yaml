@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.4-FP8 weights with per-token FP8 MLA and indexer caches.
+defaults:
+  - GLM-5.4-FP8
+  - kv_quant: main_fp8_indexer_fp8
+  - _self_
+
+name: GLM-5.4-FP8-kv

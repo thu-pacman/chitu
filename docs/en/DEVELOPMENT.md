@@ -169,6 +169,8 @@ On other platforms, please get a PyTorch release from the vender.
 
 #### 4. Install chitu
 
+Install [rustup](https://rustup.rs/) before running the `pip install` commands below. `setup.py` automatically calls `script/build_rust.sh` during packaging to build the `chitu_rs` extension and leaves `chitu_rs.abi3.so` in the repository root; you do not need to run a build command separately. The Rust version is pinned by `csrc/rust/rust-toolchain.toml`, and rustup uses the matching toolchain automatically. If `chitu_rs.abi3.so` has already been built separately, set `CHITU_RUST_PREBUILT=1` to skip the compilation and package the existing file.
+
 **For NVIDIA platforms:**
 
 ```bash
@@ -259,6 +261,8 @@ Note:
 - You won't get the "editable" feature if you set both `-e` and `CHITU_WITH_CYTHON=1`. If you have accidentally done this and want to switch back, you will need to do `rm chitu/*.so`.
 
 ### Build for `.whl` Distribution
+
+`script/build_for_dist.sh` packages through `setup.py`, which automatically calls `script/build_rust.sh` to build the Rust extension (rustup is required). If `chitu_rs.abi3.so` has already been prebuilt, set `CHITU_RUST_PREBUILT=1` to package it without rebuilding.
 
 Run the following to build wheel files:
 

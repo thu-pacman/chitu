@@ -332,6 +332,58 @@ RUN flash_attn_cuda_archs="$(bash ./script/gen_flash_attn_cuda_archs.sh "${torch
 
 
 #####################################
+# Rust Extension Stage
+#
+# Builds the shared `chitu_rs` native library from the `chitu-rs-frontend` and
+# `chitu-rs-parse` crates; it becomes the top-level `chitu_rs` extension module. The stage starts from the same `base` image as the rest of the
+# image, so PyO3 sees the same Python and glibc the extensions will run with.
+# It needs no CUDA, so a change to kernels or Python dependencies leaves this
+# stage cached.
+#
+# The toolchain version comes from csrc/rust/rust-toolchain.toml, the same file
+# every dev box uses. rustup and the toolchain stay in this stage; only the built `.so` is copied into the source tree.
+FROM base AS rust_builder
+
+# The base image has no curl, which rustup's installer needs. Its /tmp is also
+# not writable by apt's sandbox user, so apt-key cannot create a temporary file
+# there; fix that before apt runs.
+RUN if ! command -v curl >/dev/null 2>&1; then \
+        chmod 1777 /tmp \
+        && apt-get update \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+WORKDIR /workspace/chitu
+COPY ./csrc/rust/rust-toolchain.toml ./csrc/rust/rust-toolchain.toml
+RUN version="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' csrc/rust/rust-toolchain.toml)" \
+    && base="https://mirrors.ustc.edu.cn/rust-static" \
+    && if ! curl -fsS --max-time 30 -o /dev/null "${base}/dist/channel-rust-${version}.toml"; then base="https://static.rust-lang.org"; fi \
+    && export RUSTUP_DIST_SERVER="${base}" RUSTUP_UPDATE_ROOT="${base}/rustup" \
+    && curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 5 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain "${version}"
+
+COPY ./script/build_rust.sh ./script/build_rust.sh
+COPY ./csrc/rust ./csrc/rust
+
+# Cache both the crate downloads and the compiled target directory: a change
+# that touches only Rust source then recompiles those crates and relinks, instead
+# of rebuilding every dependency. The cache mount is not part of the layer, so
+# copy the artifacts out in the same RUN.
+# --locked turns a stale Cargo.lock into a build failure instead of a silent
+# version bump.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=chitu-rust-target-root,target=/workspace/chitu/csrc/rust/target,sharing=locked \
+    PYO3_PYTHON="$(command -v python3 || command -v python)" \
+    PATH="/usr/local/cargo/bin:$PATH" \
+    bash script/build_rust.sh
+
+
+#####################################
 # Wheel build Stage
 #
 # This stage build wheel file of chitu.
@@ -341,6 +393,12 @@ ARG enable_cython
 
 WORKDIR /workspace/chitu
 COPY . .
+
+# The extension is a top-level module. The rust stage already built it at
+# the source root, so this stage only copies the prebuilt file and tells
+# setup.py to package it without rebuilding.
+COPY --from=rust_builder /workspace/chitu/chitu_rs.abi3.so ./chitu_rs.abi3.so
+ENV CHITU_RUST_PREBUILT=1
 
 # build wheel of chitu
 RUN ./script/build_for_dist.sh "${enable_cython}"
@@ -368,6 +426,7 @@ COPY --from=kernel_builder /tmp/kernel-wheels /tmp/kernel-wheels
 RUN --mount=from=wheel_builder,source=/tmp/wheels,target=/tmp/wheels \
   pip install --no-index --no-deps --force-reinstall /tmp/kernel-wheels/*.whl /tmp/wheels/*.whl \
   && rm -rf /tmp/kernel-wheels
+
 
 RUN rm -rf /tmp/*
 COPY ./test ./test

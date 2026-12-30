@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned so the image and every dev box compile with the same compiler. Bump it
+# deliberately: a new rustc can change codegen, which would move the benchmark
+# numbers we compare against.
+channel = "1.99.1"
+profile = "minimal"

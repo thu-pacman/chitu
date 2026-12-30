@@ -656,6 +656,7 @@ def apply_rotary_pos_emb_partial(
     k_rotary_end: Optional[int] = None,
     rotary_type: str = "separated",
     inplace: bool = True,
+    q_rotary_out: Optional[torch.Tensor] = None,
     impl: str = "auto",
 ) -> tuple[
     torch.Tensor | NativeLayoutTensor,
@@ -687,6 +688,13 @@ def apply_rotary_pos_emb_partial(
             `k.shape[-1]`.
         rotary_type: Rotary positional embedding type. See `apply_rotary_pos_emb` for details.
         inplace: If true, the operator may touch `q` and `k`.
+        q_rotary_out: Optional destination for the rotated part of `q`. Must have the
+            same shape as `q[..., q_rotary_begin:q_rotary_end]` and a contiguous last
+            dimension; it may be a column slice of a wider buffer. When given, the
+            rotary columns of `q` itself are left untouched and return value [3] is
+            this tensor (so return value [0] is only valid on its non-rotary columns).
+            The MLA decode path uses it to write q_pe straight into the FlashMLA
+            `[rows, h, 576]` query buffer. Requires `inplace=True`.
 
     Returns:
         [0]: Partially rotated query
@@ -717,6 +725,9 @@ def apply_rotary_pos_emb_partial(
     assert q.dtype == k.dtype
     assert freqs_cis.cos.dtype == freqs_cis.sin.dtype
 
+    if q_rotary_out is not None and not inplace:
+        raise ValueError("q_rotary_out requires inplace=True")
+
     if inplace:
         q_rotary_part = q[..., q_rotary_begin:q_rotary_end]
         k_rotary_part = k[..., k_rotary_begin:k_rotary_end]
@@ -724,13 +735,20 @@ def apply_rotary_pos_emb_partial(
             q_rotary_part,
             k_rotary_part,
             freqs_cis,
-            q_out=None,
+            q_out=q_rotary_out,
             k_out=None,
             rotary_type=rotary_type,
             impl=impl,
         )
 
-        if _uses_torch_npu_output_layout_impl(impl):
+        if q_rotary_out is not None:
+            # rotate q into a foreign (possibly strided) destination.
+            assert not _uses_torch_npu_output_layout_impl(impl)
+            assert q_rotary_out.shape == q_rotary_part.shape
+            assert q_rotary_out.stride(-1) == 1
+            q_rotary_part_out = q_rotary_out
+            k_rotary_part_out = k_rotary_part
+        elif _uses_torch_npu_output_layout_impl(impl):
             q_rotary_part_out = ColumnOddEvenSeparatedTensor(
                 plain_shape=q_rotary_part.shape, layout_tensor=q_rotary_part
             )

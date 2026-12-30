@@ -54,7 +54,12 @@ def _deepseek_v3_paged_block_size(args, attn_backend_type, *, cache_name: str):
     predicate=lambda args, cache_name: bool(
         cache_name == "indexer"
         and _normalize_model_type(getattr(getattr(args, "models", args), "type", None))
-        in (ModelType.DEEPSEEK_V3, ModelType.GLM_5_2, ModelType.KIMI_K3)
+        in (
+            ModelType.DEEPSEEK_V3,
+            ModelType.GLM_5_2,
+            ModelType.GLM_5_4,
+            ModelType.KIMI_K3,
+        )
         and getattr(getattr(args, "models", args), "index_head_dim", None)
     ),
     priority=2,
@@ -146,6 +151,7 @@ def glm5_next_indexer_cache_spec(args, attn_backend_type) -> KVCacheSpec:
         ModelType.KIMI_K2_5,
         ModelType.KIMI_K3,
         ModelType.GLM_5_2,
+        ModelType.GLM_5_4,
         ModelType.GLM_5_NEXT,
     ],
     priority=1,
@@ -162,6 +168,12 @@ def deepseek_v3_kv_cache_spec(args, attn_backend_type) -> KVCacheSpec:
         use_separated = attn_backend_type in [FlashInferBackend, TritonAttnBackend] or (
             attn_backend_type is NpuAttnBackend and args.infer.cache_type == "paged"
         )
+        if (
+            getattr(args.models, "type", None) == ModelType.GLM_5_4
+            and attn_backend_type is TritonAttnBackend
+        ):
+            # Both loop passes share a flat physical slot address space.
+            use_separated = False
         block_size = _deepseek_v3_paged_block_size(
             args, attn_backend_type, cache_name="main"
         )

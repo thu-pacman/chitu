@@ -183,6 +183,7 @@ extras_require = {
         + os.path.join(setup_dir, "third_party/nvidia/hard_fp4_kernels"),
     ],
     "scipy": ["scipy"],
+    "video": ["av"],
     "fast_hadamard_transform": [
         "fast-hadamard-transform @ file://localhost"
         + os.path.join(setup_dir, "third_party/nvidia/fast-hadamard-transform")

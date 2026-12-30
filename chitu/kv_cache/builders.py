@@ -34,7 +34,7 @@ from chitu.kv_cache.registry import (
     get_kv_cache_spec,
 )
 from chitu.kv_cache.utils import build_layer_id_map, build_layer_id_map_lastlayer
-from chitu.models.registry import ModelType
+from chitu.models.registry import OPTIONAL_VISION_MODELS, ModelType
 from chitu.utils import ceil_div
 from chitu.distributed.parallel_state import get_dcp_group
 
@@ -174,6 +174,7 @@ def build_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
     for _prio, pred, fn in _BUILDER_REGISTRY:
         if pred(args):
             bundle = fn(args, attn_backend_type)
+            _inject_multimodal_cache(args, bundle)
             _inject_mtp_cache(args, bundle)
             _inject_singleton_manager(args, bundle)
             return bundle
@@ -450,7 +451,7 @@ def build_mtp_cache(args):
 def _build_indexer_layer_id_map(args, *, layer_filter_fn=lambda x: x) -> GlobalLocalMap:
     """Map only layers that own indexer state for GLM shared-indexer models."""
     model_type = _normalize_model_type(getattr(args.models, "type", None))
-    if model_type not in {ModelType.GLM_5_2, ModelType.GLM_5_NEXT}:
+    if model_type not in {ModelType.GLM_5_2, ModelType.GLM_5_4, ModelType.GLM_5_NEXT}:
         return build_layer_id_map(args, layer_filter_fn=layer_filter_fn)
 
     n_layers = int(args.models.n_layers)
@@ -580,35 +581,23 @@ def _attach_indexer_cache_managers(
         ), f"{indexer.num_blocks} vs {main_cache.num_blocks}"
 
 
-def _build_multimodal_cache(
-    args,
-    base_cache,
-):
-    """
-    Initialize the multimodal cache manager for Qwen3-VL / Qwen3.5 models.
-    """
-    if args.models.type not in {
-        ModelType.HF_QWEN3_VL,
-        ModelType.HF_QWEN3_VL_MOE,
-        ModelType.HF_QWEN3_5,
-        ModelType.GLM_5_NEXT,
-        ModelType.KIMI_K3,
-    }:
-        return None
+def _inject_multimodal_cache(args, bundle: CacheBuildBundle) -> None:
+    """Allocate the shared paged vision feature cache when the encoder is enabled."""
+    if args.models.type == ModelType.GLM_5_4 and bundle.cache_type != "paged":
+        return
+    if args.models.type in OPTIONAL_VISION_MODELS:
+        if args.infer.language_model_only:
+            return
+    elif args.models.type not in {ModelType.HF_QWEN3_VL, ModelType.HF_QWEN3_VL_MOE}:
+        return
 
-    if (
-        args.models.type
-        in [ModelType.HF_QWEN3_5, ModelType.GLM_5_NEXT, ModelType.KIMI_K3]
-        and args.infer.language_model_only
-    ):
-        return None
-
-    if args.infer.enable_prefix_caching:
+    if args.infer.enable_prefix_caching and args.models.type != ModelType.GLM_5_4:
         raise Exception(
             "Temporarily, MMPagedKVCache does not yet support prefix caching."
         )
 
-    spec = get_kv_cache_spec(args, None, cache_name="multimodal")
+    base_cache = bundle.cache_dict[MAIN_CACHE_NAME]
+    spec = get_kv_cache_spec(args, None, cache_name=MULTIMODAL_CACHE_NAME)
 
     block_size = (
         int(spec.block_size)
@@ -624,7 +613,7 @@ def _build_multimodal_cache(
             "Multimodal model detected but args.models.vision_config is missing; "
             "skipping multimodal cache."
         )
-        return None
+        return
 
     max_vision_token = int(getattr(vision_cfg, "max_vision_tokens", 16384))
     max_pict_token_num = min(max_vision_token, args.infer.max_seq_len)
@@ -637,7 +626,7 @@ def _build_multimodal_cache(
 
     layer_id_map = GlobalLocalMap.from_range(0, 1)
 
-    return MMPagedKVCache(
+    bundle.cache_dict[MULTIMODAL_CACHE_NAME] = MMPagedKVCache(
         layer_id_map,
         num_hot_req=num_hot_req,
         max_seq_len=args.infer.max_seq_len,
@@ -802,9 +791,6 @@ def _build_glm5_next_cache_managers(args, attn_backend_type) -> CacheBuildBundle
         "main": main_cache,
         "linear": _build_linear_cache(args, layer_filter_fn=filter_linear),
     }
-    mm_cache = _build_multimodal_cache(args, main_cache)
-    if mm_cache is not None:
-        cache_dict["multimodal"] = mm_cache
     indexer = _build_indexer_cache(args, layer_filter_fn=filter_sparse)
     _attach_indexer_cache_managers(args, main_cache, main_managers, cache_dict, indexer)
     return CacheBuildBundle(
@@ -848,10 +834,6 @@ def _build_qwen3_5_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
             main_block_size=_main_cache_block_size(main_cache),
         ),
     }
-
-    mm_cache = _build_multimodal_cache(args, main_cache)
-    if mm_cache is not None:
-        cache_dict[MULTIMODAL_CACHE_NAME] = mm_cache
 
     return CacheBuildBundle(
         cache_type=args.infer.cache_type,
@@ -902,9 +884,6 @@ def _build_kimi_k3_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
         _attach_indexer_cache_managers(
             args, main_cache, main_managers, cache_dict, indexer
         )
-    mm_cache = _build_multimodal_cache(args, main_cache)
-    if mm_cache is not None:
-        cache_dict[MULTIMODAL_CACHE_NAME] = mm_cache
     return CacheBuildBundle(
         cache_type=args.infer.cache_type,
         cache_dict=cache_dict,
@@ -912,10 +891,20 @@ def _build_kimi_k3_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
     )
 
 
+def _mla_cache_layers(params, layers: Iterable[int]) -> Iterable[int]:
+    """Keep GLM-5.4's two KV banks adjacent, reserving n_layers for MTP."""
+    for layer_id in layers:
+        yield layer_id
+        if params.type == ModelType.GLM_5_4:
+            offset = layer_id - params.loop_prelude_layers
+            if 0 <= offset < params.loop_layers:
+                yield params.n_layers + 1 + offset
+
+
 @register_cache_manager_builder(
     predicate=lambda args: (
         _normalize_model_type(getattr(args.models, "type", None))
-        in {ModelType.DEEPSEEK_V3, ModelType.GLM_5_2}
+        in {ModelType.DEEPSEEK_V3, ModelType.GLM_5_2, ModelType.GLM_5_4}
         and getattr(args.models, "index_head_dim", None)
     ),
     priority=1,
@@ -923,9 +912,12 @@ def _build_kimi_k3_cache_managers(args, attn_backend_type) -> CacheBuildBundle:
 def _build_deepseek_v3_with_indexer_cache_managers(
     args, attn_backend_type
 ) -> CacheBuildBundle:
-    main_cache, main_managers = _build_main_cache_bundle(args, attn_backend_type)
+    main_cache, main_managers = _build_main_cache_bundle(
+        args,
+        attn_backend_type,
+        layer_filter_fn=lambda layers: _mla_cache_layers(args.models, layers),
+    )
     cache_dict = {MAIN_CACHE_NAME: main_cache}
-
     indexer = _build_indexer_cache(args)
     _attach_indexer_cache_managers(args, main_cache, main_managers, cache_dict, indexer)
 
@@ -956,27 +948,6 @@ def _build_minimax_m3_with_indexer_cache_managers(
         args, layer_filter_fn=minimax_m3_indexer_layer_filter(args)
     )
     _attach_indexer_cache_managers(args, main_cache, main_managers, cache_dict, indexer)
-
-    return CacheBuildBundle(
-        cache_type=args.infer.cache_type,
-        cache_dict=cache_dict,
-        cache_managers=main_managers,
-    )
-
-
-@register_cache_manager_builder(
-    model_types=[ModelType.HF_QWEN3_VL, ModelType.HF_QWEN3_VL_MOE],
-    priority=0,
-)
-def _build_default_with_multimodal_cache_managers(
-    args, attn_backend_type
-) -> CacheBuildBundle:
-    main_cache, main_managers = _build_main_cache_bundle(args, attn_backend_type)
-    cache_dict = {MAIN_CACHE_NAME: main_cache}
-
-    mm_cache = _build_multimodal_cache(args, main_cache)
-    if mm_cache is not None:
-        cache_dict[MULTIMODAL_CACHE_NAME] = mm_cache
 
     return CacheBuildBundle(
         cache_type=args.infer.cache_type,
