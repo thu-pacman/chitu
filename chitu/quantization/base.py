@@ -2,11 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 from typing_extensions import override
 import itertools
 import plum
 import torch
+
+if TYPE_CHECKING:
+    from chitu.distributed.comm_group import CommGroup
 
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.quant_kwargs import WEIGHT_KWARGS
@@ -53,6 +56,32 @@ class QuantizedLinearBase(QuantizedModuleBase):
 
     Defines the interface that all quantized linear implementations must follow.
     """
+
+    # Set to True by implementations that provide `forward_parallel`, so the
+    # parallel linear mixins route tp_size > 1 through it instead of `forward`.
+    supports_forward_parallel: bool = False
+
+    def forward_parallel(
+        self,
+        x: torch.Tensor,
+        group: "CommGroup",
+        *,
+        row_parallel: bool,
+        input_is_parallel: bool = False,
+        reduce_output: bool = True,
+        has_bias: bool = False,
+        dst: int = -1,
+    ) -> torch.Tensor:
+        """TP-aware forward for `supports_forward_parallel` implementations.
+
+        `row_parallel` is True when K is split (row parallel) and False when N
+        is split (column parallel). The remaining arguments follow the
+        `RowParallelLinearMixIn.forward` contract: `input_is_parallel` tells
+        whether `x` is already split along K, `reduce_output=False` returns the
+        rank-local partial output for the caller to reduce, `has_bias` tells
+        whether the global layer has a bias, and `dst` selects the reduce root.
+        """
+        raise NotImplementedError
 
     def __init__(
         self,

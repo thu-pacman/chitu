@@ -267,9 +267,8 @@ class ColumnParallelLinearMixIn:
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # A quantized projection may need the global output width for its
         # local computation. Gathering the result remains the mixin's job.
-        column_forward = getattr(super(), "forward_parallel", None)
-        if self.tp_size > 1 and column_forward is not None:
-            y = column_forward(x, self.tp_group, row_parallel=False)
+        if self.tp_size > 1 and getattr(self, "supports_forward_parallel", False):
+            y = super().forward_parallel(x, self.tp_group, row_parallel=False)
         else:
             y = super().forward(x)
         if self.gather_output and self.tp_size > 1:
@@ -446,9 +445,8 @@ class RowParallelLinearMixIn:
     def forward(self, x: torch.Tensor, dst=-1) -> torch.Tensor:
         # A projection that reduces accumulators before converting to the
         # output dtype must own both input partitioning and output reduction.
-        row_forward = getattr(super(), "forward_parallel", None)
-        if self.tp_size > 1 and row_forward is not None:
-            return row_forward(
+        if self.tp_size > 1 and getattr(self, "supports_forward_parallel", False):
+            return super().forward_parallel(
                 x,
                 self.tp_group,
                 row_parallel=True,

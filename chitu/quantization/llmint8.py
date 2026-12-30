@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import torch
 import torch.distributed as dist
+from typing_extensions import override
 
 from chitu.optdep import bitsandbytes as bnb
 from chitu.quant_kwargs import resolve_quant_defaults, WEIGHT_KWARGS
@@ -22,6 +23,8 @@ class LLMInt8Linear(QuantizedLinearBase):
     """
     8-bit linear layer implementation using bitsandbytes.
     """
+
+    supports_forward_parallel = True
 
     def __init__(
         self,
@@ -128,6 +131,7 @@ class LLMInt8Linear(QuantizedLinearBase):
         quantized, scales, _ = bnb.functional.int8_vectorwise_quant(weight)
         return quantized[:, : self.in_features].contiguous(), scales
 
+    @override
     def forward_parallel(
         self,
         x: torch.Tensor,
