@@ -184,6 +184,11 @@ def merged_q_nope_pe_view(
     return merged if merged.is_contiguous() else None
 
 
+def _merge_q_nope_pe(q_nope: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
+    merged = merged_q_nope_pe_view(q_nope, q_pe)
+    return merged if merged is not None else torch.cat((q_nope, q_pe), dim=-1)
+
+
 class FlashMLABackend(TritonAttnBackend):
     def __init__(
         self,
@@ -236,6 +241,7 @@ class FlashMLABackend(TritonAttnBackend):
         # flash_mla metadata
         self.metadata_prefill = None
         self.metadata_decode = None
+        self._compact_metadata: dict = {}
         self.num_splits = None
         # 海光使用旧版 FlashMLA：prefill 与 decode 的 num_splits 需分别保存；decode 侧走 CUDA graph 静态缓冲
         self.num_splits_prefill = None
@@ -728,15 +734,25 @@ class FlashMLABackend(TritonAttnBackend):
             softmax_scale = (self.qk_nope_head_dim + q_pe.shape[-1]) ** -0.5
 
         if self.use_fp8_cache:
-            metadata = (
-                self.hygon_metadata_decode if is_hygon() else self.metadata_decode
-            )
+            q = self.pad_h_q(_merge_q_nope_pe(q_nope, q_pe), *q_nope.shape[:2])
+            if has_flash_mla_sched_meta:
+                # Compact rows have no cache_seqlens or topk_length. Within
+                # one step the plan depends only on the shapes. The loop's
+                # additional window can change the index width.
+                key = (q.shape[:2], kv_cache.size(1), flash_indices.size(-1))
+                if key not in self._compact_metadata:
+                    self._compact_metadata[key], _ = flash_mla.get_mla_metadata()
+                metadata = self._compact_metadata[key]
+            else:
+                metadata = (
+                    self.hygon_metadata_decode if is_hygon() else self.metadata_decode
+                )
             if metadata is None:
                 raise RuntimeError("miss metadata to run FP8 attention")
             # Treat each query row as an independent single-token batch item.
             # -1 indices carry validity without changing shared scheduler metadata.
             output, lse = flash_mla.flash_mla_with_kvcache(
-                q=torch.cat((q_nope, q_pe), dim=-1).unsqueeze(1),
+                q=q.unsqueeze(1),
                 k_cache=kv_cache.unsqueeze(2),
                 block_table=None,
                 head_dim_v=512,
@@ -747,7 +763,8 @@ class FlashMLABackend(TritonAttnBackend):
                 indices=flash_indices.unsqueeze(1),
                 softmax_scale=softmax_scale,
             )
-            output, lse = output.squeeze(1), lse.squeeze(-1)
+            output = output[:, 0, : q_nope.shape[1]]
+            lse = lse[:, : q_nope.shape[1], 0]
         elif (
             hasattr(flash_mla, "flash_mla_sparse_fwd_split_q")
             and q_nope.shape[1] == 64
@@ -769,7 +786,7 @@ class FlashMLABackend(TritonAttnBackend):
             # kernel accepts the concatenated 576-wide Q and the same topk_length,
             # so the DCP partial result is unchanged.
             output, lse = self.flashmla_sparse_fwd_bf16(
-                torch.cat((q_nope, q_pe), dim=-1),
+                _merge_q_nope_pe(q_nope, q_pe),
                 kv_cache,
                 softmax_scale,
                 flash_indices,
@@ -1757,6 +1774,8 @@ class FlashMLABackend(TritonAttnBackend):
         if not self.use_fp8_cache:  # bf16不需要走prepare metadata
             return
 
+        self._compact_metadata.clear()
+
         # fp8 sparse attn
         # prefill does not go through graph
         if is_hygon() or is_muxi():
@@ -1887,6 +1906,7 @@ class FlashMLABackend(TritonAttnBackend):
         block_size,
         softmax_scale=None,
     ):
+        self._compact_metadata.clear()
         # metadata is not necessary when decoding with bf16 sparse attn
         if not self.use_fp8_cache and self.index_topk is not None:
             return
@@ -1984,11 +2004,8 @@ class FlashMLABackend(TritonAttnBackend):
                     seq_len_delta,
                     softmax_scale,
                 )
-            q_nope_pe = merged_q_nope_pe_view(q_nope, q_pe)
-            if q_nope_pe is None:
-                q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
             return self.flashmla_dense_fwd_bf16(
-                q_nope_pe,
+                _merge_q_nope_pe(q_nope, q_pe),
                 kv_lora_k_pe,
                 kv_cache.block_table,
                 seq_len_delta,
@@ -2060,9 +2077,8 @@ class FlashMLABackend(TritonAttnBackend):
                     seq_len_delta,
                     softmax_scale,
                 )
-            q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
             return self.flashmla_sparse_fwd_fp8(
-                q_nope_pe,
+                _merge_q_nope_pe(q_nope, q_pe),
                 kv_lora_k_pe,
                 topk_indices,
                 kv_cache.block_table,
@@ -2080,11 +2096,8 @@ class FlashMLABackend(TritonAttnBackend):
                 topk_indices,
             )
 
-        q_nope_pe = merged_q_nope_pe_view(q_nope, q_pe)
-        if q_nope_pe is None:
-            q_nope_pe = torch.cat([q_nope, q_pe], dim=-1)
         return self.flashmla_sparse_fwd_bf16(
-            q_nope_pe,
+            _merge_q_nope_pe(q_nope, q_pe),
             kv_lora_k_pe,
             softmax_scale,
             topk_indices,

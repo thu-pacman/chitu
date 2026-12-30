@@ -63,7 +63,7 @@ POST /v1/chat/completions
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `role` | `string` | `"user"` | 消息作者的角色，例如 "system"、"user"、"assistant" 或 "tool"。 |
-| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock]` \| `null` | `"hello, who are you"` | 消息内容。可以是字符串、内容块，或为兼容性设置为 null。 |
+| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock \| MessageVideoURLContentBlock]` \| `null` | `"hello, who are you"` | 消息内容。可以是字符串、内容块，或为兼容性设置为 null。 |
 | `reasoning_content` | `string` \| `null` | `null` | 消息中携带的推理或思考内容。 |
 | `tool_calls` | `list[ChoiceToolCall]` | `[]` | assistant 消息发起的工具调用。 |
 | `tool_call_id` | `string` \| `null` | `null` | 该 tool 消息所回复的工具调用 ID。 |
@@ -81,6 +81,13 @@ POST /v1/chat/completions
 |---|---|---|---|
 | `type` | `image_url` | `"image_url"` | 图片 URL 内容块。 |
 | `image_url` | `string` \| `object` | **必填** | 图片 URL 或图片 URL 对象。 |
+
+#### `MessageVideoURLContentBlock` 对象
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `type` | `video_url` | `"video_url"` | 视频内容块。 |
+| `video_url` | `string` \| `dict[str, string]` | **必填** | GLM-5.4 的 Base64 视频数据 URL 或 URL 对象。 |
 
 #### `ChoiceToolCall` 对象
 
@@ -469,7 +476,7 @@ POST /tokenize
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `role` | `string` | `"user"` | 消息作者的角色，例如 "system"、"user"、"assistant" 或 "tool"。 |
-| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock]` \| `null` | `"hello, who are you"` | 消息内容。可以是字符串、内容块，或为兼容性设置为 null。 |
+| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock \| MessageVideoURLContentBlock]` \| `null` | `"hello, who are you"` | 消息内容。可以是字符串、内容块，或为兼容性设置为 null。 |
 | `reasoning_content` | `string` \| `null` | `null` | 消息中携带的推理或思考内容。 |
 | `tool_calls` | `list[ChoiceToolCall]` | `[]` | assistant 消息发起的工具调用。 |
 | `tool_call_id` | `string` \| `null` | `null` | 该 tool 消息所回复的工具调用 ID。 |
@@ -487,6 +494,13 @@ POST /tokenize
 |---|---|---|---|
 | `type` | `image_url` | `"image_url"` | 图片 URL 内容块。 |
 | `image_url` | `string` \| `object` | **必填** | 图片 URL 或图片 URL 对象。 |
+
+#### `MessageVideoURLContentBlock` 对象
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `type` | `video_url` | `"video_url"` | 视频内容块。 |
+| `video_url` | `string` \| `dict[str, string]` | **必填** | GLM-5.4 的 Base64 视频数据 URL 或 URL 对象。 |
 
 #### `ChoiceToolCall` 对象
 

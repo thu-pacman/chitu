@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Qingcheng.AI
+#
+# SPDX-License-Identifier: Apache-2.0
+
+defaults:
+  # GLM-5.4 and MiniMax-M3 use the same 1x32 MXFP8 with E8M0 scales on weights and activations.
+  - weight_act_quant: blockfp8_m3
+  - _self_
+
+name: GLM-5.4
+type: glm-5-4
+source: "https://huggingface.co/zai-org/GLM-5.4"
+tokenizer_type: hf
+processor_path: null
+vision_config: "$(config.json:vision_config)"
+image_token_id: "$(config.json:image_token_id)"
+mrope_section: "$(config.json:text_config.rope_parameters.mrope_section)"
+vocab_size: "$(config.json:text_config.vocab_size)"
+dim: "$(config.json:text_config.hidden_size)"
+inter_dim: "$(config.json:text_config.intermediate_size)"
+moe_inter_dim: "$(config.json:text_config.moe_intermediate_size)"
+n_layers: "$(config.json:text_config.num_hidden_layers)"
+n_dense_layers: "$(config.json:text_config.first_k_dense_replace)"
+n_heads: "$(config.json:text_config.num_attention_heads)"
+n_routed_experts: "$(config.json:text_config.n_routed_experts)"
+n_shared_experts: "$(config.json:text_config.n_shared_experts)"
+n_activated_experts: "$(config.json:text_config.num_experts_per_tok)"
+n_expert_groups: "$(config.json:text_config.n_group)"
+n_limited_groups: 1
+route_scale: "$(config.json:text_config.routed_scaling_factor)"
+score_func: "$(config.json:text_config.scoring_func)"
+norm_topk_prob: "$(config.json:text_config.norm_topk_prob)"
+q_lora_rank: "$(config.json:text_config.q_lora_rank)"
+kv_lora_rank: "$(config.json:text_config.kv_lora_rank)"
+qk_nope_head_dim: "$(config.json:text_config.qk_nope_head_dim)"
+qk_rope_head_dim: "$(config.json:text_config.qk_rope_head_dim)"
+v_head_dim: "$(config.json:text_config.v_head_dim)"
+rope_theta: "$(config.json:text_config.rope_parameters.rope_theta)"
+rope_factor: 1
+index_head_dim: "$(config.json:text_config.index_head_dim)"
+index_n_heads: "$(config.json:text_config.index_n_heads)"
+index_topk: "$(config.json:text_config.index_topk)"
+index_rope_layout: "interleaved"
+index_norm_dtype: bfloat16
+rms_norm_dtype: bfloat16
+rms_norm_eps: "$(config.json:text_config.rms_norm_eps)"
+mtp_tie_word_embeddings: True
+mtp_tie_lm_head: True
+eos_token_id: "$(config.json:text_config.eos_token_id)"
+tool_parser: GLM47ToolParser
+reasoning_type: forced
+indexer_types: "$(config.json:text_config.indexer_types)"
+index_share_for_mtp_iteration: "$(config.json:text_config.index_share_for_mtp_iteration)"
+loop_prelude_layers: "$(config.json:text_config.loop_prelude_layers)"
+loop_layers: "$(config.json:text_config.loop_layers)"
+loop_coda_layers: "$(config.json:text_config.loop_coda_layers)"
+loop_cycles: "$(config.json:text_config.loop_cycles)"
+loop_swa_window: "$(config.json:text_config.loop_swa_window)"

@@ -95,7 +95,9 @@ def _mla_attn_kernel(
         split_kv_id = split_kv_id.to(tl.int64)
 
     cur_batch_seq_len = tl.load(B_seq_len + cur_batch)
-    if INDEX_TOPK is not None:
+    # Without a page table, Topk_indices already contains compact physical
+    # slots and B_seq_len is the number of valid slots in each row.
+    if INDEX_TOPK is not None and Req_to_tokens is not None:
         cur_batch_seq_len_maybe_topk = INDEX_TOPK
     else:
         cur_batch_seq_len_maybe_topk = cur_batch_seq_len
@@ -135,21 +137,20 @@ def _mla_attn_kernel(
     if split_kv_end > split_kv_start:
         for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            offs_n_mask_maybe_topk = offs_n < split_kv_end
+            offs_n_maybe_topk = offs_n
+            block_valid = True
             if INDEX_TOPK is not None:
                 offs_n_maybe_topk = tl.load(
                     Topk_indices + cur_batch * stride_topk_indices_bs + offs_n,
-                    mask=offs_n < split_kv_end,
+                    mask=offs_n_mask_maybe_topk,
+                    other=0,
                 )
-                offs_n_mask_maybe_topk = (offs_n < split_kv_end) & (
-                    offs_n_maybe_topk < cur_batch_seq_len
-                )
-                block_valid = tl.reduce(
-                    offs_n_mask_maybe_topk, axis=None, combine_fn=triton_or
-                )
-            else:
-                offs_n_maybe_topk = offs_n
-                offs_n_mask_maybe_topk = offs_n < split_kv_end
-                block_valid = True
+                if Req_to_tokens is not None:
+                    offs_n_mask_maybe_topk &= offs_n_maybe_topk < cur_batch_seq_len
+                    block_valid = tl.reduce(
+                        offs_n_mask_maybe_topk, axis=None, combine_fn=triton_or
+                    )
 
             if USE_I64_OFFSET:
                 offs_n_maybe_topk = offs_n_maybe_topk.to(tl.int64)
@@ -157,16 +158,19 @@ def _mla_attn_kernel(
             if block_valid:
                 any_block_valid = True
 
-                kv_page_number = tl.load(
-                    Req_to_tokens
-                    + stride_req_to_tokens_bs * cur_batch
-                    + offs_n_maybe_topk // PAGE_SIZE,
-                    mask=offs_n_mask_maybe_topk,
-                    other=0,
-                )
-                if USE_I64_OFFSET:
-                    kv_page_number = kv_page_number.to(tl.int64)
-                kv_loc = kv_page_number * PAGE_SIZE + offs_n_maybe_topk % PAGE_SIZE
+                if Req_to_tokens is None:
+                    kv_loc = offs_n_maybe_topk
+                else:
+                    kv_page_number = tl.load(
+                        Req_to_tokens
+                        + stride_req_to_tokens_bs * cur_batch
+                        + offs_n_maybe_topk // PAGE_SIZE,
+                        mask=offs_n_mask_maybe_topk,
+                        other=0,
+                    )
+                    if USE_I64_OFFSET:
+                        kv_page_number = kv_page_number.to(tl.int64)
+                    kv_loc = kv_page_number * PAGE_SIZE + offs_n_maybe_topk % PAGE_SIZE
                 offs_k_c = kv_loc[None, :] * stride_kv_c_bs + offs_d_ckv[:, None]
                 k_c = tl.load(
                     Kv_c_cache + offs_k_c,
@@ -254,7 +258,7 @@ def _mla_attn(
         q_pe.stride(1),
         kv_c_cache.stride(-2),
         k_pe_cache.stride(-2),
-        req_to_tokens.stride(0),
+        req_to_tokens.stride(0) if req_to_tokens is not None else 0,
         attn_logits.stride(0),
         attn_logits.stride(1),
         attn_logits.stride(2),
@@ -489,6 +493,7 @@ def _mla_softmax_reducev_kernel(
     B_seq_len,
     B_last_pos_id,
     O,
+    Lse,
     Topk_indices,
     stride_l_b,
     stride_l_h,
@@ -560,6 +565,9 @@ def _mla_softmax_reducev_kernel(
             e_sum = e_sum * old_scale + exp_logic
             e_max = n_e_max
 
+    if Lse is not None:
+        tl.store(Lse + cur_batch * tl.num_programs(1) + cur_head, e_max + tl.log(e_sum))
+        e_sum = tl.where(e_sum > 0, e_sum, 1.0)
     tl.store(
         O + cur_batch * stride_o_b + cur_head * stride_o_h + offs_d_ckv,
         acc / e_sum,
@@ -574,6 +582,7 @@ def _mla_softmax_reducev(
     num_kv_splits,
     topk_indices,
     INDEX_DTYPE=tl.int32,
+    lse=None,
 ):
     batch_size, head_num, head_dim_ckv = o.shape[0], o.shape[1], o.shape[2]
     grid = (batch_size, head_num)
@@ -582,6 +591,7 @@ def _mla_softmax_reducev(
         b_seq_len,
         b_last_pos_id,
         o,
+        lse,
         topk_indices,
         logits.stride(0),
         logits.stride(1),
@@ -614,6 +624,7 @@ def mla_decode_paged_kv_triton(
     page_size,
     topk_indices,
     use_i64_offsets: bool = False,
+    lse=None,
 ):
     assert num_kv_splits == attn_logits.shape[2]
     INDEX_DTYPE = (
@@ -641,8 +652,9 @@ def mla_decode_paged_kv_triton(
         b_seq_len,
         None,
         num_kv_splits,
-        topk_indices,
+        topk_indices if req_to_tokens is not None else None,
         INDEX_DTYPE=INDEX_DTYPE,
+        lse=lse,
     )
 
 

@@ -20,9 +20,9 @@ from .bf16_backend import BF16Indexer
 
 
 def _validate_torch_bf16_indexer_config(args):
-    if args.infer.cache_type != "paged":
+    if args.infer.cache_type not in ("paged", "skew"):
         raise ValueError(
-            f"indexer_type=torch_bf16 only supports cache_type=paged, but got {args.infer.cache_type}"
+            f"indexer_type=torch_bf16 requires cache_type=paged or skew, but got {args.infer.cache_type}"
         )
 
 

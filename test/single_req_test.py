@@ -76,7 +76,7 @@ msgs_vl = [
 
 
 def use_long_context_msgs(model_type: str) -> bool:
-    return model_type in {"deepseek-v3", "deepseek-v4", "glm-5-2"}
+    return model_type in {"deepseek-v3", "deepseek-v4", "glm-5-2", "glm-5-4"}
 
 
 # --- “电话本”测试 ---------------------------------

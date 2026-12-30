@@ -436,18 +436,18 @@ def pin_assistant_reasoning_content(dialog: Dialog) -> list[Message]:
     return new_dialog
 
 
-def normalize_dialog(dialog):
+def normalize_dialog(dialog, convert_block=None):
     new_dialog = []
     for message in dialog:
-        if isinstance(message.get("content"), str):
-            new_dialog.append(
-                {
-                    "role": message["role"],
-                    "content": [{"type": "text", "text": message["content"]}],
-                }
-            )
-        else:
-            new_dialog.append(message)
+        content = message.get("content")
+        if isinstance(content, str):
+            message = {**message, "content": [{"type": "text", "text": content}]}
+        elif isinstance(content, list) and convert_block is not None:
+            message = {
+                **message,
+                "content": [convert_block(block) for block in content],
+            }
+        new_dialog.append(message)
     return new_dialog
 
 
@@ -482,6 +482,73 @@ def _extract_vision_outputs(result):
         result["input_ids"].reshape(-1).tolist(),
         pv,
         result[grid_thw_key],
+    )
+
+
+def _prepare_glm54_videos(dialog, processor, kwargs):
+    """Convert inline OpenAI video blocks to sampled frames and timestamps."""
+    metadata = []
+
+    def convert(block):
+        if not isinstance(block, dict) or block.get("type") != "video_url":
+            return block
+        import base64
+        from io import BytesIO
+        from transformers.video_utils import read_video_pyav
+
+        url = block["video_url"]
+        if isinstance(url, dict):
+            url = url["url"]
+        header, _, data = url.partition(",")
+        if not header.startswith("data:video/") or not header.endswith(";base64"):
+            raise ValueError("GLM-5.4 video_url requires a base64 video data URL")
+        frames, info = read_video_pyav(
+            BytesIO(base64.b64decode(data, validate=True)),
+            sample_indices_fn=processor.video_processor.sample_frames,
+        )
+        metadata.append(info)
+        return {"type": "video", "video": frames}
+
+    messages = normalize_dialog(dialog, convert)
+    if metadata:
+        processor_kwargs = dict(kwargs.get("processor_kwargs", {}))
+        processor_kwargs.update(video_metadata=metadata, do_sample_frames=False)
+        kwargs = {**kwargs, "processor_kwargs": processor_kwargs}
+    return messages, kwargs
+
+
+def _extract_glm54_vision(result):
+    """Order images and timestamp-separated video frames by prompt position."""
+    import torch
+
+    types = result["mm_token_type_ids"].flatten()
+    starts = torch.where(
+        (types != 0) & (types != torch.nn.functional.pad(types[:-1], (1, 0)))
+    )[0]
+    if "pixel_values_videos" not in result:
+        tokens, pixels, grid = _extract_vision_outputs(result)
+        return tokens, pixels, torch.column_stack((grid, starts))
+
+    media = {}
+    for kind, pixels, grids in (
+        (1, "pixel_values", "image_grid_thw"),
+        (2, "pixel_values_videos", "video_grid_thw"),
+    ):
+        if pixels not in result:
+            continue
+        grid = result[grids]
+        # The GLM processor wraps each temporal patch in its own image span.
+        grid = grid.repeat_interleave(grid[:, 0], dim=0)
+        grid[:, 0] = 1
+        chunks = result[pixels].flatten(1).split(grid.prod(-1).tolist())
+        media[kind] = iter(zip(chunks, grid))
+    images, grids = zip(*(next(media[kind]) for kind in types[starts].tolist()))
+    # Keep absolute starts across chunk boundaries, even on pipeline ranks
+    # that receive hidden states without the original token IDs.
+    return (
+        result["input_ids"].flatten().tolist(),
+        torch.cat(images),
+        torch.column_stack((torch.stack(grids), starts)),
     )
 
 
@@ -566,12 +633,23 @@ class ChatFormatHF:
         dialog: Dialog,
         chat_template_kwargs: Mapping[str, Any] = {},
     ):
-        if self.processor:
-            normalized = normalize_dialog(dialog)
+        from chitu.models.registry import ModelType
+
+        glm54 = self.processor and get_global_args().models.type == ModelType.GLM_5_4
+        # Text-only GLM requests keep the tokenizer's original chat template.
+        if self.processor and (
+            not glm54 or any(isinstance(msg.get("content"), list) for msg in dialog)
+        ):
+            hf_proc = self.processor.processor
+            if glm54:
+                normalized, chat_template_kwargs = _prepare_glm54_videos(
+                    dialog, hf_proc, chat_template_kwargs
+                )
+            else:
+                normalized = normalize_dialog(dialog)
 
             # Kimi style (K2.5/K3): the processor's apply_chat_template only
             # tokenizes text, so images need a dedicated two-step encoding.
-            hf_proc = self.processor.processor
             if hasattr(hf_proc, "media_processor") and _collect_images_from_dialog(
                 normalized, convert_rgb=False
             ):
@@ -589,6 +667,9 @@ class ChatFormatHF:
                 return_tensors="pt",
                 **chat_template_kwargs,
             )
+
+            if ("pixel_values" in inputs or "pixel_values_videos" in inputs) and glm54:
+                return _extract_glm54_vision(inputs)
 
             # Qwen VL style: apply_chat_template returns pixel_values directly.
             if "pixel_values" in inputs:

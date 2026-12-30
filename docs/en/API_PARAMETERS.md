@@ -63,7 +63,7 @@ Creates a model response for the given chat conversation.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `role` | `string` | `"user"` | The role of the message author, such as "system", "user", "assistant", or "tool". |
-| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock]` \| `null` | `"hello, who are you"` | The message content. It can be a string, content blocks, or null for compatibility. |
+| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock \| MessageVideoURLContentBlock]` \| `null` | `"hello, who are you"` | The message content. It can be a string, content blocks, or null for compatibility. |
 | `reasoning_content` | `string` \| `null` | `null` | Reasoning or thinking content carried by the message. |
 | `tool_calls` | `list[ChoiceToolCall]` | `[]` | Tool calls made by the assistant message. |
 | `tool_call_id` | `string` \| `null` | `null` | Identifier of the tool call that this tool message responds to. |
@@ -81,6 +81,13 @@ Creates a model response for the given chat conversation.
 |---|---|---|---|
 | `type` | `image_url` | `"image_url"` | Image URL content block. |
 | `image_url` | `string` \| `object` | **required** | Image URL or image URL object. |
+
+#### `MessageVideoURLContentBlock` Object
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `type` | `video_url` | `"video_url"` | Video content block. |
+| `video_url` | `string` \| `dict[str, string]` | **required** | Base64 video data URL or URL object for GLM-5.4. |
 
 #### `ChoiceToolCall` Object
 
@@ -469,7 +476,7 @@ Converts text or chat messages to token IDs.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `role` | `string` | `"user"` | The role of the message author, such as "system", "user", "assistant", or "tool". |
-| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock]` \| `null` | `"hello, who are you"` | The message content. It can be a string, content blocks, or null for compatibility. |
+| `content` | `string` \| `list[string \| MessageTextContentBlock \| MessageImageURLContentBlock \| MessageVideoURLContentBlock]` \| `null` | `"hello, who are you"` | The message content. It can be a string, content blocks, or null for compatibility. |
 | `reasoning_content` | `string` \| `null` | `null` | Reasoning or thinking content carried by the message. |
 | `tool_calls` | `list[ChoiceToolCall]` | `[]` | Tool calls made by the assistant message. |
 | `tool_call_id` | `string` \| `null` | `null` | Identifier of the tool call that this tool message responds to. |
@@ -487,6 +494,13 @@ Converts text or chat messages to token IDs.
 |---|---|---|---|
 | `type` | `image_url` | `"image_url"` | Image URL content block. |
 | `image_url` | `string` \| `object` | **required** | Image URL or image URL object. |
+
+#### `MessageVideoURLContentBlock` Object
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `type` | `video_url` | `"video_url"` | Video content block. |
+| `video_url` | `string` \| `dict[str, string]` | **required** | Base64 video data URL or URL object for GLM-5.4. |
 
 #### `ChoiceToolCall` Object
 

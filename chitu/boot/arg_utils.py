@@ -314,6 +314,7 @@ def resolve_default_args(args):
             "kimi-k2-5",
             "kimi-k3",
             "glm-5-2",
+            "glm-5-4",
             "glm-5-next",
         }:
             args.infer.mla_absorb = "absorb-without-precomp"

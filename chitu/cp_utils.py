@@ -430,6 +430,7 @@ class CPContext:
         # communication boundaries; model/attention paths use _n_local rows.
         self._expected_n_local: int = 0
         self._step_active: bool = False
+        self.global_freqs_cis: Optional[BatchedFreqsCis] = None
 
         # Per-step cached query view (set by prepare_local_lengths, read by layers)
         self._seq_len_delta_view: Optional[BatchedSeqLenDeltaView] = None
@@ -620,6 +621,7 @@ class CPContext:
         """Clear per-step cached values."""
         self._seq_len_delta_view = None
         self._interleaved_ctx = None
+        self.global_freqs_cis = None
 
     @property
     def n_local(self) -> int:
@@ -686,6 +688,7 @@ class CPContextInterleaved(CPContext):
         if tokens is not None:
             tokens = tokens[local_indices]
         if freqs_cis is not None:
+            self.global_freqs_cis = freqs_cis
             freqs_cis = BatchedFreqsCis(
                 freqs_cis.cos[local_indices],
                 freqs_cis.sin[local_indices],
@@ -953,6 +956,7 @@ class CPContextContiguous(CPContext):
         if tokens is not None:
             tokens = tokens[local_indices]
         if freqs_cis is not None:
+            self.global_freqs_cis = freqs_cis
             freqs_cis = BatchedFreqsCis(
                 freqs_cis.cos[local_indices],
                 freqs_cis.sin[local_indices],
@@ -1055,6 +1059,7 @@ class NoOpCPContext:
     is_first_rank: bool = True
     cp_group: None = None
     step_active: bool = False
+    global_freqs_cis: Optional[BatchedFreqsCis] = None
 
     def set_step_active(self, active: bool):
         self.step_active = False

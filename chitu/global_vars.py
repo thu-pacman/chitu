@@ -19,7 +19,7 @@ from omegaconf import ListConfig, OmegaConf
 import re
 
 from chitu.boot.arg_utils import apply_multi_inst_override, resolve_default_args
-from chitu.device_type import has_native_fp8
+from chitu.device_type import has_native_fp8, is_hopper
 
 from chitu.schemas.check import check_config_types
 from chitu.schemas.serve_config import ServeConfig, StaticConfig
@@ -344,7 +344,8 @@ def resolve_full_default_args(args):
             args.infer.use_cuda_graph = True
 
     if (
-        args.models.type in {"deepseek-v3", "glm-5-2", "glm-5-next", "kimi-k3"}
+        args.models.type
+        in {"deepseek-v3", "glm-5-2", "glm-5-4", "glm-5-next", "kimi-k3"}
     ) and args.models.get("index_topk", None) is not None:
         from chitu.dsa_indexer_backend import (
             HYGON_INDEXER_MAX_MTP_SIZE,
@@ -363,7 +364,7 @@ def resolve_full_default_args(args):
                     args.infer.indexer_type = "triton"
                 else:
                     args.infer.indexer_type = "torch"
-            else:  # FP8 indexer
+            else:  # BF16 indexer
                 if (
                     support_indexer_hygon
                     and args.infer.cache_type == "paged"
@@ -372,7 +373,16 @@ def resolve_full_default_args(args):
                     and int(args.models.index_n_heads) in (32, 64)
                 ):
                     args.infer.indexer_type = "hygon"
-                elif args.infer.cache_type == "paged":
+                elif (
+                    args.models.type == "glm-5-4"
+                    and args.infer.cache_type == "paged"
+                    and triton
+                    and is_hopper()
+                ):
+                    # Score the paged keys directly instead of materializing
+                    # every request's long prefix at each indexer layer.
+                    args.infer.indexer_type = "triton_bf16"
+                elif args.infer.cache_type in ("paged", "skew"):
                     args.infer.indexer_type = "torch_bf16"
                 else:
                     raise NotImplementedError(

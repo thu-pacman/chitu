@@ -71,6 +71,7 @@ from chitu.quantization import (
     get_layer_id_from_checkpoint_prefix,
 )
 from chitu.checkpoint_prefix import CheckpointPrefix, as_checkpoint_prefix
+from chitu.quantization.on_load import dequantize_blockfp8_source
 from chitu.quantization.normal import (
     NormalAbsorbGemm,
     NormalLinear,
@@ -538,9 +539,6 @@ class AttentionDeepSeekV3(Attention):
         # any of its own indexer projection weights, and the forward path skips
         # the indexer_q/indexer_k computation.
         self.has_local_indexer = has_local_indexer
-        # Set dynamically by ModelDeepSeekV3 after construction for CP mode
-        self._freqs_cis_real: torch.Tensor | None = None
-        self._freqs_cis_imag: torch.Tensor | None = None
         checkpoint_prefix = as_checkpoint_prefix(checkpoint_prefix)
         weight_type = get_quant_types_from_checkpoint_prefix(
             checkpoint_prefix, args.weight_act_quant.rules
@@ -803,6 +801,17 @@ class AttentionDeepSeekV3(Attention):
                     "scale_block_shape": [absorb_block_size, absorb_block_size]
                 }
             }
+            # Transposing an MXFP8 key projection also transposes its 1x32
+            # scale blocks. Use the lossless BF16 expansion for both GEMMs.
+            kv_kwargs = get_weight_quant_kwargs_from_checkpoint_prefix(
+                checkpoint_prefix / "kv_b_proj", args.weight_act_quant.rules
+            )
+            absorb_cls = (
+                NormalAbsorbGemm
+                if weight_type == "blockfp8"
+                and kv_kwargs.get("scale_block_shape") == [1, 32]
+                else None
+            )
             self.kv_b_proj_absorb_1 = ParallelAbsorbGemm(
                 self.n_heads,
                 self.qk_nope_head_dim,
@@ -810,7 +819,7 @@ class AttentionDeepSeekV3(Attention):
                 base_class=(
                     NormalAbsorbGemmPermuted021
                     if self.can_use_mla_prologue_torch_npu
-                    else None
+                    else absorb_cls
                 ),
                 weight_quant_kwargs=absorb_weight_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix / "kv_b_proj",
@@ -822,6 +831,7 @@ class AttentionDeepSeekV3(Attention):
                 self.n_heads,
                 self.kv_lora_rank,
                 self.v_head_dim,
+                base_class=absorb_cls,
                 weight_quant_kwargs=absorb_weight_quant_kwargs,
                 checkpoint_prefix=checkpoint_prefix / "kv_b_proj",
             )
@@ -891,6 +901,7 @@ class AttentionDeepSeekV3(Attention):
         n_tokens: int,
         *,
         cp_active: bool = False,
+        skip_indexer: bool = False,
         seq_len_delta: Optional[BatchedSeqLenDelta] = None,
         q_rotary_out: Optional[torch.Tensor] = None,
     ):
@@ -926,7 +937,7 @@ class AttentionDeepSeekV3(Attention):
         else:
             q_a = self.q_a_proj(x)
             kv = self.kv_a_proj_with_mqa(x)
-            if has_indexer_weights:
+            if has_indexer_weights and not skip_indexer:
                 indexer_k = self.indexer_wk(x)
 
         qr = self.q_a_layernorm(q_a, compute_dtype=q_a.dtype)
@@ -946,7 +957,7 @@ class AttentionDeepSeekV3(Attention):
             )
         else:
             q = self.q_b_proj(qr)
-            if has_indexer_weights:
+            if has_indexer_weights and not skip_indexer:
                 indexer_q = self.indexer_wq_b(qr)
 
         q = q.view(n_tokens, self.n_local_heads, -1)
@@ -974,7 +985,7 @@ class AttentionDeepSeekV3(Attention):
             cp_ctx = get_cp_context()
             kv_global, indexer_k_global = cp_ctx.allgather_kv(
                 kv,
-                indexer_k,
+                None if skip_indexer else indexer_k,
             )
             kv = kv_global.unsqueeze(1)
             kv_lora = kv[..., : self.kv_lora_rank]
@@ -1202,6 +1213,16 @@ class AttentionDeepSeekV3(Attention):
             indexer_impl=indexer_impl,
         )
 
+    def _absorb_query_and_norm_kv(self, q_nope, kv_lora, dtype, q_nope_out):
+        if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
+            q_nope = self.kv_b_proj_absorb_1(
+                q_nope,
+                contiguous_output=self._use_hygon_split_q_absorb_output,
+                out=q_nope_out,
+            )
+        self.kv_a_layernorm(kv_lora, compute_dtype=dtype, out=kv_lora)
+        return q_nope
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1350,19 +1371,9 @@ class AttentionDeepSeekV3(Attention):
                 "absorb-kv-only",
                 "absorb",
             ]:
-                if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
-                    # One call, two independent flags: `contiguous_output` is
-                    # what the Hygon split-q backend wants; `out` is None unless
-                    # `_alloc_q_out` found a merged buffer and the class
-                    # advertises `supports_strided_out()`.
-                    q_nope = self.kv_b_proj_absorb_1(
-                        q_nope,
-                        contiguous_output=self._use_hygon_split_q_absorb_output,
-                        out=q_nope_out,
-                    )
-
-                # KV layernorm
-                self.kv_a_layernorm(kv_lora, compute_dtype=kv.dtype, out=kv_lora)
+                q_nope = self._absorb_query_and_norm_kv(
+                    q_nope, kv_lora, kv.dtype, q_nope_out
+                )
 
                 main_cache_accessor = self.cache.get_accessor(self.layer_id, is_mtp)
                 topk_indices = None
@@ -1395,18 +1406,11 @@ class AttentionDeepSeekV3(Attention):
                     if cp_active:
                         # CP indexer: separate Q/K RoPE, local Q × global K
                         assert indexer_q is not None
-                        assert (
-                            self._freqs_cis_real is not None
-                            and self._freqs_cis_imag is not None
-                        )
                         assert indexer_k_global is not None
-                        global_positions = (
-                            seq_len_delta.delta_position_ids_tensor_device
-                        )
-                        freqs_cis_k_global = BatchedFreqsCis(
-                            self._freqs_cis_real[global_positions],
-                            self._freqs_cis_imag[global_positions],
-                        )
+                        # Gathered indexer keys use the unsplit frequencies,
+                        # including any per-request multimodal positions.
+                        freqs_cis_k_global = cp_ctx.global_freqs_cis
+                        assert freqs_cis_k_global is not None
                         indexer_k_normed = self.indexer.k_norm(indexer_k_global)
 
                         if use_decode_page_table and not force_topk_indices:
@@ -2113,15 +2117,6 @@ class TransformerDeepSeekV3(Transformer):
             mla_absorb=mla_absorb,
         )
 
-        # CP mode: share global RoPE tables with attention layers for indexer
-        if self.cp_context.is_active:
-            for layer in self.layers:
-                attn = getattr(layer, "self_attn", None)
-                # Linear-attention layers (GLM-5.3-Flash) have no indexer at all.
-                if attn is not None and getattr(attn, "index_topk", None) is not None:
-                    attn._freqs_cis_real = self.freqs_cis_real
-                    attn._freqs_cis_imag = self.freqs_cis_imag
-
     @override
     def _get_tensor_column_parallel_layer_names(self) -> list[str]:
         tensor_column_parallel_list = [
@@ -2163,20 +2158,24 @@ class TransformerDeepSeekV3(Transformer):
     def _get_layer_i_prefixes(self, i: int) -> list[str]:
         return [f"layers.{i}."]
 
+    language_model_prefix = "model."
+
     @override
     def _get_non_layer_prefix_mappings(self) -> list[tuple[str, str]]:
-        prefix_mappings = []
-        if self.pp_stage == 0:
-            prefix_mappings.extend([("model.embed_tokens.", "embed_tokens.")])
-        if self.pp_stage == self.pp_end_stage:
-            prefix_mappings.extend([("model.norm.", "norm."), ("lm_head.", "lm_head.")])
-            if self.mtp_size > 1 and self.mtp_tie_word_embeddings:
-                prefix_mappings.append(("model.embed_tokens.", "embed_tokens."))
-        return prefix_mappings
+        prefix = self.language_model_prefix
+        mappings = []
+        last = self.pp_stage == self.pp_end_stage
+        if self.pp_stage == 0 or (
+            last and self.mtp_size > 1 and self.mtp_tie_word_embeddings
+        ):
+            mappings.append((f"{prefix}embed_tokens.", "embed_tokens."))
+        if last:
+            mappings.extend([(f"{prefix}norm.", "norm."), ("lm_head.", "lm_head.")])
+        return mappings
 
     @override
     def _get_layer_i_prefix_mapping(self, i: int) -> tuple[str, str]:
-        return (f"model.layers.{i}.", f"layers.{i}.")
+        return (f"{self.language_model_prefix}layers.{i}.", f"layers.{i}.")
 
     @override
     def process_state_dict_for_merging_experts(self, checkpoint: dict[str, Any]):
@@ -2293,8 +2292,14 @@ class TransformerDeepSeekV3(Transformer):
                     continue
                 block_size = 16 if weight_type in ["blockfp4"] else 128
                 absorbed_dim = self.params.qk_nope_head_dim + self.params.v_head_dim
+                is_mxfp8 = weight_type == "blockfp8" and weight_quant_kwargs.get(
+                    "scale_block_shape"
+                ) == [1, 32]
+                if is_mxfp8 and tensor_name == "scale":
+                    continue
                 use_blockfp8_absorb64 = (
                     weight_type == "blockfp8"
+                    and not is_mxfp8
                     and block_size == 128
                     and (
                         self.params.qk_nope_head_dim % block_size != 0
@@ -2407,6 +2412,17 @@ class TransformerDeepSeekV3(Transformer):
                     if self.mla_absorb == "absorb-kv-only":
                         checkpoint[f"{prefix}.kv_b_proj.{tensor_name}"] = (
                             kv_b_proj_weight.clone()
+                        )
+                    if is_mxfp8:
+                        scale_key = f"{prefix}.kv_b_proj.scale"
+                        scale = (
+                            checkpoint[scale_key]
+                            if self.mla_absorb == "absorb-kv-only"
+                            else checkpoint.pop(scale_key)
+                        )
+                        kv_b_proj_weight = dequantize_blockfp8_source(
+                            {"weight": kv_b_proj_weight, "scale": scale},
+                            weight_quant_kwargs,
                         )
                     kv_b_proj_weight = kv_b_proj_weight.view(
                         n_local_heads, -1, kv_b_proj_weight.shape[-1]

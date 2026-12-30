@@ -162,11 +162,18 @@ def test_local_attention():
     indices[:, :64] = torch.arange(64, device="cuda", dtype=torch.int32)
     topk_length = torch.full((query_rows,), 64, device="cuda", dtype=torch.int32)
 
-    backend = object.__new__(FlashMLABackend)
-    backend.use_fp8_cache = True
-    backend.index_topk = topk
-    backend.qk_nope_head_dim = 192
-    backend.hygon_metadata_decode = flash_mla.get_mla_metadata()[0]
+    def make_backend():
+        backend = object.__new__(FlashMLABackend)
+        backend.use_fp8_cache = True
+        backend.index_topk = topk
+        backend.qk_nope_head_dim = 192
+        backend.sparse_attn_supported = True
+        backend.sparse_attn_unsupported_h_q_set = set()
+        backend._compact_metadata = {}
+        backend.hygon_metadata_decode = flash_mla.get_mla_metadata()[0]
+        return backend
+
+    backend = make_backend()
     raw_kv = torch.zeros(4, 64, 576, device="cuda", dtype=torch.bfloat16)
     raw_kv[::2] = kv_bf16
     delta = BatchedSeqLenDelta([0], [256], device="cuda", max_total_delta_len=256)
@@ -204,11 +211,7 @@ def test_local_attention():
         atol=0.02,
     )
 
-    graph_backend = object.__new__(FlashMLABackend)
-    graph_backend.use_fp8_cache = True
-    graph_backend.index_topk = topk
-    graph_backend.qk_nope_head_dim = 192
-    graph_backend.hygon_metadata_decode = flash_mla.get_mla_metadata()[0]
+    graph_backend = make_backend()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         graph_o, graph_lse = graph_backend.mla_dcp_local(
@@ -223,11 +226,7 @@ def test_local_attention():
     graph.replay()
     torch.cuda.synchronize()
 
-    eager_backend = object.__new__(FlashMLABackend)
-    eager_backend.use_fp8_cache = True
-    eager_backend.index_topk = topk
-    eager_backend.qk_nope_head_dim = 192
-    eager_backend.hygon_metadata_decode = flash_mla.get_mla_metadata()[0]
+    eager_backend = make_backend()
     eager_o, eager_lse = eager_backend.mla_dcp_local(
         q_nope, q_pe, kv_cache, indices, topk_length
     )

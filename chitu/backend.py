@@ -53,7 +53,7 @@ from chitu.distributed.coordinator import init_coordinator, get_value, set_value
 from chitu.distributed.partition import compute_local_batch_size_dist_in_dp
 from chitu.distributed.infiniband import auto_set_ib_envs
 from chitu.hybrid_device import CPUParameter
-from chitu.models.registry import ModelType, get_model_class
+from chitu.models.registry import OPTIONAL_VISION_MODELS, ModelType, get_model_class
 from chitu.native_layout import init_native_layout
 from chitu.native_layout.base import TensorWithNativeLayout
 from chitu.native_layout.npu import NpuFractalNzTensor, NpuFractalZnTensor
@@ -527,8 +527,7 @@ class Backend:
         """
 
         if not hasattr(args.models, "vision_config") or (
-            args.models.type
-            in [ModelType.HF_QWEN3_5, ModelType.GLM_5_NEXT, ModelType.KIMI_K3]
+            args.models.type in OPTIONAL_VISION_MODELS
             and args.infer.language_model_only
         ):
             return None
@@ -581,6 +580,7 @@ class Backend:
                 ModelType.KIMI_K2_5,
                 ModelType.KIMI_K3,
                 ModelType.GLM_5_2,
+                ModelType.GLM_5_4,
                 ModelType.GLM_5_NEXT,
             ]:
                 return FlashMLABackend
@@ -1051,6 +1051,7 @@ class Backend:
                 ModelType.DEEPSEEK_V3,
                 ModelType.KIMI_K2_5,
                 ModelType.GLM_5_2,
+                ModelType.GLM_5_4,
                 ModelType.GLM_5_NEXT,
                 ModelType.HF_QWEN2_VL,
                 ModelType.HF_QWEN3_NEXT,
@@ -1132,6 +1133,7 @@ class Backend:
                     ModelType.DEEPSEEK_V3,
                     ModelType.HF_GLM_4_MOE,
                     ModelType.GLM_5_2,
+                    ModelType.GLM_5_4,
                     ModelType.GLM_5_NEXT,
                 ] and (
                     f"model.layers.{args.models.n_layers}" in k

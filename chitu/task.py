@@ -1624,11 +1624,16 @@ class PackedTasks(PackedTasksBase):
 
         self.pixel_values = []
         self.grid_thw = []
-        for task in self.tasks:
+        for idx, task in enumerate(self.tasks):
             if task.pixel_values is not None:
                 self.pixel_values.append(task.pixel_values)
             if task.grid_thw is not None:
-                self.grid_thw.append(task.grid_thw)
+                grid = task.grid_thw
+                model_type = getattr(getattr(args, "models", None), "type", None)
+                if model_type in (ModelType.GLM_5_4, ModelType.GLM_5_NEXT):
+                    # Preserve request ownership when concatenating image and video grids.
+                    grid = torch.cat((grid, grid.new_full((len(grid), 1), idx)), dim=1)
+                self.grid_thw.append(grid)
 
     def batch_update_test_result(self):
         if not self._test_flag:

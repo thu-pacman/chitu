@@ -27,8 +27,18 @@ class ModelType(str, Enum):
     KIMI_K2_5 = "kimi-k2-5"
     KIMI_K3 = "kimi-k3"
     GLM_5_2 = "glm-5-2"
+    GLM_5_4 = "glm-5-4"
     GLM_5_NEXT = "glm-5-next"
     MINIMAX_M3_VL = "minimax-m3-vl"
+
+
+# Models whose processor and vision cache can be disabled together.
+OPTIONAL_VISION_MODELS = {
+    ModelType.HF_QWEN3_5,
+    ModelType.GLM_5_NEXT,
+    ModelType.GLM_5_4,
+    ModelType.KIMI_K3,
+}
 
 
 def register_model(name: str | ModelType):

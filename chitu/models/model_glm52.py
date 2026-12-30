@@ -39,7 +39,6 @@ from chitu.tensor_parallel import VocabParallelEmbedding
 from chitu.utils import parse_dtype, ceil_div, max_alloc_seq_len
 from chitu.muxi_utils import NormalMoeExpertsMuxiLayout, Blockfp8MoeExpertsMuxiLayout
 from chitu.distributed.parallel_state import get_dp_size
-from chitu.distributed.partition import compute_layer_dist_in_pp
 from chitu.global_vars import get_global_args
 
 
@@ -106,6 +105,9 @@ class _IndexerBuffer:
     __slots__ = ("topk", "topk_page_table")
 
     def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
         self.topk: Optional[torch.Tensor] = None
         self.topk_page_table: Optional[torch.Tensor] = None
 
@@ -319,6 +321,8 @@ class TransformerBlockGLM52(TransformerBlock):
     TransformerBlockDeepSeekV3 and then replaced self.self_attn.
     """
 
+    attention_cls = AttentionGLM52
+
     def __init__(
         self,
         layer_id: int,
@@ -338,17 +342,18 @@ class TransformerBlockGLM52(TransformerBlock):
             layer_id, args, cache_dict, attn_backend=attn_backend, op_impl=op_impl
         )
         self.layer_id = layer_id
-        self.self_attn = self._make_attention(
-            layer_id,
+        self.self_attn = self.attention_cls(
             args,
-            cache_dict,
+            layer_id,
+            cache_dict["main"],
             attn_backend,
-            op_impl,
-            mla_absorb,
-            checkpoint_prefix,
-            indexer_impl,
-            indexer_role,
-            indexer_buffer,
+            op_impl=op_impl,
+            mla_absorb=mla_absorb,
+            checkpoint_prefix=f"{checkpoint_prefix}.self_attn",
+            indexer_cache=cache_dict.get("indexer"),
+            indexer_impl=indexer_impl,
+            indexer_role=indexer_role,
+            indexer_buffer=indexer_buffer,
         )
         self.mlp = make_mlp_for_layer(
             args,
@@ -376,33 +381,6 @@ class TransformerBlockGLM52(TransformerBlock):
             eps=args.rms_norm_eps,
         )
 
-    def _make_attention(
-        self,
-        layer_id: int,
-        args,
-        cache_dict: dict[str, KVCacheBase],
-        attn_backend,
-        op_impl: str,
-        mla_absorb: str,
-        checkpoint_prefix,
-        indexer_impl,
-        indexer_role: str,
-        indexer_buffer: Optional[_IndexerBuffer] = None,
-    ):
-        return AttentionGLM52(
-            args,
-            layer_id,
-            cache_dict["main"],
-            attn_backend,
-            op_impl=op_impl,
-            mla_absorb=mla_absorb,
-            checkpoint_prefix=f"{checkpoint_prefix}.self_attn",
-            indexer_cache=cache_dict.get("indexer"),
-            indexer_impl=indexer_impl,
-            indexer_role=indexer_role,
-            indexer_buffer=indexer_buffer,
-        )
-
     @override
     def forward(
         self,
@@ -425,23 +403,6 @@ class TransformerBlockGLM52(TransformerBlock):
         residual_x = x
         x = self.mlp(normed_x)
         return x, residual_x
-
-    def set_indexer_buffer(
-        self, mode: Optional[str], buffer: Optional[_IndexerBuffer]
-    ) -> None:
-        self.self_attn.set_indexer_buffer(mode, buffer)
-
-
-def _run_non_mtp_layers(layers, h, freqs_cis: BatchedFreqsCis):
-    residual = None
-    for it, layer in enumerate(layers):
-        if it == 0:
-            h, residual = layer(h, freqs_cis)
-        else:
-            h, residual = layer(h, freqs_cis, residual=residual)
-    if residual is not None:
-        h = h + residual
-    return h
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +474,13 @@ class TransformerBlockGLM52MTP(TransformerBlockGLM52):
         x, residual = super().forward(x, freqs_cis, is_mtp)
         return x + residual
 
+    def forward_draft(self, x, freqs_cis, previous_hidden_states, buffer, skip_topk):
+        self.self_attn.set_indexer_buffer("read" if skip_topk else "write", buffer)
+        try:
+            return self(x, freqs_cis, previous_hidden_states, is_mtp=True)
+        finally:
+            self.self_attn.set_indexer_buffer(None, None)
+
 
 # ---------------------------------------------------------------------------
 # TransformerGLM52
@@ -522,6 +490,9 @@ class TransformerBlockGLM52MTP(TransformerBlockGLM52):
 @register_model(ModelType.GLM_5_2)
 class TransformerGLM52(TransformerDeepSeekV3):
     """GLM-5.2 transformer: DeepSeek-V3 backbone + shared indexer schedule."""
+
+    block_cls = TransformerBlockGLM52
+    residual_start_layers: tuple[int, ...] = ()
 
     @override
     def _init_layers(self, cache_dict: dict[str, KVCacheBase], attn_backend, op_impl):
@@ -549,7 +520,7 @@ class TransformerGLM52(TransformerDeepSeekV3):
                 f"{torch.cuda.memory_allocated()/(1024**3)} GB"
             )
             if layer_id < self.params.n_layers:
-                block = TransformerBlockGLM52(
+                block = self.block_cls(
                     layer_id,
                     self.params,
                     cache_dict,
@@ -559,7 +530,8 @@ class TransformerGLM52(TransformerDeepSeekV3):
                     checkpoint_prefix=f"layers.{layer_id}",
                     indexer_impl=self.indexer_backend,
                     indexer_role=indexer_types[layer_id],
-                    is_first_local_layer=layer_id == self.local_begin_layer_id,
+                    is_first_local_layer=layer_id == self.local_begin_layer_id
+                    or layer_id in self.residual_start_layers,
                     indexer_buffer=self._backbone_buf,
                 )
             else:
@@ -576,42 +548,30 @@ class TransformerGLM52(TransformerDeepSeekV3):
 
             self.layers.append(block)
 
-        # Determine whether topk must be transmitted across adjacent PP stage
-        # boundaries. Payload shape is declared by the receiving stage, so the
-        # sending stage must pack topk exactly when the next stage will unpack it.
-        self._cross_stage_send_topk: bool = False
-        self._cross_stage_recv_topk: bool = False
-        if self.pp_size > 1:
-            global_indexer_types = indexer_types  # complete global role array
-            n_backbone_layers = self.params.n_layers
-
-            pp_layer_dist = compute_layer_dist_in_pp(self.pp_size)
-            first_layer_id_of_each_stage = [0]
-            for num_layers in pp_layer_dist:
-                first_layer_id_of_each_stage.append(
-                    first_layer_id_of_each_stage[-1] + num_layers
-                )
-
-            def stage_backbone_range(stage: int) -> tuple[int, int]:
-                begin = first_layer_id_of_each_stage[stage]
-                end = first_layer_id_of_each_stage[stage + 1]
-                return begin, min(end, n_backbone_layers)
-
-            def stage_needs_initial_topk(stage: int) -> bool:
-                begin, end = stage_backbone_range(stage)
-                return begin < end and global_indexer_types[begin] == "shared"
-
-            self._cross_stage_recv_topk = (
-                self.pp_stage > 0 and stage_needs_initial_topk(self.pp_stage)
-            )
-            self._cross_stage_send_topk = (
-                self.pp_stage < self.pp_end_stage
-                and stage_needs_initial_topk(self.pp_stage + 1)
+        # A shared indexer at the PP boundary needs the previous stage's topk.
+        def needs_topk(layer_id: int) -> bool:
+            return (
+                layer_id < self.params.n_layers and indexer_types[layer_id] == "shared"
             )
 
-    def _clear_backbone_indexer_buffer(self) -> None:
-        self._backbone_buf.topk = None
-        self._backbone_buf.topk_page_table = None
+        self._cross_stage_recv_topk = self.pp_stage > 0 and needs_topk(
+            self.local_begin_layer_id
+        )
+        self._cross_stage_send_topk = self.pp_stage < self.pp_end_stage and needs_topk(
+            self.local_end_layer_id
+        )
+
+    @override
+    def _run_non_mtp_layers(self, h, freqs_cis: BatchedFreqsCis):
+        self._backbone_buf.clear()
+        if self._cross_stage_recv_topk:
+            h, self._backbone_buf.topk = self._unpack_topk(h)
+        h = self._run_residual_layers(self.non_mtp_layers, h, freqs_cis)
+        if self._cross_stage_send_topk:
+            topk = self._backbone_buf.topk
+            assert topk is not None and topk.shape[0] == h.shape[0]
+            h = self._pack_topk(h, topk)
+        return h
 
     # ------------------------------------------------------------------
     # PP cross-stage topk transport: pack into / unpack from hidden state
@@ -651,192 +611,23 @@ class TransformerGLM52(TransformerDeepSeekV3):
         topk = packed[:, -topk_bf16_cols:].contiguous().view(torch.int32)
         return h, topk
 
-    # ------------------------------------------------------------------
-    # Override layer loops to support CP split/gather and PP topk payloads.
-    # ------------------------------------------------------------------
-
-    @override
-    @torch.inference_mode()
-    def prefill_no_pipeline(
-        self, tokens: torch.Tensor, output_token_offsets: torch.Tensor, **args
-    ) -> torch.Tensor:
-        self._clear_backbone_indexer_buffer()
-        freqs_cis = self.prepare_freqs_cis()
-        delta_total = self.cache_dict["main"].seq_len_delta.delta_total_len
-        tokens, _, freqs_cis = self.cp_context.split_prefill(
-            tokens=tokens,
-            hiddens=None,
-            freqs_cis=freqs_cis,
-            total_tokens=delta_total,
-        )
-        if self.cp_context.step_active:
-            self.cp_context.prepare_local_lengths(
-                self.cache_dict["main"].seq_len_delta,
-                int(tokens.shape[0]),
-                is_decode_stage=False,
-            )
-
-        h = self._pre_layers(tokens, **args)
-
-        h = _run_non_mtp_layers(self.non_mtp_layers, h, freqs_cis)
-
-        if self.mtp_size > 1:
-            self.mtp_prefill(
-                x=self._pre_layers_mtp(tokens, **args),
-                h=h,
-                freqs_cis=freqs_cis,
-            )
-        return self.cp_context.allgather_hidden_states(
-            h,
-            output_token_offsets,
-            self._post_layers,
-        )
-
-    @override
-    @torch.inference_mode()
-    def decode_no_pipeline(self, tokens, freqs_cis: BatchedFreqsCis):
-        self._clear_backbone_indexer_buffer()
-        h = self._pre_layers(tokens)
-        h = _run_non_mtp_layers(self.non_mtp_layers, h, freqs_cis)
-        if self.mtp_size > 1:
-            # 主模型 decode：一份 state 一个位置，写满 mtp_size 列
-            self.update_mtp_hidden_states(
-                self.norm(h, compute_dtype=h.dtype), is_draft=False
-            )
-        h = self._post_layers(h)
-        h = h.float()
-        return h
-
     @override
     @torch.inference_mode()
     def mtp_decode_no_pipeline(self, tokens, freqs_cis: BatchedFreqsCis):
-        h = self._pre_layers_mtp(tokens)
         mtp_layer = self.layers[-1]
-        mtp_layer.set_indexer_buffer(
-            "read" if self._mtp_skip else "write", self._mtp_buf
+        h = mtp_layer.forward_draft(
+            self._pre_layers_mtp(tokens),
+            freqs_cis,
+            self.read_mtp_hidden_states(is_draft=True),
+            self._mtp_buf,
+            self._mtp_skip,
         )
-        try:
-            h = mtp_layer(
-                h,
-                freqs_cis,
-                self.read_mtp_hidden_states(is_draft=True),
-                is_mtp=True,
-            )
-        finally:
-            mtp_layer.set_indexer_buffer(None, None)
         shared_head = mtp_layer.shared_head
         # The next draft consumes the same post-norm hidden as the logits head.
         h = shared_head.norm(h, compute_dtype=h.dtype)
         self.update_mtp_hidden_states(h, is_draft=True)
         head = self.lm_head if shared_head.mtp_tie_lm_head else shared_head.head
         return head(h).float()
-
-    @override
-    @torch.inference_mode()
-    def prefill_pipeline(
-        self,
-        tokens: torch.Tensor | None,
-        hiddens: torch.Tensor | None,
-        output_token_offsets: torch.Tensor,
-        **args,
-    ) -> torch.Tensor:
-        self._clear_backbone_indexer_buffer()
-        freqs_cis = self.prepare_freqs_cis()
-        delta_total = self.cache_dict["main"].seq_len_delta.delta_total_len
-
-        if self.pp_stage == 0:
-            assert tokens is not None
-            assert hiddens is None
-            tokens, _, freqs_cis = self.cp_context.split_prefill(
-                tokens=tokens,
-                hiddens=None,
-                freqs_cis=freqs_cis,
-                total_tokens=delta_total,
-            )
-            batch_size = tokens.shape[0]
-            h = self._pre_layers(tokens, **args)
-        else:
-            assert hiddens is not None
-            # Incoming payload may include topk for this stage.
-            if self._cross_stage_recv_topk:
-                hiddens, topk = self._unpack_topk(hiddens)
-                self._backbone_buf.topk = topk
-            if self.pp_stage == self.pp_end_stage and self.mtp_size > 1:
-                tokens, hiddens, freqs_cis = self.cp_context.split_prefill(
-                    tokens=tokens,
-                    hiddens=hiddens,
-                    freqs_cis=freqs_cis,
-                    total_tokens=delta_total,
-                )
-            else:
-                _, hiddens, freqs_cis = self.cp_context.split_prefill(
-                    tokens=None,
-                    hiddens=hiddens,
-                    freqs_cis=freqs_cis,
-                    total_tokens=delta_total,
-                )
-            batch_size = hiddens.shape[0]
-            h = hiddens
-            del hiddens
-
-        if self.cp_context.step_active:
-            self.cp_context.prepare_local_lengths(
-                self.cache_dict["main"].seq_len_delta,
-                int(batch_size),
-                is_decode_stage=False,
-            )
-
-        h = _run_non_mtp_layers(self.non_mtp_layers, h, freqs_cis)
-
-        if self.pp_stage == self.pp_end_stage:
-            if self.mtp_size > 1:
-                assert tokens is not None
-                self.mtp_prefill(
-                    x=self._pre_layers_mtp(tokens, **args),
-                    h=h,
-                    freqs_cis=freqs_cis,
-                )
-            h = self.cp_context.allgather_hidden_states(
-                h,
-                output_token_offsets,
-                self._post_layers,
-            )
-        else:
-            # Pack topk for the next PP stage.
-            if self._cross_stage_send_topk:
-                assert self._backbone_buf.topk is not None
-                assert self._backbone_buf.topk.shape[0] == h.shape[0]
-                h = self._pack_topk(h, self._backbone_buf.topk)
-        return h
-
-    @override
-    @torch.inference_mode()
-    def decode_pipeline(self, middle_state, freqs_cis: BatchedFreqsCis):
-        self._clear_backbone_indexer_buffer()
-        if self.pp_stage == 0:
-            h = self._pre_layers(middle_state)
-        else:
-            # middle_state is the pipeline payload from the previous stage
-            # (hidden states, optionally with packed topk appended).
-            if self._cross_stage_recv_topk:
-                middle_state, topk = self._unpack_topk(middle_state)
-                self._backbone_buf.topk = topk
-            h = middle_state
-        h = _run_non_mtp_layers(self.non_mtp_layers, h, freqs_cis)
-        if self.pp_stage == self.pp_end_stage:
-            if self.mtp_size > 1:
-                self.update_mtp_hidden_states(
-                    self.norm(h, compute_dtype=h.dtype), is_draft=False
-                )
-            h = self._post_layers(h)
-            h = h.float()
-        else:
-            # Pack topk for the next PP stage.
-            if self._cross_stage_send_topk:
-                assert self._backbone_buf.topk is not None
-                assert self._backbone_buf.topk.shape[0] == h.shape[0]
-                h = self._pack_topk(h, self._backbone_buf.topk)
-        return h
 
     # ------------------------------------------------------------------
     # MTP skip toggle (used by spec-decode driver)
