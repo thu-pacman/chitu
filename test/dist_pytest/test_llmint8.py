@@ -26,6 +26,28 @@ def _assert_same_bits(actual, expected):
     )
 
 
+def _assert_close(actual, expected):
+    # Deferred reduction sums rank-local dequantized partials in the output
+    # dtype, so it matches TP1 up to FP16/BF16 summation rounding instead of
+    # bit for bit.
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    atol, rtol = (1.5, 2e-2) if expected.dtype == torch.bfloat16 else (0.25, 1e-2)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    rel_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert rel_l2 < 1e-2
+
+
+def _assert_deferred_reduction_matches(layer, partial_input, expected, group):
+    layer.reduce_output = False
+    try:
+        partial = layer(partial_input)
+        dist.all_reduce(partial, group=group.gpu_group)
+        _assert_close(partial, expected)
+    finally:
+        layer.reduce_output = True
+
+
 class _Projections(Transformer):
     def __init__(self, params, group, has_bias, input_is_parallel):
         torch.nn.Module.__init__(self)
@@ -196,6 +218,7 @@ def test_llmint8_tensor_parallel(
             reduced = model.o_proj(local, dst=size - 1)
             if rank == size - 1:
                 _assert_same_bits(reduced, expected)
+            _assert_deferred_reduction_matches(model.o_proj, local, expected, group)
 
     # Exercise a non-contiguous, outlier-free input and the exact threshold.
     x = torch.zeros(IN_FEATURES, 3, device="cuda", dtype=torch.float16).t()
@@ -206,12 +229,11 @@ def test_llmint8_tensor_parallel(
         _assert_same_bits(model.q_proj(x), expected)
         local = x.chunk(size, dim=-1)[rank] if input_is_parallel else x
         _assert_same_bits(model.o_proj(local), expected)
+        if size > 1:
+            _assert_deferred_reduction_matches(model.o_proj, local, expected, group)
     if size > 1:
         _assert_same_bits(model.o_proj(local[:0]), expected[:0])
         _assert_same_bits(model.q_proj(x[:0]), expected[:0])
-        model.o_proj.reduce_output = False
-        with pytest.raises(NotImplementedError, match="INT32"):
-            model.o_proj(local)
 
 
 @torch.no_grad()

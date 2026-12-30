@@ -142,12 +142,11 @@ class LLMInt8Linear(QuantizedLinearBase):
         """Match a single BNB projection across TP ranks.
 
         Row TP splits K, so both scales and the INT32 sum must span all ranks.
-        Column TP preserves K and only changes the outlier correction shape.
+        With `reduce_output=False` the caller sums the partial outputs itself:
+        each rank dequantizes its own INT32 product with the global scales and
+        leaves the cross-rank sum (and bias, which only rank 0 adds) to the
+        caller. Column TP preserves K and only changes the outlier shape.
         """
-        if not reduce_output:
-            raise NotImplementedError(
-                "LLM.int8 requires INT32 reduction before dequantization"
-            )
         if not row_parallel and self.state.threshold <= 0:
             return LLMInt8Linear.forward(self, x)
         if not x.numel():
@@ -173,14 +172,14 @@ class LLMInt8Linear(QuantizedLinearBase):
                 activations = torch.nn.functional.pad(activations, (0, padding))
                 weight = torch.nn.functional.pad(weight, (0, padding))
         products = bnb.functional.int8_linear_matmul(activations, weight)
-        if row_parallel:
+        if row_parallel and reduce_output:
             if dst == -1:
                 dist.all_reduce(products, group=group.gpu_group)
             else:
                 group.reduce(products, dst=dst)
 
         bias = self.bias.half() if self.bias is not None else None
-        if has_bias:
+        if has_bias and reduce_output:
             if bias is None:
                 bias = inputs.new_empty(self.out_features)
             group.broadcast(bias, src=group.rank_list[0])
@@ -193,7 +192,8 @@ class LLMInt8Linear(QuantizedLinearBase):
                 indices = outliers - start
                 columns = weight[:, indices.clamp(0, self.in_features - 1)]
                 columns.masked_fill_((indices < 0) | (indices >= self.in_features), 0)
-                dist.all_reduce(columns, group=group.gpu_group)
+                if reduce_output:
+                    dist.all_reduce(columns, group=group.gpu_group)
             else:
                 columns = weight[:, outliers].contiguous()
             correction = bnb.functional.int8_vectorwise_dequant(
