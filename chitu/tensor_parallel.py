@@ -13,7 +13,7 @@ import torch
 from typing import Optional, Mapping, Any
 from logging import getLogger
 
-from chitu.quantization import LLMInt8Linear, QuantizationRegistry, QuantTypes
+from chitu.quantization import QuantizationRegistry, QuantTypes
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.device_type import is_ascend
 from chitu.distributed.parallel_state import (
@@ -265,8 +265,11 @@ class ColumnParallelLinearMixIn:
         self.tp_size = tp_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.tp_size > 1 and isinstance(self, LLMInt8Linear):
-            y = self.forward_parallel(x, self.tp_group, row_parallel=False)
+        # A quantized projection may need the global output width for its
+        # local computation. Gathering the result remains the mixin's job.
+        column_forward = getattr(super(), "forward_parallel", None)
+        if self.tp_size > 1 and column_forward is not None:
+            y = column_forward(x, self.tp_group, row_parallel=False)
         else:
             y = super().forward(x)
         if self.gather_output and self.tp_size > 1:
@@ -441,11 +444,15 @@ class RowParallelLinearMixIn:
         self.rank = rank
 
     def forward(self, x: torch.Tensor, dst=-1) -> torch.Tensor:
-        if self.reduce_output and self.tp_size > 1 and isinstance(self, LLMInt8Linear):
-            return self.forward_parallel(
+        # A projection that reduces accumulators before converting to the
+        # output dtype must own both input partitioning and output reduction.
+        row_forward = getattr(super(), "forward_parallel", None)
+        if self.tp_size > 1 and row_forward is not None:
+            return row_forward(
                 x,
                 self.tp_group,
                 row_parallel=True,
+                reduce_output=self.reduce_output,
                 input_is_parallel=self.input_is_parallel,
                 has_bias=self.global_has_bias,
                 dst=dst,

@@ -11,10 +11,19 @@ from chitu.distributed.comm_group import CommGroup
 from chitu.distributed.infiniband import auto_set_ib_envs
 from chitu.global_vars import set_global_args
 from chitu.models.model import Transformer
+from chitu.quantization.llmint8 import LLMInt8Linear
 from chitu.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 
 IN_FEATURES = 1024
 OUT_FEATURES = 3072
+
+
+def _assert_same_bits(actual, expected):
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert torch.equal(
+        actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+    )
 
 
 class _Projections(Transformer):
@@ -53,18 +62,40 @@ class _Projections(Transformer):
         return state_dict
 
 
+@pytest.fixture(scope="module")
+def tp_world():
+    pytest.importorskip("bitsandbytes")
+    if not torch.cuda.is_available() or "LOCAL_RANK" not in os.environ:
+        pytest.skip("Run with torchrun on CUDA")
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    owns_group = not dist.is_initialized()
+    if owns_group:
+        auto_set_ib_envs()
+        dist.init_process_group("nccl")
+    try:
+        yield dist.get_world_size(), dist.get_rank()
+    finally:
+        if owns_group:
+            dist.destroy_process_group()
+
+
 @pytest.mark.parametrize(
     "prequantized,keep_fp16", [(True, False), (False, False), (False, True)]
 )
-@pytest.mark.parametrize("has_bias,input_is_parallel", [(True, True), (False, False)])
+@pytest.mark.parametrize("has_bias", [True, False])
+@pytest.mark.parametrize("input_is_parallel", [True, False])
 @pytest.mark.parametrize("threshold", [0.0, 6.0])
 @torch.no_grad()
 def test_llmint8_tensor_parallel(
-    monkeypatch, prequantized, keep_fp16, has_bias, input_is_parallel, threshold
+    monkeypatch,
+    tp_world,
+    prequantized,
+    keep_fp16,
+    has_bias,
+    input_is_parallel,
+    threshold,
 ):
     bnb = pytest.importorskip("bitsandbytes")
-    if not torch.cuda.is_available() or "LOCAL_RANK" not in os.environ:
-        pytest.skip("Run with torchrun on CUDA")
     args = OmegaConf.create(
         {
             "models": {
@@ -91,11 +122,7 @@ def test_llmint8_tensor_parallel(
         }
     )
     set_global_args(args, need_ensure=False, need_preprocess=False)
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    if not dist.is_initialized():
-        auto_set_ib_envs()
-        dist.init_process_group("nccl")
-    size, rank = dist.get_world_size(), dist.get_rank()
+    size, rank = tp_world
     if IN_FEATURES % size or OUT_FEATURES % size:
         pytest.skip("Projection width must be divisible by the TP size")
     group = CommGroup([list(range(size))], rank, enable_custom_allreduce=False)
@@ -125,6 +152,15 @@ def test_llmint8_tensor_parallel(
     reference.load_state_dict(source)
     reference.cuda()
     checkpoint = reference.state_dict() if prequantized else source
+    # Keep a full, unsharded layer independent of TP checkpoint conversion.
+    tp1 = LLMInt8Linear(
+        IN_FEATURES,
+        OUT_FEATURES,
+        has_bias,
+        weight_kwargs={"has_fp16_weights": keep_fp16, "threshold": threshold},
+    )
+    tp1.load_state_dict(checkpoint, strict=True)
+    tp1.cuda().eval()
     with torch.device("meta"):
         model = _Projections(args.models, group, has_bias, input_is_parallel)
     model.load_state_dict_parallel(
@@ -147,9 +183,64 @@ def test_llmint8_tensor_parallel(
         # A 64 x 36 correction can select different addmm algorithms at
         # output widths 1536 and 3072. Spread the outliers across shards.
         x[0, ::31], x[1, 512], x[2, -17] = 8, -9, 10
-        expected = reference(x.half()).to(dtype).view(torch.int16)
+        expected = tp1(x)
+        _assert_same_bits(expected, reference(x.half()).to(dtype))
         local = x.chunk(size, dim=-1)[rank] if input_is_parallel else x
-        column = model.q_proj(x)
-        row = model.o_proj(local)
-        assert torch.equal(column.contiguous().view(torch.int16), expected)
-        assert torch.equal(row.view(torch.int16), expected)
+        _assert_same_bits(model.q_proj(x), expected)
+        _assert_same_bits(model.o_proj(local), expected)
+
+        if size > 1:
+            model.q_proj.gather_output = False
+            _assert_same_bits(model.q_proj(x), expected.chunk(size, dim=-1)[rank])
+            model.q_proj.gather_output = True
+            reduced = model.o_proj(local, dst=size - 1)
+            if rank == size - 1:
+                _assert_same_bits(reduced, expected)
+
+    # Exercise a non-contiguous, outlier-free input and the exact threshold.
+    x = torch.zeros(IN_FEATURES, 3, device="cuda", dtype=torch.float16).t()
+    for peak in (1.0, 6.0):
+        x[1, -1] = peak
+        expected = tp1(x)
+        _assert_same_bits(expected, reference(x.contiguous()))
+        _assert_same_bits(model.q_proj(x), expected)
+        local = x.chunk(size, dim=-1)[rank] if input_is_parallel else x
+        _assert_same_bits(model.o_proj(local), expected)
+    if size > 1:
+        _assert_same_bits(model.o_proj(local[:0]), expected[:0])
+        _assert_same_bits(model.q_proj(x[:0]), expected[:0])
+        model.o_proj.reduce_output = False
+        with pytest.raises(NotImplementedError, match="INT32"):
+            model.o_proj(local)
+
+
+@torch.no_grad()
+def test_row_parallel_shard_alignment(tp_world):
+    size, rank = tp_world
+    if size not in (2, 4):
+        pytest.skip("Exercise a shard whose input width is not divisible by four")
+    set_global_args(
+        OmegaConf.create({"infer": {"process_group_timeout_seconds": None}}),
+        need_ensure=False,
+        need_preprocess=False,
+    )
+    group = CommGroup([list(range(size))], rank, enable_custom_allreduce=False)
+    # 4100 is aligned for TP1, but 2050 and 1025 both trigger a float fallback.
+    width = 4100
+    full = LLMInt8Linear(width, 128, False).cuda()
+    full.weight.fill_(127)
+    full.SCB.fill_(1.0)
+    local = RowParallelLinear(
+        width,
+        128,
+        False,
+        input_is_parallel=True,
+        tp_group=group,
+        base_linear_class=LLMInt8Linear,
+        checkpoint_prefix="o_proj",
+    ).cuda()
+    local.weight.copy_(full.weight.chunk(size, dim=1)[rank])
+    local.SCB.copy_(full.SCB)
+    x = torch.ones(4, width, device="cuda", dtype=torch.float16)
+    x[0, 0] = 8
+    _assert_same_bits(local(x.chunk(size, dim=-1)[rank]), full(x))

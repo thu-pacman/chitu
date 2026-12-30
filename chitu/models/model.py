@@ -80,6 +80,7 @@ from chitu.quantization import (
     QuantTypes,
     QuantizationRegistry,
     QuantizedLinearBase,
+    LLMInt8Linear,
     QuantizedMoeExpertsBase,
     QuantizedAbsorbGemmBase,
     is_lossless_dtype_upcast,
@@ -87,7 +88,6 @@ from chitu.quantization import (
     get_weight_quant_kwargs_from_checkpoint_prefix,
     get_backend_from_checkpoint_prefix,
 )
-from chitu.quantization.llmint8 import prepare_llmint8_checkpoint
 from chitu.quantization.on_load import convert_state_dict_quantization_on_load
 from chitu.checkpoint_prefix import CheckpointPrefix
 from chitu.hybrid_device import CPUParameter
@@ -803,6 +803,18 @@ class Transformer(nn.Module):
 
         return partial_checkpoint
 
+    def _prepare_llmint8_weights(self, checkpoint):
+        # Only convert real linear modules. Embeddings can also have 2D weights
+        # and match the same quantization rule.
+        if not any(
+            rule.get("weight_type") == "llmint8"
+            for rule in self.params.weight_act_quant.rules
+        ):
+            return
+        for name, module in self.named_modules():
+            if isinstance(module, LLMInt8Linear) and f"{name}.weight" in checkpoint:
+                module.prepare_weight(checkpoint, f"{name}.")
+
     def _chunk_checkpoint_for_tensor_parallel(
         self,
         checkpoint: dict[str, Any],
@@ -1141,14 +1153,6 @@ class Transformer(nn.Module):
                 + _1d_in_tensor_names
             )
 
-            if weight_type == "llmint8" and k.endswith(f".{src_layer}.weight_format"):
-                prefix = k[: -len(f".{src_layer}.weight_format")]
-                layout = checkpoint.pop(k)
-                for tgt_layer in tgt_layers:
-                    assert f"{prefix}.{tgt_layer}.weight_format" not in checkpoint
-                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layout.clone()
-                continue
-
             if any(
                 k.endswith(f".{src_layer}.{tensor_name}")
                 for tensor_name in all_tensor_names
@@ -1236,29 +1240,6 @@ class Transformer(nn.Module):
                 + _1d_in_tensor_names
             )
 
-            if weight_type == "llmint8" and k.endswith(
-                f".{src_layers[0]}.weight_format"
-            ):
-                prefix = k[: -len(f".{src_layers[0]}.weight_format")]
-                callback_checkpoint_prefix = CheckpointPrefix.merged(
-                    *(f"{prefix}.{src_layer}" for src_layer in src_layers)
-                )
-                if not enable_callback(callback_checkpoint_prefix):
-                    continue
-                layouts = [
-                    checkpoint.pop(f"{prefix}.{src_layer}.weight_format", None)
-                    for src_layer in src_layers
-                ]
-                layouts = [layout for layout in layouts if layout is not None]
-                if layouts:
-                    layout_value = layouts[0].item()
-                    if any(layout.item() != layout_value for layout in layouts):
-                        raise ValueError(
-                            f"Inconsistent LLM.int8 weight_format across {src_layers} at {prefix}"
-                        )
-                    checkpoint[f"{prefix}.{tgt_layer}.weight_format"] = layouts[0]
-                continue
-
             if any(
                 k.endswith(f".{src_layers[0]}.{tensor_name}")
                 for tensor_name in all_tensor_names
@@ -1345,7 +1326,8 @@ class Transformer(nn.Module):
             state_dict = convert_state_dict_quantization_on_load(
                 state_dict, self.params.weight_act_quant.rules
             )
-            prepare_llmint8_checkpoint(state_dict, self.params.weight_act_quant.rules)
+            # Quantize each output row while its input dimension is still intact.
+            self._prepare_llmint8_weights(state_dict)
             if self.tp_size > 1:
                 # QKV and gate/up layers might already be merged in the checkpoint, but they should be split
                 # for TP. After we process for TP, we merge them back.
