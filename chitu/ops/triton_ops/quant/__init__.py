@@ -10,6 +10,8 @@ from chitu.ops.triton_ops.quant.blockfp8 import (
     blockfp8_weight_dequant_emulated_triton,
     blockfp8_act_quant_triton,
     silu_and_mul_and_blockfp8_act_quant_triton,
+    hadamard_blockfp8_act_quant,
+    hadamard_blockfp8_act_quant_supported,
     blockfp8_index_score_dense_dsv32_triton,
     blockfp8_index_score_ragged_q_dense_k_dsv32_triton,
     blockfp8_index_score_ragged_q_paged_k_dsv32_triton,

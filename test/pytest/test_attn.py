@@ -33,6 +33,7 @@ from chitu.distributed.parallel_state import (
     parallel_groups_initialized,
 )
 from chitu.global_vars import set_global_args, get_global_args
+from chitu.lazy import eval_lazy
 from chitu.models.model_deepseek_v3 import AttentionDeepSeekV3, Indexer
 from chitu.native_layout import init_native_layout
 from chitu.utils import ceil_div
@@ -4639,8 +4640,8 @@ def _ref_qk_transform(
         impl="torch_npu" if torch_npu else "auto",
     )
     if use_hadamard_transform:
-        q_rot = hadamard_transform(q_rot, scale=head_dim**-0.5)
-        k_rot = hadamard_transform(k_rot, scale=head_dim**-0.5)
+        q_rot = eval_lazy(hadamard_transform(q_rot, scale=head_dim**-0.5))
+        k_rot = eval_lazy(hadamard_transform(k_rot, scale=head_dim**-0.5))
     return q_rot, k_rot
 
 

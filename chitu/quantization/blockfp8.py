@@ -27,8 +27,15 @@ from chitu.ops.quant import (
     weight_only_blockfp8_gemm_marlin,
 )
 from chitu.ops.utils import make_op_dispatcher
-from chitu.device_type import get_device_name, is_blackwell, is_muxi, is_nvidia
+from chitu.lazy import single_dispatch_lazy_tensor
 from chitu.ops.quant.blockfp8.matmul import blockfp8_act_scale_format
+from chitu.device_type import (
+    get_device_name,
+    is_blackwell,
+    is_muxi,
+    is_nvidia,
+    is_ascend_950,
+)
 from chitu.scale_format import ActScaleFormat, classify_act_scale
 from chitu.utils import fp8_hw_instructions_allowed
 from chitu.quant_kwargs import (
@@ -41,13 +48,22 @@ from chitu.blockfp8_shape import blockfp8_scale_dtype, blockfp8_scale_shape
 from chitu.cuda_graph import is_warming_up_or_cuda_graph_capture
 from chitu.native_layout import (
     NativeLayoutMixin,
+    NativeLayoutTensor,
     MarlinNativeLayoutWeight,
     MarlinNativeLayoutScale,
     DeepGemmScale,
+    Blockfp8WeightNPU950,
+    E8M0ScaleNPU950,
 )
-from chitu.moe.batched_expert_result import BatchedExpertResult
+from chitu.moe.batched_expert_result import (
+    BatchedExpertResult,
+    ConcatPermutedBatchedExpertResult,
+    ConcatPermutedBatchedExpertResultMinimal,
+)
 from chitu.moe.batched_routed_activation import (
     BatchedRoutedActivation,
+    ConcatPermutedBatchedRoutedActivation,
+    ConcatPermutedBatchedRoutedActivationMinimal,
     IndexedBatchedRoutedActivation,
     IndexedBatchedRoutedActivationWithScale,
     IndexedBatchedRoutedActivationWithPaddedPerExpertCnt,
@@ -55,7 +71,7 @@ from chitu.moe.batched_routed_activation import (
     PerExpertDenseBatchedRoutedActivationMinimal,
 )
 
-from chitu.optdep import chitu_backend, triton, deep_gemm
+from chitu.optdep import chitu_backend, triton, deep_gemm, torch_npu
 
 has_marlin = bool(chitu_backend) and hasattr(chitu_backend, "gptq_marlin_gemm")
 
@@ -131,6 +147,45 @@ def _blockfp8_act_scale_block_size(
     return act_scale_block_size
 
 
+class PreQuantizedBlockFp8Activation:
+    """An FP8 activation plus its block scales, standing in for a BF16 one.
+
+    the RMSNorm that produces a dense linear's input quantizes it in the
+    same kernel and hands the pair to the linear through the linear's normal
+    activation argument. Going through the argument (instead of an extra keyword)
+    means the tensor-parallel wrappers in `chitu.tensor_parallel`, which only
+    post-process the *output*, keep working untouched.
+
+    `linear_blockfp8` unpacks it; anything else that receives one will fail
+    loudly rather than silently treat it as a tensor.
+    """
+
+    __slots__ = ("data", "scale")
+
+    def __init__(self, data: torch.Tensor, scale: torch.Tensor):
+        assert data.dtype == torch.float8_e4m3fn
+        self.data = data
+        self.scale = scale
+
+    @property
+    def dtype(self):
+        return self.data.dtype
+
+    @property
+    def shape(self):
+        return self.data.shape
+
+    @property
+    def device(self):
+        return self.data.device
+
+    def dim(self) -> int:
+        return self.data.dim()
+
+    def size(self, *args):
+        return self.data.size(*args)
+
+
 def linear_blockfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -169,6 +224,12 @@ def linear_blockfp8(
     """
 
     assert weight.element_size() == 1
+
+    if isinstance(x, PreQuantizedBlockFp8Activation):
+        # the producing RMSNorm already emitted the FP8 values and the
+        # scales this GEMM wants.
+        assert x_scale is None
+        x, x_scale = x.data, x.scale
 
     x_shape = x.shape
     if x.dtype in {torch.float16, torch.bfloat16}:
@@ -222,6 +283,54 @@ def linear_blockfp8(
     if bias is not None:
         y = (y + bias).to(y.dtype)
     return y.view(x_shape[:-1] + y.shape[-1:])
+
+
+def _cann_paired_mxfp8_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Return an E8M0 activation scale in CANN's paired layout ``[rows, K/64, 2]``.
+
+    CANN 9.1+ ``npu_dynamic_mx_quant`` returns the paired 3D layout for a 2D
+    input. Older torch_npu/CANN versions return the unpaired 2D ``[rows, K/32]``
+    layout, so reshape that form into pairs. The CANN matmul ops consume the
+    paired layout. The reshape only changes the shape; the scale values and
+    their K order are unchanged.
+    """
+    if scale.dim() == 2:
+        return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
+    return scale
+
+
+@single_dispatch_lazy_tensor
+def linear_blockfp8_npu950(
+    x: torch.Tensor,
+    weight: NativeLayoutTensor,
+    weight_scale: NativeLayoutTensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Dense MXFP8 W8A8 linear through CANN's ``npu_quant_matmul`` on 950.
+
+    ``weight`` is a ``Blockfp8WeightNPU950`` ``[K, N]`` FP8 E4M3 layout and
+    ``weight_scale`` is an ``E8M0ScaleNPU950`` ``[K/64, N, 2]`` E8M0 layout.
+    The activation is quantized per token to FP8 with 32-wide E8M0 scales.
+    """
+    w = weight.layout_tensor
+    s = weight_scale.layout_tensor
+    x_shape = x.shape
+    x2 = x.reshape(-1, x_shape[-1]).contiguous()
+    xq, xs = torch_npu.npu_dynamic_mx_quant(x2, dst_type=torch.float8_e4m3fn)
+    xs = _cann_paired_mxfp8_scale(xs)
+    y = torch_npu.npu_quant_matmul(
+        xq,
+        w,
+        s,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=xs,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=torch.bfloat16,
+        group_sizes=[1, 1, 32],
+    )
+    if bias is not None:
+        y = y + bias
+    return y.view(*x_shape[:-1], y.shape[-1])
 
 
 def weight_only_linear_blockfp8(
@@ -385,6 +494,49 @@ class Blockfp8Linear(QuantizedLinearBase):
         )
 
 
+@QuantizationRegistry.register_linear(
+    "blockfp8",
+    "blockfp8",
+    when=lambda weight_kwargs, act_kwargs: (
+        is_ascend_950()
+        and bool(torch_npu)
+        and fp8_hw_instructions_allowed()
+        and _blockfp8_act_scale_aligned(weight_kwargs, act_kwargs)
+        and list(
+            weight_kwargs.get(
+                "scale_block_shape", WEIGHT_KWARGS["blockfp8"]["scale_block_shape"]
+            )
+        )
+        == [1, 32]
+        and weight_kwargs.get(
+            "round_scale_to_pow2", WEIGHT_KWARGS["blockfp8"]["round_scale_to_pow2"]
+        )
+        and act_kwargs.get(
+            "round_scale_to_pow2",
+            _BLOCKFP8_ACT_KWARGS_DEFAULTS["round_scale_to_pow2"],
+        )
+    ),
+    priority=2,
+)
+class Blockfp8LinearNPU950(NativeLayoutMixin, Blockfp8Linear):
+    """Block-FP8 linear with the native MXFP8 layout on Ascend 950."""
+
+    def init_native_layout(self):
+        super().init_native_layout()
+        if self.weight.dtype == torch.float8_e4m3fn:
+            self.apply_native_layout(self.weight, Blockfp8WeightNPU950)
+            self.apply_native_layout(self.scale, E8M0ScaleNPU950)
+
+    @torch.no_grad()
+    def forward(self, x) -> torch.Tensor:
+        return linear_blockfp8_npu950(
+            x,
+            self.get_native_layout_weight(),
+            self.get_native_layout_scale(),
+            self.bias,
+        )
+
+
 # The no-activation-quantization selection of the blockfp8 chain: bf16 activations
 # computed against software-decoded FP8 weights. The chain walk prefers the
 # FP8-compute selections whenever their kernels are available, so this class
@@ -471,6 +623,30 @@ class Blockfp8LinearMarlinLayout(NativeLayoutMixin, Blockfp8LinearWeightOnly):
     priority=1,
 )
 class Blockfp8LinearDeepGemm(NativeLayoutMixin, Blockfp8Linear):
+    def prequantized_activation_spec(self) -> Optional[dict]:
+        """Recipe for a pre-quantized activation this linear accepts, or None.
+
+        Applicable only when the activation scales are UE8M0 and DeepGEMM's
+        packed UE8M0 layout is selected on the current platform.
+        """
+        if not fp8_hw_instructions_allowed():
+            return None
+        if (
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+                scale_block_shape=self.scale_block_shape,
+            )
+            is not ActScaleFormat.PACKED_UE8M0
+        ):
+            return None
+        return {
+            "block_size": self.act_scale_block_size,
+            "round_scale_to_pow2": True,
+            "packed_ue8m0": True,
+            "in_features": self.in_features,
+        }
+
     def init_native_layout(self):
         super().init_native_layout()
         self.apply_native_layout(
@@ -547,6 +723,129 @@ if deep_gemm:
     )
 
 
+def _blockfp8_moe_950_forward(
+    activation: torch.Tensor,
+    w1: NativeLayoutTensor,
+    w1_scale: NativeLayoutTensor,
+    w2: NativeLayoutTensor,
+    w2_scale: NativeLayoutTensor,
+    counts: torch.Tensor,
+    swiglu_limit: Optional[float],
+) -> torch.Tensor:
+    """MXFP8 W8A8 SwiGLU MoE through CANN 9's grouped matmul on Ascend 950.
+
+    ``w1`` / ``w2`` are ``Blockfp8WeightNPU950`` ``[E, K, N]`` FP8 E4M3 layouts
+    and ``w1_scale`` / ``w2_scale`` are ``E8M0ScaleNPU950``
+    ``[E, K/64, N, 2]`` E8M0 layouts. The activation is dynamically quantized
+    per token to FP8 with 32-wide E8M0 scales.
+    """
+    fp8 = torch.float8_e4m3fn
+    e8m0 = torch_npu.float8_e8m0fnu
+    w1 = w1.layout_tensor
+    w1_scale = w1_scale.layout_tensor
+    w2 = w2.layout_tensor
+    w2_scale = w2_scale.layout_tensor
+    counts = counts.to(torch.int64).contiguous()
+
+    xq, xs = torch_npu.npu_dynamic_mx_quant(activation.contiguous(), dst_type=fp8)
+    xs = _cann_paired_mxfp8_scale(xs)
+
+    gate_up = torch_npu.npu_grouped_matmul(
+        x=[xq],
+        weight=[w1],
+        scale=[w1_scale],
+        per_token_scale=[xs.view(torch.float8_e8m0fnu)],
+        split_item=2,
+        group_type=0,
+        group_list=counts,
+        group_list_type=1,
+        output_dtype=torch.bfloat16,
+        scale_dtype=e8m0,
+        per_token_scale_dtype=e8m0,
+        x_dtype=fp8,
+        weight_dtype=fp8,
+    )[0]
+
+    inter = gate_up.shape[-1] // 2
+    gate = gate_up[..., :inter]
+    up = gate_up[..., inter:]
+    if swiglu_limit is not None:
+        gate = torch.clamp(gate, max=swiglu_limit)
+        up = torch.clamp(up, min=-swiglu_limit, max=swiglu_limit)
+    act = torch.nn.functional.silu(gate) * up
+
+    aq, ascale = torch_npu.npu_dynamic_mx_quant(act.contiguous(), dst_type=fp8)
+    ascale = _cann_paired_mxfp8_scale(ascale)
+
+    return torch_npu.npu_grouped_matmul(
+        x=[aq],
+        weight=[w2],
+        scale=[w2_scale],
+        per_token_scale=[ascale.view(torch.float8_e8m0fnu)],
+        split_item=2,
+        group_type=0,
+        group_list=counts,
+        group_list_type=1,
+        output_dtype=torch.bfloat16,
+        scale_dtype=e8m0,
+        per_token_scale_dtype=e8m0,
+        x_dtype=fp8,
+        weight_dtype=fp8,
+    )[0]
+
+
+@fused_experts_no_sum_blockfp8_indexed.register("npu", available=is_ascend_950())
+def _fused_experts_no_sum_blockfp8_indexed_npu(
+    hidden_states: IndexedBatchedRoutedActivation,
+    w1: NativeLayoutTensor,
+    w2: NativeLayoutTensor,
+    *,
+    impl: str = "auto",
+    activation: str = "silu",
+    w1_scale: Optional[NativeLayoutTensor] = None,
+    w2_scale: Optional[NativeLayoutTensor] = None,
+    block_shape: Optional[list[int]] = None,
+    act_scale_block_size: Optional[int] = None,
+    weight_only: bool = False,
+    weight_round_scale_to_pow2: bool = False,
+    act_round_scale_to_pow2: bool = False,
+    swiglu_limit: Optional[float] = None,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    global_num_experts: int = -1,
+    experts_start_idx: int = 0,
+):
+    assert activation == "silu"
+    assert not weight_only
+    assert block_shape is not None and list(block_shape) == [1, 32]
+    assert weight_round_scale_to_pow2 and act_round_scale_to_pow2
+    assert w1_scale is not None and w2_scale is not None
+    if swiglu_alpha != 1.0 or swiglu_beta != 0.0:
+        raise NotImplementedError(
+            "Custom swiglu_alpha/swiglu_beta are not supported on the 950 MXFP8 MoE"
+        )
+    n_local_experts = w1.plain_shape[0]
+    concat = ConcatPermutedBatchedRoutedActivation.convert_from(
+        hidden_states,
+        n_experts=global_num_experts,
+        experts_start_idx=experts_start_idx,
+        experts_end_idx=experts_start_idx + n_local_experts,
+    )
+    out = _blockfp8_moe_950_forward(
+        concat.concat_activation,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        concat.n_tokens_per_expert,
+        swiglu_limit,
+    )
+    return ConcatPermutedBatchedExpertResult(
+        concat_activation=out,
+        token_comma_topk_to_concat_indices=concat.token_comma_topk_to_concat_indices,
+    )
+
+
 @make_op_dispatcher
 def fused_experts_sum_blockfp8_indexed(
     hidden_states,
@@ -612,10 +911,26 @@ def _blockfp8_moe_deepgemm_supports(
 def _auto_fused_experts_sum_blockfp8_indexed(
     *,
     weight_only: bool = False,
+    activation: Optional[str] = None,
     block_shape: Optional[list] = None,
     weight_round_scale_to_pow2: bool = False,
     act_round_scale_to_pow2: bool = False,
 ) -> str:
+    """Select the fused-experts implementation."""
+    if (
+        is_ascend_950()
+        and not weight_only
+        and activation in (None, "silu")
+        and block_shape is not None
+        and list(block_shape) == [1, 32]
+        and weight_round_scale_to_pow2
+        and act_round_scale_to_pow2
+        and fp8_hw_instructions_allowed()
+        and bool(torch_npu)
+    ):
+        # 950DT grouped MXFP8 W8A8: per-token FP8 activation quant + E8M0
+        # per-32-block weight scales, executed by CANN grouped matmul.
+        return "npu"
     if not _blockfp8_moe_deepgemm_supports(
         weight_only=weight_only,
         block_shape=block_shape,
@@ -648,6 +963,7 @@ def _auto_fused_experts_sum_blockfp8_indexed(
     raise NotImplementedError("No available implementation for indexed blockfp8 MoE")
 
 
+@fused_experts_sum_blockfp8_indexed.register("npu", available=is_ascend_950())
 @fused_experts_sum_blockfp8_indexed.register("triton", available=bool(triton))
 @fused_experts_sum_blockfp8_indexed.register("deepgemm", available=bool(deep_gemm))
 def _fused_experts_sum_blockfp8_indexed_any(
@@ -1176,6 +1492,27 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
                     num_groups=self.group_size,
                     disable_ue8m0_cast=False,
                 )
+        elif (
+            is_ascend_950()
+            and getattr(self, "act_type", None) == "blockfp8"
+            and self.gate_up_proj_weight.dtype == torch.float8_e4m3fn
+            and list(self.scale_block_shape) == [1, 32]
+            and self.weight_round_scale_to_pow2
+            and self.act_round_scale_to_pow2
+        ):
+            # Only the act-quantized blockfp8 module installs the CANN
+            # grouped-MXFP8 layout. The weight-only subclass inherits this hook
+            # but keeps plain weights. Both sides must use E8M0 (pow2) scales,
+            # as the npu implementation requires.
+            #
+            # CANN 9 grouped MXFP8 wants [E, K, N] weights and
+            # [E, K/64, N, 2] E8M0 scales.
+            for scale, weight in (
+                (self.gate_up_proj_scale, self.gate_up_proj_weight),
+                (self.down_proj_scale, self.down_proj_weight),
+            ):
+                self.apply_native_layout(weight, Blockfp8WeightNPU950)
+                self.apply_native_layout(scale, E8M0ScaleNPU950)
 
     @override
     @functools.singledispatchmethod
@@ -1191,6 +1528,16 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
         fused_weight_only)`, or None when the fused-experts ops are unavailable and
         the per-expert fallback path must be used instead.
         """
+        if is_ascend_950() and Blockfp8WeightNPU950.check_tensor(
+            self.gate_up_proj_weight
+        ):
+            return (
+                self.get_native_layout_gate_up_proj_weight(),
+                self.get_native_layout_gate_up_proj_scale(),
+                self.get_native_layout_down_proj_weight(),
+                self.get_native_layout_down_proj_scale(),
+                False,
+            )
         if triton:
             # FP8 compute: the fused-experts ops consume the FP8 weights directly.
             return (
@@ -1236,9 +1583,42 @@ class Blockfp8MoeExpertsMerged(NativeLayoutMixin, QuantizedMoeExpertsMerged):
     @forward_no_sum.register
     def _(
         self,
+        routed_x: ConcatPermutedBatchedRoutedActivationMinimal,
+        impl: str = "auto",
+    ) -> BatchedExpertResult:
+        if not Blockfp8WeightNPU950.check_tensor(self.gate_up_proj_weight):
+            return super().forward_no_sum(routed_x, impl=impl)
+        if (
+            getattr(self, "swiglu_alpha", 1.0) != 1.0
+            or getattr(self, "swiglu_beta", 0.0) != 0.0
+        ):
+            raise NotImplementedError(
+                "Custom swiglu_alpha/swiglu_beta are not supported on the 950 MXFP8 MoE"
+            )
+        out = _blockfp8_moe_950_forward(
+            routed_x.concat_activation,
+            self.get_native_layout_gate_up_proj_weight(),
+            self.get_native_layout_gate_up_proj_scale(),
+            self.get_native_layout_down_proj_weight(),
+            self.get_native_layout_down_proj_scale(),
+            routed_x.n_tokens_per_expert,
+            self.swiglu_limit,
+        )
+        return ConcatPermutedBatchedExpertResultMinimal(concat_activation=out)
+
+    @forward_no_sum.register
+    def _(
+        self,
         routed_x: PerExpertDenseBatchedRoutedActivationMinimal,
         impl: str = "auto",
     ) -> BatchedExpertResult:
+        if Blockfp8WeightNPU950.check_tensor(self.gate_up_proj_weight):
+            raise NotImplementedError(
+                "Per-expert-dense and iterative blockfp8 MoE paths are not supported "
+                "with the Ascend 950 native MXFP8 weight layout. Use an "
+                "IndexedBatchedRoutedActivation or "
+                "ConcatPermutedBatchedRoutedActivationMinimal input instead."
+            )
         resolved = self._resolve_runtime_weights()
         if resolved is None:
             return super().forward_no_sum(routed_x, impl=impl)

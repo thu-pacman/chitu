@@ -25,6 +25,7 @@ from chitu.kv_cache import (
 )
 from chitu.cp_utils import get_cp_context
 from chitu.global_vars import get_global_args
+from chitu.lazy import eval_lazy
 from chitu.dsa_indexer_backend import use_fp8_dsa_indexer_kv
 from chitu.models.model import (
     Attention,
@@ -36,6 +37,7 @@ from chitu.models.model import (
     Transformer,
     TransformerBlock,
     get_linear_layout_contig_y,
+    maybe_fused_norm_fp8_quant,
 )
 from chitu.models.registry import ModelType, register_model
 from chitu.device_type import is_ascend, is_ascend_950, is_hygon
@@ -62,6 +64,7 @@ from chitu.ops import (
     a8_per_token_act_quant,
     mla_kv_pack,
 )
+from chitu.quantization.blockfp8 import PreQuantizedBlockFp8Activation
 from chitu.dsa_indexer_backend import DSAIndexer
 from chitu.quantization import (
     QuantTypes,
@@ -190,6 +193,7 @@ class Indexer(torch.nn.Module):
         freqs_cis: BatchedFreqsCis,
         freqs_cis_k: Optional[BatchedFreqsCis] = None,
         k_pre_normed: bool = False,
+        q_scale_mul: float = 1.0,
     ):
         """Build indexer Q and K with optional separate RoPE for CP mode.
 
@@ -197,6 +201,13 @@ class Indexer(torch.nn.Module):
             freqs_cis: RoPE for unified Q/K (non-CP), or for Q only (CP, when freqs_cis_k is set).
             freqs_cis_k: When not None, apply separate RoPE to K (CP mode with global K positions).
             k_pre_normed: When True, skip k_norm (K already normalized on global K).
+            q_scale_mul: Constant folded into Q's Hadamard scale, so the
+                returned Q scale carries it on both the fused and the unfused
+                quantization path. Only applied when ``use_hadamard_transform``
+                is on.
+
+        Returns:
+            ``((q_fp8, q_scale), (k_fp8, k_scale))``.
         """
         assert x.ndim == 2
         q = einops.rearrange(q, "s (h d) -> s h d", d=self.head_dim)
@@ -234,14 +245,27 @@ class Indexer(torch.nn.Module):
                 impl="torch_npu" if torch_npu else "auto",
             )
 
-        if self.use_hadamard_transform:
-            q_rot = self._rotate_activation(q_rot)
-            k_rot = self._rotate_activation(k_rot)
-        if self.indexer_impl.impl in ("hygon", "torch_bf16", "triton_bf16"):
+        bf16_scorer = self.indexer_impl.impl in ("hygon", "torch_bf16", "triton_bf16")
+
+        if bf16_scorer:
+            if self.use_hadamard_transform:
+                q_rot = self._rotate_activation(q_rot)
+                k_rot = self._rotate_activation(k_rot)
             return (q_rot, None), (k_rot, None)
-        return blockfp8_act_quant(
-            q_rot, scale_block_size=self.block_size
-        ), blockfp8_act_quant(k_rot, scale_block_size=self.block_size)
+
+        if self.use_hadamard_transform:
+            # Keep the transform lazy so `blockfp8_act_quant` can fuse it into
+            # the quant kernel. `q_scale_mul` is folded into Q's transform
+            # scale, which puts it into the quant scale on both the fused and
+            # the fallback path.
+            q_rot = hadamard_transform(
+                q_rot, scale=q_rot.shape[-1] ** -0.5 * q_scale_mul
+            )
+            k_rot = hadamard_transform(k_rot, scale=k_rot.shape[-1] ** -0.5)
+        return (
+            blockfp8_act_quant(q_rot, scale_block_size=self.block_size),
+            blockfp8_act_quant(k_rot, scale_block_size=self.block_size),
+        )
 
     def _build_index_score(
         self,
@@ -279,6 +303,7 @@ class Indexer(torch.nn.Module):
             pcp_size = 1
             cp_rank = 0
 
+        weights_const = self.n_heads**-0.5 * self.softmax_scale
         q_pack, k_pack = self._build_index_qk(
             x,
             q,
@@ -286,14 +311,19 @@ class Indexer(torch.nn.Module):
             freqs_cis,
             freqs_cis_k,
             k_pre_normed=k_pre_normed,
+            q_scale_mul=weights_const,
         )
         q_indexer, q_scale = q_pack
         k_indexer, k_scale = k_pack
-        weights = self.weights_proj(x) * self.n_heads**-0.5
+        weights = self.weights_proj(x)
         if self.indexer_impl.impl in ("hygon", "torch_bf16", "triton_bf16"):
-            weights = (weights * self.softmax_scale).to(torch.float32).contiguous()
+            weights = (weights * weights_const).to(torch.float32).contiguous()
+        elif self.use_hadamard_transform:
+            # `_build_index_qk` folded `weights_const` into Q's Hadamard
+            # scale, so Q's quant scale already carries it.
+            weights = weights.unsqueeze(-1) * q_scale
         else:
-            weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
+            weights = weights.unsqueeze(-1) * (q_scale * weights_const)
 
         # CP-specific: extract k_append and query-aligned local bounds. KE is
         # relative here; the Hygon scorer converts it to an absolute end with
@@ -505,7 +535,7 @@ class Indexer(torch.nn.Module):
     def _rotate_activation(self, x: torch.Tensor) -> torch.Tensor:
         assert x.dtype == torch.bfloat16
         hidden_size = x.size(-1)
-        return hadamard_transform(x, scale=hidden_size**-0.5)
+        return eval_lazy(hadamard_transform(x, scale=hidden_size**-0.5))
 
 
 class AttentionDeepSeekV3(Attention):
@@ -876,6 +906,11 @@ class AttentionDeepSeekV3(Attention):
                 indexer_impl=indexer_impl,
             )
 
+        has_indexer_weights = self.index_topk is not None and self.has_local_indexer
+        merged_q_b = self.merge_qkv and has_indexer_weights
+        q_b_linear = self.wq_b_indexer_q_b if merged_q_b else self.q_b_proj
+        self.q_a_layernorm.prequant_spec = q_b_linear.prequantized_activation_spec()
+
     @staticmethod
     def _as_plain_tensor(x):
         return x.convert_to_plain() if isinstance(x, NativeLayoutTensor) else x
@@ -903,9 +938,16 @@ class AttentionDeepSeekV3(Attention):
         cp_active: bool = False,
         skip_indexer: bool = False,
         seq_len_delta: Optional[BatchedSeqLenDelta] = None,
+        x_quant: Optional[PreQuantizedBlockFp8Activation] = None,
         q_rotary_out: Optional[torch.Tensor] = None,
     ):
         """Project Q and latent MLA KV once for absorb/none/reconstruct paths.
+
+        When ``x_quant`` is provided, the merged input projection reuses the FP8
+        activation and scales produced by the input RMSNorm.
+
+        ``skip_indexer`` skips separate indexer projections and the indexer K
+        all-gather. Merged projections still produce all their output columns.
 
         ``q_rotary_out``, when given, receives the RoPE'd q_pe instead of the
         rotary columns of ``q``. Return value ``q`` is then only valid
@@ -914,9 +956,13 @@ class AttentionDeepSeekV3(Attention):
         assert self.q_lora_rank > 0
         indexer_k = None
         has_indexer_weights = self.index_topk is not None and self.has_local_indexer
+        merged_q_b = self.merge_qkv and has_indexer_weights
+        run_separate_indexer = (
+            has_indexer_weights and not merged_q_b and not skip_indexer
+        )
         if self.merge_qkv:
             if not has_indexer_weights:
-                q_a_kv = self.wqkv_a(x)
+                q_a_kv = self.wqkv_a(x_quant if x_quant is not None else x)
                 q_a, kv = torch.split(
                     q_a_kv,
                     [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
@@ -924,7 +970,9 @@ class AttentionDeepSeekV3(Attention):
                 )
             else:
                 assert self.index_head_dim is not None
-                q_a_kv_indexer_k = self.wqkv_a_indexer_k(x)
+                q_a_kv_indexer_k = self.wqkv_a_indexer_k(
+                    x_quant if x_quant is not None else x
+                )
                 indexer_k, q_a, kv = torch.split(
                     q_a_kv_indexer_k,
                     [
@@ -937,27 +985,37 @@ class AttentionDeepSeekV3(Attention):
         else:
             q_a = self.q_a_proj(x)
             kv = self.kv_a_proj_with_mqa(x)
-            if has_indexer_weights and not skip_indexer:
+            if run_separate_indexer:
                 indexer_k = self.indexer_wk(x)
 
-        qr = self.q_a_layernorm(q_a, compute_dtype=q_a.dtype)
+        # When Q-B consumes the fused FP8 output, only a separate indexer Q
+        # projection needs the normalized BF16 activation.
         indexer_q = None
-        if self.merge_qkv and has_indexer_weights:
+        q_b_linear = self.wq_b_indexer_q_b if merged_q_b else self.q_b_proj
+        _, qr, qr_quant = maybe_fused_norm_fp8_quant(
+            self.q_a_layernorm,
+            q_a,
+            compute_dtype=q_a.dtype,
+            want_normed=run_separate_indexer,
+        )
+        q_b_out = q_b_linear(qr_quant if qr_quant is not None else qr)
+
+        if merged_q_b:
             assert self.index_n_heads is not None
             assert self.index_head_dim is not None
             indexer_dim = self.index_n_heads * self.index_head_dim
-            q_indexer_q = self.wq_b_indexer_q_b(qr)
             indexer_q, q = torch.split(
-                q_indexer_q,
+                q_b_out,
                 [
                     indexer_dim,
-                    q_indexer_q.shape[-1] - indexer_dim,
+                    q_b_out.shape[-1] - indexer_dim,
                 ],
                 dim=-1,
             )
         else:
-            q = self.q_b_proj(qr)
-            if has_indexer_weights and not skip_indexer:
+            q = q_b_out
+            if run_separate_indexer:
+                assert qr is not None
                 indexer_q = self.indexer_wq_b(qr)
 
         q = q.view(n_tokens, self.n_local_heads, -1)
@@ -1032,6 +1090,7 @@ class AttentionDeepSeekV3(Attention):
         x: torch.Tensor,
         freqs_cis: BatchedFreqsCis,
         is_mtp: bool = False,
+        x_quant: Optional[PreQuantizedBlockFp8Activation] = None,
     ):
         """Prefill with latent-only KV cache and on-the-fly full K/V rebuild.
 
@@ -1045,8 +1104,8 @@ class AttentionDeepSeekV3(Attention):
         attn_input = x
 
         n_tokens = x.size(0)
-        q, kv, _, _, kv_lora, _, _, _, _ = self._project_mla_q_latent_kv(
-            x, freqs_cis, n_tokens
+        q, kv, _, _, kv_lora, k_pe, _, _, _ = self._project_mla_q_latent_kv(
+            x, freqs_cis, n_tokens, x_quant=x_quant
         )
         q = self._as_plain_tensor(q)
         kv_compressed = self._as_plain_tensor(kv)
@@ -1213,6 +1272,22 @@ class AttentionDeepSeekV3(Attention):
             indexer_impl=indexer_impl,
         )
 
+    def input_prequant_spec(self) -> Optional[dict]:
+        """Recipe for the layer input through the first projection, or None.
+
+        The enclosing decoder layer's input RMSNorm stores this recipe at
+        construction so it can emit the FP8 activation and packed UE8M0 scales
+        itself. None whenever that does not apply (non-merged QKV -- where `x`
+        feeds several projections -- or the torch_npu MLA prologue path).
+        """
+        if not self.merge_qkv or self.can_use_mla_prologue_torch_npu:
+            return None
+        has_indexer_weights = self.index_topk is not None and self.has_local_indexer
+        linear = getattr(
+            self, "wqkv_a_indexer_k" if has_indexer_weights else "wqkv_a", None
+        )
+        return None if linear is None else linear.prequantized_activation_spec()
+
     def _absorb_query_and_norm_kv(self, q_nope, kv_lora, dtype, q_nope_out):
         if self.mla_absorb in ("absorb-without-precomp", "absorb-kv-only"):
             q_nope = self.kv_b_proj_absorb_1(
@@ -1228,11 +1303,16 @@ class AttentionDeepSeekV3(Attention):
         x: torch.Tensor,
         freqs_cis: BatchedFreqsCis,
         is_mtp: bool = False,
+        *,
+        x_quant: Optional[PreQuantizedBlockFp8Activation] = None,
     ):
         """Unified forward for DeepSeek V3 MLA attention.
 
         When CP step is active, allgathers KV and uses a query-local
         BatchedSeqLenDeltaView for causal bounds.
+
+        ``x_quant``, when given, is the ``(x_fp8, x_scale)`` pair the enclosing
+        layer's fused RMSNorm produced for ``x``.
         """
         seq_len_delta = self.cache.get_seq_len_delta(is_mtp)
         bs_seq, _ = x.size()
@@ -1246,7 +1326,9 @@ class AttentionDeepSeekV3(Attention):
         has_indexer_weights = self.index_topk is not None and self.has_local_indexer
 
         if self._should_reconstruct_prefill(seq_len_delta, cp_active):
-            return self._forward_reconstruct_prefill(x, freqs_cis, is_mtp=is_mtp)
+            return self._forward_reconstruct_prefill(
+                x, freqs_cis, is_mtp=is_mtp, x_quant=x_quant
+            )
 
         # ---- torch_npu MLA prologue fast path (only non-CP) ----
         if not cp_active and self.can_use_mla_prologue_torch_npu:
@@ -1326,6 +1408,7 @@ class AttentionDeepSeekV3(Attention):
                 n_tokens,
                 cp_active=cp_active,
                 seq_len_delta=seq_len_delta,
+                x_quant=x_quant,
                 q_rotary_out=q_pe_out,
             )
 
@@ -1671,7 +1754,12 @@ class MLPDeepSeekV3(nn.Module):
         Forward pass for the MLP layer.
 
         Args:
-            x (torch.Tensor): Input tensor.
+            x (torch.Tensor): Input tensor. May also be a
+                `PreQuantizedBlockFp8Activation` when the producing RMSNorm
+                already emitted this MLP's FP8 input; only the merged
+                `gate_up_proj` path accepts one, which is why
+                `ParallelMoeBlock.shared_experts_prequant_spec` returns
+                None unless `merge_gate_up` is set.
 
         Returns:
             torch.Tensor: Output tensor after MLP computation.
@@ -1998,6 +2086,10 @@ class TransformerBlockDeepSeekV3(TransformerBlock):
             ),
             eps=getattr(args, "rms_norm_eps", 1e-6),
         )
+        shared_spec_fn = getattr(self.mlp, "shared_experts_prequant_spec", None)
+        self.post_attention_layernorm.prequant_spec = (
+            shared_spec_fn() if shared_spec_fn is not None else None
+        )
 
     @override
     def forward(
@@ -2013,13 +2105,23 @@ class TransformerBlockDeepSeekV3(TransformerBlock):
         else:
             assert isinstance(self.input_layernorm, RMSNormResidual)
             x, normed_x = self.input_layernorm(x, residual, compute_dtype=x.dtype)
-        x, normed_x = self.post_attention_layernorm(
-            self.self_attn(normed_x, freqs_cis, is_mtp),
+        attn_out = self.self_attn(normed_x, freqs_cis, is_mtp)
+        # see TransformerBlockGLM52.forward. The
+        # BF16 normalized output is still produced for the router gate and the
+        # token dispatcher; only the shared experts' gate_up projection takes the
+        # pre-quantized activation.
+        x, normed_x, shared_quant = maybe_fused_norm_fp8_quant(
+            self.post_attention_layernorm,
+            attn_out,
             x,
             compute_dtype=x.dtype,
+            want_normed=True,
         )
         residual_x = x
-        x = self.mlp(normed_x)
+        if shared_quant is None:
+            x = self.mlp(normed_x)
+        else:
+            x = self.mlp(normed_x, shared_experts_input=shared_quant)
         return x, residual_x
 
 

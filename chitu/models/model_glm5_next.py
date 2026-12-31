@@ -700,10 +700,10 @@ class AttentionGLM5Next(AttentionGLM52):
             del self.indexer.index_kpool_compress_gate
 
     @override
-    def forward(self, x, freqs_cis, is_mtp=False):
+    def forward(self, x, freqs_cis, is_mtp=False, *, x_quant=None):
         cp = get_cp_context()
         if not cp.step_active or getattr(cp, "layout", "interleaved") == "interleaved":
-            return super().forward(x, freqs_cis, is_mtp=is_mtp)
+            return super().forward(x, freqs_cis, is_mtp=is_mtp, x_quant=x_quant)
 
         # Sparse MLA consumes interleaved local rows. Convert around the layer
         # when the residual stream uses a different CP layout.
@@ -718,7 +718,10 @@ class AttentionGLM5Next(AttentionGLM52):
                 is_decode_stage=False,
             )
         with use_cp_context(interleaved_ctx):
-            out = super().forward(x_interleaved, freqs_cis, is_mtp=is_mtp)
+            # `x_quant` was quantized from `x` in the residual layout; the
+            # all-to-all above hands this rank different rows, so it cannot be
+            # reused. Let the projection quantize `x_interleaved` itself.
+            out = super().forward(x_interleaved, freqs_cis, is_mtp=is_mtp, x_quant=None)
         return from_layout(out, restore_route, cp)
 
     @override
@@ -1415,8 +1418,9 @@ class TransformerGLMVision(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
 
         input_ids = h.reshape(-1)
         inputs_embeds = super()._pre_layers(input_ids)
+        image_mask = input_ids == self.image_token_id
         # A text-only chunk needs no vision cache reads or writes.
-        if not (input_ids == self.image_token_id).any():
+        if not bool(image_mask.any()):
             return inputs_embeds
 
         cache = self.cache_dict["main"]
@@ -1430,32 +1434,49 @@ class TransformerGLMVision(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
         image_to_req = args.get("image_to_req")
         if image_to_req is None:
             image_to_req = grid[:, -1].tolist()
-        written = self._mm_write_done_key("vision")
-        images_to_encode = [
-            i
-            for i, owner in enumerate(image_to_req)
-            if not self._mm_state_get(curr_tids[owner], {}).get(written)
+
+        seq_ids = cache.seq_len_delta.delta_seq_ids_tensor_device.to(
+            device=input_ids.device
+        )
+        mm_cache = self._require_mm_cache()
+        tokens_per_req = torch.bincount(
+            seq_ids[image_mask].long(), minlength=len(curr_tids)
+        ).tolist()
+        req_indices = [
+            req_idx
+            for req_idx, req_id in enumerate(curr_tids)
+            if tokens_per_req[req_idx] > 0
+            or mm_cache.get_consumption_progress(req_id, "vision_embeds") > 0
         ]
-        if images_to_encode:
-            self._write_vision_to_mm_cache(
+
+        write_key = self._mm_write_done_key("vision")
+        if not all(
+            bool(self._mm_state_get(curr_tids[req_idx], {}).get(write_key, False))
+            for req_idx in req_indices
+        ):
+            # Vision encoders only consume (t, h, w). The trailing start and
+            # owner columns are request-routing metadata.
+            self._prepare_vision_cache(
+                pixel_values=args["pixel_values"],
+                grid_thw=grid[:, :3].contiguous(),
+                req_ids=curr_tids,
+                req_indices=req_indices,
+                image_to_req=image_to_req,
                 kind="vision",
-                per_req_feats=self._encode_images_by_request(
-                    args["pixel_values"],
-                    grid[:, :3].contiguous(),
-                    curr_tids,
-                    image_to_req,
-                    images_to_encode,
+                encode_images=lambda pixel_values, grid_thw: (
+                    list(self.get_image_features(pixel_values, grid_thw)),
+                    None,
                 ),
-                per_req_ds={},
             )
 
         positions, embeds, _ = self._read_vision_from_mm_cache(
             kind="vision",
             token_id=self.image_token_id,
             req_ids=curr_tids,
-            seq_ids=cache.seq_len_delta.delta_seq_ids_tensor_device,
+            seq_ids=seq_ids,
             input_ids_flat=input_ids,
             tensor_keys=["vision_embeds"],
+            prefix_consumed_tokens=self._prefix_consumed_multimodal_tokens(curr_tids),
         )
         if positions is None or embeds is None or positions.numel() != embeds.shape[0]:
             raise ValueError("GLM visual features and placeholder tokens do not match")
@@ -1470,36 +1491,10 @@ class TransformerGLMVision(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
     ) -> tuple[torch.Tensor, ...]:
         if self.visual is None:
             raise ValueError("GLM vision encoder is not initialized")
+        grid_thw = grid_thw[:, :3].contiguous()
         visual_embeds = self.visual(pixel_values, grid_thw)
         split_sizes = (grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
         return torch.split(visual_embeds, split_sizes, dim=0)
-
-    def _encode_images_by_request(
-        self,
-        pixel_values: torch.Tensor,
-        grid_thw: torch.Tensor,
-        curr_tids: list[str],
-        image_to_req: list[int],
-        images_to_encode: list[int],
-    ) -> dict[str, list[torch.Tensor]]:
-        """Encode the requested visual inputs and group them by request."""
-        if len(images_to_encode) == len(image_to_req):
-            encoded_pixel_values, encoded_grid_thw = pixel_values, grid_thw
-        else:
-            # One `pixel_values` row per patch, i.e. `prod(t, h, w)` rows per image.
-            image_rows = grid_thw.prod(-1).tolist()
-            image_pixels = torch.split(pixel_values, image_rows, dim=0)
-            encoded_pixel_values = torch.cat(
-                [image_pixels[image_idx] for image_idx in images_to_encode], dim=0
-            )
-            encoded_grid_thw = grid_thw[images_to_encode]
-
-        splits = self.get_image_features(encoded_pixel_values, encoded_grid_thw)
-        per_req_feats: dict[str, list[torch.Tensor]] = {}
-        for split, image_idx in zip(splits, images_to_encode):
-            rid = curr_tids[image_to_req[image_idx]]
-            per_req_feats.setdefault(rid, []).append(split)
-        return per_req_feats
 
     @staticmethod
     def _has_visual_payload(args: dict[str, Any]) -> bool:

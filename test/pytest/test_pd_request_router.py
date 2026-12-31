@@ -12,6 +12,7 @@ import asyncio
 import time
 import msgpack
 import pytest
+import torch
 from omegaconf import OmegaConf
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -321,6 +322,7 @@ def test_prepacked_request_keeps_the_scheduler_wire_format(role):
     [
         (4, None),
         (4, [[0.25, 0.5]]),
+        (4, torch.tensor([[0.25, 0.5]])),
         (1024, None),
     ],
 )
@@ -347,9 +349,17 @@ def test_pd_dispatch_prepacks_request(prompt_len, pixel_values):
 
     prefill_packed = router._test_prefill_packed_requests[-1]
     decode_packed = router._test_decode_packed_requests[-1]
-    expected = msgpack.packb(request.to_dict())
-    assert prefill_packed == expected
-    assert decode_packed == expected
+    prefill_request = UserRequest.from_dict(msgpack.unpackb(prefill_packed, raw=False))
+    assert prefill_request.prompt_tokens == request.prompt_tokens
+    if torch.is_tensor(pixel_values):
+        torch.testing.assert_close(prefill_request.pixel_values, pixel_values)
+    else:
+        assert prefill_request.pixel_values == pixel_values
+
+    decode_request = UserRequest.from_dict(msgpack.unpackb(decode_packed, raw=False))
+    assert decode_request.prompt_tokens == request.prompt_tokens
+    assert decode_request.pixel_values is None
+    assert decode_request.grid_thw is None
 
 
 def test_pd_prefill_prefix_among_prefers_more_prefix_hits():

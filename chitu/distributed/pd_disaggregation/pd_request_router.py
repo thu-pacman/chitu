@@ -93,6 +93,20 @@ def _pack_scheduler_message(message: dict, packed_request: bytes | None) -> byte
     return b"".join(parts)
 
 
+def _serialize_pd_prefill_request(req: UserRequest) -> dict:
+    """Build the Prefill request payload, including serialized visual tensors."""
+    data = req.to_dict()
+    import torch
+
+    from chitu.metadata_serializer import _tensor_to_msg
+
+    for key in ("pixel_values", "grid_thw"):
+        value = data.get(key)
+        if torch.is_tensor(value):
+            data[key] = _tensor_to_msg(value)
+    return data
+
+
 def _policy_name(policy) -> str:
     if isinstance(policy, PrefixCacheAwarePolicy):
         return "prefix_cache_aware"
@@ -1463,10 +1477,11 @@ class PDRequestRouter(RequestRouter):
             self.total_requests += 1
             return
 
-        # Prepare request data
+        # Prepare request data. The nested request differs between roles:
+        # Prefill needs the pixels to run the vision tower, while Decode must
+        # not receive them because it only consumes the transferred text KV.
         request_data = {
             "request_id": pd_request.request_id,
-            "request": req.to_dict(),
             "type": "pd_request",
             "prefill_generation": self.prefill_schedulers[
                 pd_request.prefill_scheduler_id
@@ -1474,6 +1489,16 @@ class PDRequestRouter(RequestRouter):
             "decode_generation": self.decode_schedulers[pd_request.decode_scheduler_id][
                 "generation"
             ],
+        }
+        prefill_request = _serialize_pd_prefill_request(req)
+        prefill_request_data = {**request_data, "request": prefill_request}
+        decode_request_data = {
+            **request_data,
+            "request": {
+                **prefill_request,
+                "pixel_values": None,
+                "grid_thw": None,
+            },
         }
         is_evict = False
         if len(pd_request.original_request.generated_tokens) > 0:
@@ -1496,20 +1521,19 @@ class PDRequestRouter(RequestRouter):
         )
         with observe_pd_stage("router", "dispatch"):
             try:
-                # Both scheduler envelopes carry the same nested request, so
-                # serialize it once for both of them.
-                packed_request = msgpack.packb(request_data["request"])
+                packed_prefill_request = msgpack.packb(prefill_request_data["request"])
+                packed_decode_request = msgpack.packb(decode_request_data["request"])
                 await asyncio.gather(
                     self._send_to_prefill_scheduler(
                         pd_request.prefill_scheduler_id,
-                        request_data,
-                        packed_request=packed_request,
+                        prefill_request_data,
+                        packed_request=packed_prefill_request,
                     ),
                     self._send_to_decode_scheduler(
                         pd_request.decode_scheduler_id,
-                        request_data,
+                        decode_request_data,
                         pd_request.prefill_scheduler_id,
-                        packed_request=packed_request,
+                        packed_request=packed_decode_request,
                     ),
                 )
             except Exception as e:

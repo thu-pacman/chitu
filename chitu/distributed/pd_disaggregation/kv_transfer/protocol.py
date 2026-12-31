@@ -155,6 +155,12 @@ class PrefillDone:
     rank_bytes: dict[str, int] = dataclasses.field(default_factory=dict)
     trace_dict: dict[str, Any] = dataclasses.field(default_factory=dict)
     input_cached_tokens: int | None = None
+    # Qwen MRoPE advances one extra position per image token. Prefill computes
+    # this offset while running the vision path; Decode has no image inputs and
+    # must reuse the same offset to generate the first token at the right
+    # position. ``None`` means the request is text-only or has no multimodal
+    # position offset.
+    mm_rope_delta: int | None = None
 
 
 class ProtocolSerializer:

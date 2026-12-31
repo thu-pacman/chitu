@@ -908,6 +908,7 @@ class Scheduler:
                     self.is_warmup_stage
                     or get_global_args().infer.mtp_size > 1
                     or pd_prefill_only
+                    or bool(getattr(task, "mm_token_spans", ()))
                 ):
                     # Fall back to legacy 1-token prefill:
                     # - warmup: decode graph not captured yet, full prefill needed to
@@ -919,6 +920,10 @@ class Scheduler:
                     # - PD prefill-only: decode waits for PrefillDone/first_token from
                     #   the prefill hook, so a full-hit request must still execute one
                     #   prefill step.
+                    # TODO: Multimodal tasks currently always take this path because
+                    # MRoPE/rope_delta initialization is done by the prefill forward.
+                    # They can use bootstrap decode after rope_delta is computed from
+                    # image spans without running a prefill step.
                     C = self.linear_checkpoint_interval
                     if C is not None:
                         # 全命中时 num_cached_tokens == prefix_tokens_len。既然这里必须真跑一步
@@ -1073,6 +1078,7 @@ class Scheduler:
                     and task.prefix_tokens_len >= 2
                     and self.cache_manager_dict[MAIN_CACHE_NAME].enable_prefix_caching
                     and task.prefix_tokens_len - num_cached_tokens == 0
+                    and not bool(getattr(task, "mm_token_spans", ()))
                 ):
                     decode_task_ids.append((tid, num_cached_tokens))
                 elif (

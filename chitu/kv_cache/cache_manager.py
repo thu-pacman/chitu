@@ -2,7 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional, TYPE_CHECKING
+"""KV cache managers.
+
+Most managers here are scheduler-side allocators for ``KVCacheBase`` instances.
+``MMPagedKVCacheManager`` is instance-local: it is owned by ``MMPagedKVCache``
+and manages multimodal embedding pages without entering the scheduler.
+"""
+
+from dataclasses import dataclass
+from typing import Iterable, Optional, TYPE_CHECKING
 from logging import getLogger
 from collections import deque, OrderedDict
 import time
@@ -242,12 +250,14 @@ class PagedKVCacheManager(KVCacheManagerBase):
         number of metadata blocks being prepared; those managers honor
         ``required_identity_blocks`` in their override.
         """
-        # Equal placeholder token IDs can represent unrelated images. Keep
-        # visual requests private until block keys include a media identity.
+        # Equal placeholder token IDs can represent unrelated images. Keep a
+        # visual request private when its media identity is not shareable.
         identities = self.identity_builder.make_identity_chain(
             task,
-            canonical_prefix_hashes=self.enable_prefix_caching
-            and getattr(task, "pixel_values", None) is None,
+            canonical_prefix_hashes=(
+                self.enable_prefix_caching
+                and getattr(task, "prefix_cache_shareable", True)
+            ),
         )
         if (
             required_identity_blocks is not None
@@ -311,6 +321,10 @@ class PagedKVCacheManager(KVCacheManagerBase):
         """Number of contiguous cached blocks hit from prompt start."""
         if not self.enable_prefix_caching or task.task_type == TaskType.Decode:
             return len(self.task_to_cache_ids.get(task.task_id, set()))
+        if not getattr(task, "prefix_cache_shareable", True):
+            # The block identity omits some multimodal input, so sharing these
+            # blocks across requests could reuse KV computed for another image.
+            return self._num_computed_blocks(task)
 
         # Prefill: start binary search from fully-computed blocks only.
         left = self._num_computed_blocks(task)
@@ -508,6 +522,8 @@ class PagedKVCacheManager(KVCacheManagerBase):
         return new_cache_ids
 
     def publish_prefix_cache_blocks(self, task: "Task", target_seq_len: int) -> None:
+        if not getattr(task, "prefix_cache_shareable", True):
+            return
         for idx, block in enumerate(self.task_to_token_blocks[task.task_id]):
             if (idx + 1) * self.block_size * self.dcp_size <= target_seq_len:
                 self.upload_to_identity_runtime_pool(block)
@@ -982,3 +998,200 @@ class SingletonPagedKVCacheManager(PagedKVCacheManager):
     def realloc(self, num_blocks: int):
         super().realloc(num_blocks)
         self.task_to_spec_cache_ids.clear()
+
+
+@dataclass
+class MMImageRuntime:
+    """One image's physical pages in the multimodal embedding cache.
+
+    The runtime is shared by every request that uses the same image identity.
+    ``ready`` becomes true only after the vision tower output has been written
+    into these pages, so a later request can safely read them.
+    """
+
+    mm_hash: str
+    page_ids: list[int]
+    num_tokens: int
+    has_deepstack: bool
+    active_cnt: int = 0
+    ready: bool = False
+    is_private: bool = False
+
+
+class MMPagedKVCacheManager:
+    """Instance-local cache manager for ``MMPagedKVCache``.
+
+    It manages physical pages for post-vision multimodal embeddings. Each cached
+    input has its own identity (``mm_hash``) and is never split across requests
+    at a token boundary, so every input starts on a fresh page. A separate
+    identity lets identical inputs remain shareable even when they are combined
+    with different text or other inputs.
+
+    Pages are retained after a request finishes and reused by an identical
+    input. They are released only when the LRU needs room for a new input.
+    Unlike scheduler-side ``KVCacheManagerBase`` instances, this manager is
+    owned by the cache and only manages its local storage. Per-request input
+    ownership, multimodal read cursors and chunk consumption are managed by
+    ``MMPagedKVCache`` itself, not here.
+    """
+
+    def __init__(self, *, num_blocks: int, block_size: int):
+        if int(num_blocks) <= 0:
+            raise ValueError("num_blocks must be positive")
+        if int(block_size) <= 0:
+            raise ValueError("block_size must be positive")
+        self.num_blocks = int(num_blocks)
+        self.block_size = int(block_size)
+
+        self.free_page_ids: deque[int] = deque(range(self.num_blocks))
+        self.image_runtime_pool: dict[str, MMImageRuntime] = {}
+        self.idle_images: OrderedDict[str, MMImageRuntime] = OrderedDict()
+        self._private_sequence = 0
+
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def num_pages_for_tokens(self, num_tokens: int) -> int:
+        return ceil_div(int(num_tokens), self.block_size)
+
+    def _allocate_pages(self, num_tokens: int) -> list[int]:
+        num_pages = self.num_pages_for_tokens(num_tokens)
+        # Make room before taking any page, so a failed allocation cannot leave
+        # a partially allocated group that no runtime owns.
+        while len(self.free_page_ids) < num_pages:
+            if not self._evict_one_idle_image():
+                raise RuntimeError(
+                    "No free multimodal cache pages: "
+                    f"all {self.num_blocks} pages are referenced by active images"
+                )
+        return [self.free_page_ids.popleft() for _ in range(num_pages)]
+
+    def _evict_one_idle_image(self) -> bool:
+        while self.idle_images:
+            mm_hash, runtime = self.idle_images.popitem(last=False)
+            if runtime.active_cnt != 0 or not runtime.ready:
+                continue
+            if self.image_runtime_pool.get(mm_hash) is not runtime:
+                continue
+            del self.image_runtime_pool[mm_hash]
+            self.free_page_ids.extend(runtime.page_ids)
+            self.evictions += 1
+            return True
+        return False
+
+    def _discard_image(self, mm_hash: str, runtime: MMImageRuntime) -> None:
+        if self.image_runtime_pool.get(mm_hash) is runtime:
+            del self.image_runtime_pool[mm_hash]
+        self.idle_images.pop(mm_hash, None)
+        self.free_page_ids.extend(runtime.page_ids)
+
+    def _new_image(
+        self, mm_hash: str, num_tokens: int, has_deepstack: bool
+    ) -> MMImageRuntime:
+        runtime = MMImageRuntime(
+            mm_hash=mm_hash,
+            page_ids=self._allocate_pages(num_tokens),
+            num_tokens=int(num_tokens),
+            has_deepstack=bool(has_deepstack),
+        )
+        self.image_runtime_pool[mm_hash] = runtime
+        self.misses += 1
+        return runtime
+
+    def acquire_shared_image(
+        self, mm_hash: str, num_tokens: int, has_deepstack: bool
+    ) -> tuple[MMImageRuntime, bool]:
+        """Acquire an image runtime and return ``(runtime, needs_encode)``.
+
+        ``needs_encode`` is true only for the first request that allocates the
+        image. Another request in the same batch that finds a not-yet-written
+        runtime attaches to the same pages without launching the vision tower
+        a second time.
+        """
+        num_tokens = int(num_tokens)
+        if num_tokens <= 0:
+            raise ValueError(f"image token count must be positive, got {num_tokens}")
+
+        runtime = self.image_runtime_pool.get(mm_hash)
+        if runtime is not None and (
+            runtime.num_tokens != num_tokens
+            or runtime.has_deepstack != bool(has_deepstack)
+        ):
+            if runtime.active_cnt != 0:
+                raise ValueError(
+                    "multimodal cache identity changed for an active image: "
+                    f"{mm_hash} cached_tokens={runtime.num_tokens} "
+                    f"expected_tokens={num_tokens} "
+                    f"cached_deepstack={runtime.has_deepstack} "
+                    f"expected_deepstack={has_deepstack}"
+                )
+            self._discard_image(mm_hash, runtime)
+            runtime = None
+
+        needs_encode = runtime is None
+        if runtime is None:
+            runtime = self._new_image(mm_hash, num_tokens, has_deepstack)
+        else:
+            self.hits += 1
+
+        runtime.active_cnt += 1
+        self.idle_images.pop(mm_hash, None)
+        return runtime, needs_encode
+
+    def acquire_private_image(
+        self, num_tokens: int, has_deepstack: bool
+    ) -> MMImageRuntime:
+        """Allocate request-owned pages for callers without a per-image identity."""
+        self._private_sequence += 1
+        mm_hash = f"__private__:{self._private_sequence}"
+        runtime = self._new_image(mm_hash, num_tokens, has_deepstack)
+        runtime.active_cnt = 1
+        runtime.is_private = True
+        return runtime
+
+    def mark_image_ready(self, runtime: MMImageRuntime) -> None:
+        runtime.ready = True
+        if runtime.active_cnt == 0 and not runtime.is_private:
+            self.idle_images[runtime.mm_hash] = runtime
+            self.idle_images.move_to_end(runtime.mm_hash)
+
+    def release_image(self, runtime: MMImageRuntime) -> None:
+        if runtime.active_cnt <= 0:
+            raise RuntimeError(
+                f"multimodal image {runtime.mm_hash} released too many times"
+            )
+        runtime.active_cnt -= 1
+        if runtime.active_cnt != 0:
+            return
+        if runtime.is_private or not runtime.ready:
+            # Private images have no reusable identity. Either way, there is
+            # nothing useful left in these pages once the last request ends.
+            self._discard_image(runtime.mm_hash, runtime)
+        else:
+            self.idle_images[runtime.mm_hash] = runtime
+            self.idle_images.move_to_end(runtime.mm_hash)
+
+    def release_images(self, runtimes: Iterable[MMImageRuntime]) -> None:
+        for runtime in runtimes:
+            self.release_image(runtime)
+
+    def realloc(self, num_blocks: int) -> None:
+        if any(runtime.active_cnt > 0 for runtime in self.image_runtime_pool.values()):
+            raise RuntimeError(
+                "cannot realloc multimodal cache while images are active"
+            )
+        self.num_blocks = int(num_blocks)
+        self.free_page_ids = deque(range(self.num_blocks))
+        self.image_runtime_pool.clear()
+        self.idle_images.clear()
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "images": len(self.image_runtime_pool),
+            "idle_images": len(self.idle_images),
+            "free_pages": len(self.free_page_ids),
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+        }

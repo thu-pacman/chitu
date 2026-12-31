@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Optional, Tuple
+import functools
+from logging import getLogger
 
 import torch
 import torch.nn.functional as F
@@ -24,6 +26,8 @@ if has_triton_impl:
         layer_norm_triton,
     )
 from chitu.optdep import torch_npu, chitu_backend, cpuinfer, tbsgemm
+
+logger = getLogger(__name__)
 
 
 @make_op_dispatcher
@@ -303,3 +307,117 @@ def rms_norm_residual_ref(
         combined, weight, eps=eps, compute_dtype=compute_dtype, impl="ref"
     )
     return combined, normed
+
+
+# ---------------------------------------------------------------------------
+# RMSNorm fused with block-FP8 activation quantization
+#
+# `rms_norm[_residual]` immediately followed by `blockfp8_act_quant` for the
+# next dense GEMM is the most common two-kernel pair on the decode path. The
+# fused kernel emits the FP8 values (and DeepGEMM's packed UE8M0 scales) from
+# the registers that already hold the normalized row.
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _fused_norm_quant_impl_available() -> bool:
+    if not has_triton_impl:
+        return False
+    try:
+        import chitu.ops.triton_ops.norm_quant  # noqa: F401
+    except Exception as e:  # pragma: no cover - platform dependent
+        logger.warning(f"Fused RMSNorm+FP8-quant kernel unavailable: {e}")
+        return False
+    return True
+
+
+def rms_norm_fp8_quant_available(
+    x_shape,
+    *,
+    block_size: int,
+    packed_ue8m0: bool,
+) -> bool:
+    """Whether `rms_norm_fp8_quant` can serve this shape (else keep two kernels)."""
+    if not _fused_norm_quant_impl_available():
+        return False
+    from chitu.ops.triton_ops.norm_quant import rms_norm_fp8_quant_supported
+
+    return rms_norm_fp8_quant_supported(
+        x_shape, block_size=block_size, packed_ue8m0=packed_ue8m0
+    )
+
+
+def rms_norm_fp8_quant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    residual: Optional[torch.Tensor] = None,
+    eps,
+    compute_dtype: torch.dtype,
+    block_size: int,
+    round_scale_to_pow2: bool = True,
+    packed_ue8m0: bool = True,
+    want_normed: bool = True,
+    quant_eps: float = 1e-4,
+    impl: str = "auto",
+):
+    """RMSNorm (optionally with a residual add) that also emits FP8 + scales.
+
+    Returns ``(combined, normed, x_fp8, x_scale)``; ``combined`` is None when
+    ``residual`` is None and ``normed`` is None when ``want_normed`` is False.
+
+    ``impl="separated"`` runs the unfused reference sequence and is what the
+    unit tests compare against.
+    """
+    if impl == "auto":
+        impl = (
+            "triton"
+            if rms_norm_fp8_quant_available(
+                x.shape, block_size=block_size, packed_ue8m0=packed_ue8m0
+            )
+            else "separated"
+        )
+
+    if impl == "triton":
+        from chitu.ops.triton_ops.norm_quant import rms_norm_fp8_quant_triton
+
+        return rms_norm_fp8_quant_triton(
+            x,
+            weight,
+            residual=residual,
+            eps=eps,
+            compute_dtype=compute_dtype,
+            block_size=block_size,
+            round_scale_to_pow2=round_scale_to_pow2,
+            packed_ue8m0=packed_ue8m0,
+            want_normed=want_normed,
+            quant_eps=quant_eps,
+        )
+
+    if impl != "separated":
+        raise ValueError(f"Unknown rms_norm_fp8_quant impl: {impl}")
+
+    from chitu.ops.quant import blockfp8_act_quant
+
+    if residual is None:
+        combined = None
+        normed = rms_norm(
+            x, weight, eps=eps, compute_dtype=compute_dtype, impl="triton"
+        )
+    else:
+        combined, normed = rms_norm_residual(
+            x,
+            residual,
+            weight,
+            eps=eps,
+            compute_dtype=compute_dtype,
+            impl="triton",
+        )
+    x_fp8, x_scale = blockfp8_act_quant(
+        normed,
+        scale_block_size=block_size,
+        round_scale_to_pow2=round_scale_to_pow2,
+        packed_ue8m0=packed_ue8m0,
+        eps=quant_eps,
+    )
+    return combined, (normed if want_normed else None), x_fp8, x_scale

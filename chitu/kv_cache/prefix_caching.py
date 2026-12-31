@@ -26,6 +26,50 @@ def hash_fn_cached(inputs: tuple[Any, ...]) -> str:
     return sha256(byte_inputs).hexdigest()
 
 
+def make_block_mm_fingerprints(
+    token_chunk: list[int] | tuple[int, ...],
+    *,
+    mm_fingerprint: Optional[str],
+    mm_placeholder_token_ids: tuple[int, ...],
+) -> tuple[str, ...]:
+    """Return the image fingerprints that affect one KV block.
+
+    A block only depends on the image content when it contains an image
+    placeholder token. Text blocks before the first image stay shareable across
+    requests with different images; blocks after an image are already separated
+    by the chained ``pre_blk_hash``.
+    """
+    if not mm_fingerprint or not mm_placeholder_token_ids:
+        return ()
+    if any(int(token) in mm_placeholder_token_ids for token in token_chunk):
+        return (mm_fingerprint,)
+    return ()
+
+
+def make_block_hash(
+    token_chunk: list[int] | tuple[int, ...],
+    pre_blk_hash: str,
+    *,
+    block_mm_fingerprints: tuple[str, ...] = (),
+    collision_count: int = 0,
+) -> str:
+    """Compute the canonical block hash used by prefix caching and routing.
+
+    ``block_mm_fingerprints`` contains the image fingerprints that affect this
+    block, as returned by ``make_block_mm_fingerprints``. It is empty for
+    text-only blocks.
+    """
+    tokens = tuple(token_chunk)
+    hash_inputs: tuple[Any, ...] = (
+        (pre_blk_hash, tokens)
+        if not block_mm_fingerprints
+        else (pre_blk_hash, tokens, block_mm_fingerprints)
+    )
+    if collision_count:
+        hash_inputs = (*hash_inputs, collision_count)
+    return hash_fn_cached(hash_inputs)
+
+
 class KVBlockState(str, Enum):
     MISSING = "missing"
     ACTIVE = "active"
@@ -40,6 +84,8 @@ class BlockIdentity:
     blk_size: int = 0
     pre_blk_hash: str = NONE_BLK_HASH
     blk_hash: Optional[str] = None
+    # Image fingerprints that affect this block. Empty for text-only blocks.
+    block_mm_fingerprints: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def is_full(self) -> bool:
@@ -192,6 +238,7 @@ class BlockIdentityChainBuilder:
         token_chunk: list[int],
         pre_blk_hash: Optional[str] = None,
         *,
+        block_mm_fingerprints: tuple[str, ...] = (),
         canonical_prefix_hashes: bool = True,
     ) -> BlockIdentity:
         """将一个长度不超过 ``block_size`` 的 token 块封装为 ``BlockIdentity``。
@@ -221,22 +268,34 @@ class BlockIdentityChainBuilder:
             )  # 不计算块哈希时返回占位identity，减少耗时
 
         tokens = tuple(token_chunk)
-        blk_hash = hash_fn_cached((pre_blk_hash, tokens))
+        blk_hash = make_block_hash(
+            tokens, pre_blk_hash, block_mm_fingerprints=block_mm_fingerprints
+        )
         collision_count = 0
         while True:
             existing = self.hashed_block_pool.get(blk_hash)
             if existing is None:
                 break
-            if existing.tokens == tokens and existing.pre_blk_hash == pre_blk_hash:
+            if (
+                existing.tokens == tokens
+                and existing.pre_blk_hash == pre_blk_hash
+                and existing.block_mm_fingerprints == block_mm_fingerprints
+            ):
                 return existing
             collision_count += 1
-            blk_hash = hash_fn_cached((pre_blk_hash, tokens, collision_count))
+            blk_hash = make_block_hash(
+                tokens,
+                pre_blk_hash,
+                block_mm_fingerprints=block_mm_fingerprints,
+                collision_count=collision_count,
+            )
 
         identity = BlockIdentity(
             tokens=tokens,
             blk_size=self.block_size,
             pre_blk_hash=pre_blk_hash,
             blk_hash=blk_hash,
+            block_mm_fingerprints=block_mm_fingerprints,
         )
         self.hashed_block_pool[blk_hash] = identity
         return identity
@@ -247,6 +306,8 @@ class BlockIdentityChainBuilder:
         *,
         initial_pre_hash: str = NONE_BLK_HASH,
         canonical_prefix_hashes: bool = True,
+        mm_fingerprint: Optional[str] = None,
+        mm_placeholder_token_ids: tuple[int, ...] = (),
     ) -> list[BlockIdentity]:
         """按 block_size 切分 token 序列并构建前缀哈希链（无 Task / tid 缓存）。
 
@@ -265,9 +326,15 @@ class BlockIdentityChainBuilder:
         pre_blk_hash: Optional[str] = initial_pre_hash
         for i in range(0, len(tokens), self.block_size):
             chunk = tokens[i : i + self.block_size]
+            block_mm_fingerprints = make_block_mm_fingerprints(
+                chunk,
+                mm_fingerprint=mm_fingerprint,
+                mm_placeholder_token_ids=mm_placeholder_token_ids,
+            )
             identity = self.make_identity(
                 chunk,
                 pre_blk_hash,
+                block_mm_fingerprints=block_mm_fingerprints,
                 canonical_prefix_hashes=canonical_prefix_hashes,
             )
             identities.append(identity)
@@ -312,6 +379,10 @@ class BlockIdentityChainBuilder:
                 task.prefix_tokens,
                 initial_pre_hash=initial_pre_hash,
                 canonical_prefix_hashes=canonical_prefix_hashes,
+                mm_fingerprint=getattr(task, "mm_fingerprint", None),
+                mm_placeholder_token_ids=tuple(
+                    getattr(task, "mm_placeholder_token_ids", ())
+                ),
             )
             self.tid_to_identities[task.task_id] = identities
         return identities

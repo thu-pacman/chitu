@@ -361,7 +361,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
         self._rope_delta_by_req: dict[str, torch.Tensor] = {}
         # Cross-chunk multimodal caches, keyed by req_id (chunked prefill support).
         self._mm_req_cache: dict[str, dict[str, Any]] = {}
-        self.mm_cache: MMPagedKVCache = cache_dict.get("multimodal")
+        self.mm_cache: Optional[MMPagedKVCache] = cache_dict.get("multimodal")
 
     @override
     def _init_post_layers(self):
@@ -457,11 +457,22 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
         self._deepstack_visual_embeds = None
         self._last_position_ids = None
 
+        curr_tids = getattr(self.cache_dict["main"], "curr_tids", None) or []
+        self._restore_mm_rope_delta(curr_tids)
+        # Run even when this is a decode-only PD instance with no multimodal
+        # cache: finished requests must still leave the per-request MRoPE
+        # mapping above, or it grows without bound across requests.
+        self._mm_cache_cleanup()
+        if self.mm_cache is None:
+            # Decode-only PD instances do not build the multimodal cache. They
+            # still need the MRoPE offset restored above, but there are no image
+            # features to stage or consume.
+            if pixel_values is None and pixel_values_videos is None:
+                return inputs_embeds
+            self._require_mm_cache()
+
         if self.visual is None:
             return inputs_embeds
-
-        # Clear stale request caches (requests finished / evicted from KV cache).
-        self._mm_cache_cleanup()
 
         # CUDA Graph capture forbids dynamic-shape ops like `torch.nonzero` (used in multimodal consume).
         # Decode graph capture should never see image/video placeholder tokens, so skip multimodal alignment.
@@ -487,75 +498,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
         )
 
         mm_cache = self._require_mm_cache()
-
-        def get_reqs_to_write(
-            per_req_feats: dict[str, list[torch.Tensor]], kind: str
-        ) -> list[str]:
-            return [
-                rid
-                for rid in per_req_feats
-                if not bool(
-                    self._mm_state_get(rid, {}).get(
-                        self._mm_write_done_key(kind), False
-                    )
-                )
-            ]
-
-        def _mm_prepare_cache(
-            *,
-            kind: str,
-            req_ids: list[str],
-            req_indices: list[int],
-            splits: list[torch.Tensor],
-            deepstack_full: Optional[list[torch.Tensor]],
-        ) -> None:
-            if not splits:
-                return
-            # Single-request: allow multiple visual inputs (all splits belong to that request).
-            if len(req_ids) == 1:
-                mapping = [0] * len(splits)
-            elif len(splits) == len(req_indices) and len(req_indices) > 0:
-                mapping = list(req_indices)
-            elif len(splits) == len(req_ids):
-                mapping = list(range(len(req_ids)))
-            else:
-                raise ValueError(
-                    f"Chunked multimodal prefill needs an unambiguous mapping from vision inputs to requests. "
-                    f"Got batch_size={len(req_ids)}, {kind}_inputs={len(splits)}, req_indices={len(req_indices)}. "
-                    f"Supported: (1) single-request with N {kind}s, or (2) map {kind}_inputs to the requests that "
-                    f"actually need them in this chunk (or already have cache), or (3) batch where each request has exactly 1 {kind}."
-                )
-
-            # DeepStack: split per visual input using the same split sizes as main features.
-            ds_splits_per_input: Optional[list[list[torch.Tensor]]] = None
-            if deepstack_full is not None:
-                split_sizes = [int(x.shape[0]) for x in splits]
-                ds_by_layer = [
-                    list(torch.split(ds, split_sizes, dim=0)) for ds in deepstack_full
-                ]
-                ds_splits_per_input = [
-                    [ds_by_layer[li][j] for li in range(len(ds_by_layer))]
-                    for j in range(len(splits))
-                ]
-
-            per_req_feats: dict[str, list[torch.Tensor]] = {}
-            per_req_ds: dict[str, list[list[torch.Tensor]]] = {}
-            for j, req_i in enumerate(mapping):
-                rid = req_ids[int(req_i)]
-                per_req_feats.setdefault(rid, []).append(splits[j])
-                if ds_splits_per_input is not None:
-                    per_req_ds.setdefault(rid, []).append(ds_splits_per_input[j])
-
-            reqs_to_write = get_reqs_to_write(per_req_feats, kind)
-            per_req_feats_to_write = {rid: per_req_feats[rid] for rid in reqs_to_write}
-            per_req_ds_to_write = {
-                rid: per_req_ds[rid] for rid in reqs_to_write if rid in per_req_ds
-            }
-            self._write_vision_to_mm_cache(
-                kind=kind,
-                per_req_feats=per_req_feats_to_write,
-                per_req_ds=per_req_ds_to_write,
-            )
+        prefix_consumed_tokens = self._prefix_consumed_multimodal_tokens(curr_tids)
 
         def _mm_consume(
             *,
@@ -563,6 +506,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
             token_id: int,
             req_ids: list[str],
             seq_ids: torch.Tensor,
+            prefix_consumed_tokens: Optional[list[int]] = None,
         ) -> tuple[Optional[torch.Tensor], Optional[list[torch.Tensor]]]:
             """
             Consume cached multimodal features for current chunk tokens and return:
@@ -579,6 +523,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
                 seq_ids=seq_ids,
                 input_ids_flat=input_ids_flat,
                 tensor_keys=["vision_embeds"],
+                prefix_consumed_tokens=prefix_consumed_tokens,
             )
 
             if (
@@ -605,10 +550,8 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
 
         image_mask_1d, video_mask_1d, ds_img, ds_vid = None, None, None, None
         # Prepare caches from pixel inputs (may happen once in the first chunk).
-        if pixel_values is not None and grid_thw is not None:
-            image_embeds_splits, deepstack_image_embeds = self.get_image_features(
-                pixel_values, grid_thw=grid_thw
-            )
+        has_image_tokens = bool((input_ids_flat == int(self.image_token_id)).any())
+        if pixel_values is not None and grid_thw is not None and has_image_tokens:
             req_indices_img: list[int] = []
             for req_idx, rid in enumerate(curr_tids):
                 total = mm_cache.get_consumption_progress(rid, "vision_embeds")
@@ -621,20 +564,25 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
                 )
                 if has_cache or has_tok:
                     req_indices_img.append(int(req_idx))
-            _mm_prepare_cache(
-                kind="image",
+            self._prepare_vision_cache(
+                pixel_values=pixel_values,
+                grid_thw=grid_thw,
                 req_ids=curr_tids,
                 req_indices=req_indices_img,
-                splits=list(image_embeds_splits),
-                deepstack_full=deepstack_image_embeds,
+                kind="image",
+                encode_images=self._encode_images_for_shared_cache,
             )
             image_mask_1d, ds_img = _mm_consume(
                 kind="image",
                 token_id=int(self.image_token_id),
                 req_ids=curr_tids,
                 seq_ids=seq_ids,
+                prefix_consumed_tokens=prefix_consumed_tokens,
             )
-        if pixel_values_videos is not None:
+        has_video_tokens = self.video_token_id is not None and bool(
+            (input_ids_flat == int(self.video_token_id)).any()
+        )
+        if pixel_values_videos is not None and has_video_tokens:
             video_embeds_splits, deepstack_video_embeds = self.get_video_features(
                 pixel_values_videos, grid_thw=video_grid_thw
             )
@@ -650,7 +598,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
                 )
                 if has_cache or has_tok:
                     req_indices_vid.append(int(req_idx))
-            _mm_prepare_cache(
+            self._prepare_private_vision_cache(
                 kind="video",
                 req_ids=curr_tids,
                 req_indices=req_indices_vid,
@@ -662,6 +610,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
                 token_id=int(self.video_token_id),
                 req_ids=curr_tids,
                 seq_ids=seq_ids,
+                prefix_consumed_tokens=prefix_consumed_tokens,
             )
 
         # DeepStack payloads aligned to flattened token stream.
@@ -723,9 +672,7 @@ class TransformerHFQwen3_5(TransformerHFQwen3_5Base):
             self._last_position_ids = pos_flat.reshape(3, -1)
             # Persist rope_delta per request id for later decode steps.
             for i, rid in enumerate(curr_tids):
-                self._rope_delta_by_req[rid] = (
-                    rope_deltas[i, 0].to(torch.int32).reshape(())
-                )
+                self._record_mm_rope_delta(rid, rope_deltas[i, 0])
             # No legacy/broadcast delta: decode always uses per-request rope_delta mapping.
 
         return inputs_embeds

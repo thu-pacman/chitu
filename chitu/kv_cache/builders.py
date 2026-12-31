@@ -583,6 +583,13 @@ def _attach_indexer_cache_managers(
 
 def _inject_multimodal_cache(args, bundle: CacheBuildBundle) -> None:
     """Allocate the shared paged vision feature cache when the encoder is enabled."""
+    multi_inst = getattr(args, "multi_inst", None)
+    if getattr(multi_inst, "role", None) == "decode":
+        # The decode instance only consumes text KV transferred from prefill. It
+        # never runs the vision tower and keeps no post-vision image pages, so a
+        # multimodal cache here would only reserve memory that no request uses.
+        return
+
     if args.models.type == ModelType.GLM_5_4 and bundle.cache_type != "paged":
         return
     if args.models.type in OPTIONAL_VISION_MODELS:
@@ -590,11 +597,6 @@ def _inject_multimodal_cache(args, bundle: CacheBuildBundle) -> None:
             return
     elif args.models.type not in {ModelType.HF_QWEN3_VL, ModelType.HF_QWEN3_VL_MOE}:
         return
-
-    if args.infer.enable_prefix_caching and args.models.type != ModelType.GLM_5_4:
-        raise Exception(
-            "Temporarily, MMPagedKVCache does not yet support prefix caching."
-        )
 
     base_cache = bundle.cache_dict[MAIN_CACHE_NAME]
     spec = get_kv_cache_spec(args, None, cache_name=MULTIMODAL_CACHE_NAME)
@@ -626,7 +628,7 @@ def _inject_multimodal_cache(args, bundle: CacheBuildBundle) -> None:
 
     layer_id_map = GlobalLocalMap.from_range(0, 1)
 
-    bundle.cache_dict[MULTIMODAL_CACHE_NAME] = MMPagedKVCache(
+    mm_cache = MMPagedKVCache(
         layer_id_map,
         num_hot_req=num_hot_req,
         max_seq_len=args.infer.max_seq_len,
@@ -636,6 +638,14 @@ def _inject_multimodal_cache(args, bundle: CacheBuildBundle) -> None:
         quant_type="None",
         **spec.kvargs,
     )
+    if args.infer.enable_prefix_caching:
+        # The MM cache is sized from the per-request vision-token bound, not
+        # from the text KV token capacity. Exclude it from the post-warmup
+        # token-capacity reallocation, which would otherwise grow it just
+        # because prefix caching enables a huge allocatable cap for main KV.
+        mm_cache.fixed_num_blocks = True
+        mm_cache.allocatable_max_num_blocks = mm_cache.max_num_blocks
+    bundle.cache_dict[MULTIMODAL_CACHE_NAME] = mm_cache
 
 
 def _uses_mtp_hidden_states(args) -> bool:

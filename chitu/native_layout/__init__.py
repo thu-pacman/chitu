@@ -25,6 +25,8 @@ from chitu.native_layout.common import (
 )
 from chitu.native_layout.npu import (
     Packed4BitWeightNPUNative,
+    Blockfp8WeightNPU950,
+    E8M0ScaleNPU950,
     NpuFractalNzTensor,
     NpuFractalZnTensor,
 )

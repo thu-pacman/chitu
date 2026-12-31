@@ -12,6 +12,21 @@ from chitu.quantization.base import QuantizedLinearBase
 
 from chitu.optdep import gptqmodel_marlin_kernels
 
+# The marlin kernels identify the weight scalar type by an int id, packed by
+# the vLLM-standard ScalarType layout (mirrored from gptqmodel's
+# marlin_scalar_type.py, which parallels the C++ enum in the kernels): bits
+# [0,8) exponent, [8,16) mantissa (the bit width for integer types), [16]
+# signed, [17,49) bias, [49] finite-values-only, [50,58) nan representation.
+# GPTQ w8 symmetric is uint8b128.
+GPTQ_W8A16_SCALAR_TYPE_ID = (
+    0  # exponent
+    | (8 << 8)  # mantissa: the bit width for integer types
+    | (0 << 16)  # signed
+    | (128 << 17)  # bias
+    | (0 << 49)  # finite values only
+    | (1 << 50)  # nan representation: IEEE_754 (the ScalarType default)
+)
+
 
 def apply_gptq_marlin_linear(
     input: torch.Tensor,
@@ -21,7 +36,6 @@ def apply_gptq_marlin_linear(
     g_idx: torch.Tensor,
     g_idx_sort_indices: torch.Tensor,
     workspace: torch.Tensor,
-    num_bits: int,
     output_size_per_partition: int,
     input_size_per_partition: int,
     is_k_full: bool,
@@ -34,19 +48,23 @@ def apply_gptq_marlin_linear(
 
     output = gptqmodel_marlin_kernels.gptq_marlin_gemm(
         reshaped_x,
+        None,  # c: preallocated output buffer, unused
         weight,
+        None,  # b_bias: the caller adds the bias
         weight_scale,
+        None,  # global_scale: only used by the fp8 kernels
         weight_zp,
         g_idx,
         g_idx_sort_indices,
         workspace,
-        num_bits,
+        GPTQ_W8A16_SCALAR_TYPE_ID,
         reshaped_x.shape[0],
         output_size_per_partition,
         input_size_per_partition,
         is_k_full,
-        False,
-        fp32,  # <- True: enable fp32 reduce for higher accuracy, False: fp16
+        False,  # use_atomic_add
+        fp32,  # use_fp32_reduce: True for higher accuracy, False for fp16
+        False,  # is_zp_float
     )
 
     if bias is not None:
@@ -56,9 +74,7 @@ def apply_gptq_marlin_linear(
 
 
 GPTQ_MARLIN_TILE = 16
-GPTQ_MARLIN_MIN_THREAD_N = 64
 GPTQ_MARLIN_MIN_THREAD_K = 128
-GPTQ_MARLIN_MAX_PARALLEL = 16
 
 
 def marlin_is_k_full(act_order: bool, is_row_parallel: bool) -> bool:
@@ -74,15 +90,15 @@ def marlin_repeat_scales_on_all_ranks(
     return act_order or (is_channelwise and is_row_parallel)
 
 
-def marlin_make_workspace(
-    output_size_per_partition: int, device: torch.device
-) -> torch.Tensor:
-    max_workspace_size = (
-        output_size_per_partition // GPTQ_MARLIN_MIN_THREAD_N
-    ) * GPTQ_MARLIN_MAX_PARALLEL
-
+def marlin_make_workspace(device: torch.device) -> torch.Tensor:
+    # The marlin kernel uses one workspace int per thread block, and the
+    # thread-block count is the SM count. Some kernels require a larger fixed
+    # minimum than the SM count on lower-SM but still-supported GPUs, so clamp
+    # to that floor.
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    workspace_blocks = max(sms, 128)
     return torch.zeros(
-        max_workspace_size, dtype=torch.int, device=device, requires_grad=False
+        workspace_blocks, dtype=torch.int, device=device, requires_grad=False
     )
 
 
@@ -210,7 +226,7 @@ class GPTQLinear(QuantizedLinearBase):
     def post_init(self):
         device = self.qweight.device
         # Allocate marlin workspace
-        self.workspace = marlin_make_workspace(self.out_features, device)
+        self.workspace = marlin_make_workspace(device)
 
         # Handle sorting for activation reordering if needed.
         if self.desc_act:
@@ -221,8 +237,9 @@ class GPTQLinear(QuantizedLinearBase):
             self.g_idx = marlin_make_empty_g_idx(device)
             self.g_idx_sort_indices = marlin_make_empty_g_idx(device)
 
-        # No zero-point
-        self.zp = marlin_make_empty_g_idx(device)
+        # No zero-point: the symmetric w8 scalar type encodes it in the bias,
+        # and the kernel treats an empty zeros tensor as "no zero point".
+        replace_tensor(self, "qzeros", marlin_make_empty_g_idx(device))
 
         # Repack weights from autogptq format to marlin format.
         marlin_qweight = gptqmodel_marlin_kernels.gptq_marlin_repack(
@@ -231,7 +248,6 @@ class GPTQLinear(QuantizedLinearBase):
             self.in_features,
             self.out_features,
             self.bits,
-            self.pack_dtype_bits,
         )
         replace_tensor(self, "qweight", marlin_qweight)
 
@@ -268,7 +284,6 @@ class GPTQLinear(QuantizedLinearBase):
             g_idx=self.g_idx,
             g_idx_sort_indices=self.g_idx_sort_indices,
             workspace=self.workspace,
-            num_bits=8,
             output_size_per_partition=self.out_features,
             input_size_per_partition=self.in_features,
             is_k_full=self.is_k_full,

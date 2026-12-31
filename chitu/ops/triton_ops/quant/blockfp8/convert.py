@@ -11,8 +11,13 @@ import torch
 import triton
 import triton.language as tl
 
-from chitu.lazy import single_dispatch_lazy_tensor
+from chitu.lazy import eval_lazy, single_dispatch_lazy_tensor
 from chitu.ops.activation import silu_and_mul
+from chitu.ops.hadamard import hadamard_transform
+from chitu.ops.triton_ops.quant.blockfp8.hadamard_quant import (
+    hadamard_blockfp8_act_quant,
+    hadamard_blockfp8_act_quant_supported,
+)
 from chitu.ops.triton_ops.utils import (
     auto_retry_triton_compilation,
     SIGNED_INT32_0x87F00000,
@@ -182,6 +187,40 @@ def _(
         packed_ue8m0=packed_ue8m0,
         eps=eps,
         impl="triton",
+    )
+
+
+@blockfp8_act_quant_triton.register
+def _(
+    x: hadamard_transform.lazy_tensor_type(),
+    *,
+    scale_block_size: int = BLOCKFP8_DEFAULT_ACT_SCALE_BLOCK_SIZE,
+    round_scale_to_pow2: bool = False,
+    packed_ue8m0: bool = False,
+    eps: float = 1e-4,
+):
+    raw = x.kwargs["x"]
+    # The fused kernel reads the original rows and emits one FP32 scale per row.
+    # A view of the transform can change the rows that quantization must process.
+    if (
+        x.kwargs["impl"] == "auto"
+        and not packed_ue8m0
+        and tuple(x.result_view_shape) == raw.shape
+        and hadamard_blockfp8_act_quant_supported(raw, block_size=scale_block_size)
+    ):
+        return hadamard_blockfp8_act_quant(
+            raw,
+            hadamard_scale=x.kwargs["scale"],
+            block_size=scale_block_size,
+            round_scale_to_pow2=round_scale_to_pow2,
+            eps=eps,
+        )
+    return blockfp8_act_quant_triton(
+        eval_lazy(x),
+        scale_block_size=scale_block_size,
+        round_scale_to_pow2=round_scale_to_pow2,
+        packed_ue8m0=packed_ue8m0,
+        eps=eps,
     )
 
 

@@ -34,10 +34,18 @@ MAIN_CACHE_NAME = "main"
 LINEAR_CACHE_NAME = "linear"
 MTP_CACHE_NAME = "mtp"
 INDEXER_CACHE_NAME = "indexer"
-#: 只有 cache_dict key，没有 manager（MMPagedKVCache 自己管显存）
+#: 只有 cache_dict key，没有 scheduler-side manager；由 MMPagedKVCache 内部的
+#: MMPagedKVCacheManager 管理本地多模态 embedding 页
 MULTIMODAL_CACHE_NAME = "multimodal"
 
-#: PD 传输支持的 cache（白名单，见 ``pd_disaggregation/pd_service.py``）
-SUPPORTED_CACHE_NAMES = frozenset(
+#: PD 传输可搬运的 cache（白名单，见 ``pd_disaggregation/pd_service.py``）
+TRANSFERABLE_CACHE_NAMES = frozenset(
     {MAIN_CACHE_NAME, LINEAR_CACHE_NAME, MTP_CACHE_NAME, INDEXER_CACHE_NAME}
 )
+
+#: PD 传输不可搬运的 cache：只存在于单个实例本地，不参与 RDMA KV 传输。
+#:
+#: ``MMPagedKVCache`` 保存的是视觉塔输出，不是 decoder 的文本 KV。它的物理页表按多模态输入
+#: 身份管理，也不由 scheduler 通过 ``task.new_cache_ids`` 分配，因此 P/D 之间既没有可传输的
+#: block id，也没有必要传输。PD 传输遍历 ``Backend.cache_dict`` 时必须显式跳过这些 cache。
+NON_TRANSFERABLE_CACHE_NAMES = frozenset({MULTIMODAL_CACHE_NAME})

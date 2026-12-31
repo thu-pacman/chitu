@@ -82,13 +82,21 @@ def test_moe_gate(
         impl="cpuinfer",
     )
 
+    # cpuinfer keeps the selection scores in fp32 (like the CUDA kernel), while the
+    # torch reference rounds them to the input dtype, so a near tie can select
+    # different (equally good) experts. Run the reference on fp32 upcasts of the
+    # same values, so both sides select in fp32 and the expert comparison below is
+    # like-for-like. bf16 -> fp32 is value-exact, so the upcast does not change the
+    # input values, only the reference's internal precision.
     torch_indices, torch_weights = moe_gate(
-        scores,
+        scores.to(torch.float32),
         topk,
         num_expert_group=num_expert_groups,
         topk_group=topk_group,
         topk_as_topk_group_criteria=topk_as_topk_group_criteria,
-        e_score_correction_bias=correction_bias,
+        e_score_correction_bias=(
+            correction_bias.to(torch.float32) if correction_bias is not None else None
+        ),
         score_func=score_func,
         impl="torch",
     )

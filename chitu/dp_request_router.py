@@ -43,7 +43,8 @@ def _global_args():
 from chitu.task import UserRequest
 from chitu.kv_cache.prefix_caching import (
     NONE_BLK_HASH,
-    hash_fn_cached,
+    make_block_hash,
+    make_block_mm_fingerprints,
 )
 from chitu.metrics import start_prometheus_server_and_metrics_monitor
 from chitu.metrics.prometheus_collector import (
@@ -67,6 +68,15 @@ from chitu.serve.crash import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _request_prefix_cache_mm_context(
+    request: UserRequest,
+) -> tuple[Optional[str], tuple[int, ...]]:
+    return (
+        getattr(request, "mm_fingerprint", None),
+        tuple(getattr(request, "mm_placeholder_token_ids", ())),
+    )
 
 
 @dataclass
@@ -501,6 +511,12 @@ class PrefixCacheAwarePolicy(LoadBalancer):
             prompt_tokens = [*prompt_tokens, *request.generated_tokens]
         if not prompt_tokens:
             return []
+        if not getattr(request, "prefix_cache_shareable", True):
+            return []
+
+        mm_fingerprint, mm_placeholder_token_ids = _request_prefix_cache_mm_context(
+            request
+        )
 
         block_hashes: list[Optional[str]] = []
         pre_blk_hash = NONE_BLK_HASH
@@ -509,7 +525,16 @@ class PrefixCacheAwarePolicy(LoadBalancer):
             if len(tokens) < block_size:
                 block_hashes.append(None)
                 break
-            pre_blk_hash = hash_fn_cached((pre_blk_hash, tokens))
+            block_mm_fingerprints = make_block_mm_fingerprints(
+                tokens,
+                mm_fingerprint=mm_fingerprint,
+                mm_placeholder_token_ids=mm_placeholder_token_ids,
+            )
+            pre_blk_hash = make_block_hash(
+                tokens,
+                pre_blk_hash,
+                block_mm_fingerprints=block_mm_fingerprints,
+            )
             block_hashes.append(pre_blk_hash)
         return block_hashes
 
@@ -576,6 +601,15 @@ class PrefixCacheAwarePolicy(LoadBalancer):
             )
             return min_load_sid
 
+        if not getattr(request, "prefix_cache_shareable", True):
+            # The engine will not publish these blocks, so do not route on a
+            # token-only hash that may collide with a different image.
+            logger.debug(
+                f"[PREFIX_ROUTER] req[{request.request_id}] non-shareable prefix cache "
+                f"-> min-load sid={min_load_sid}"
+            )
+            return min_load_sid
+
         # --- Layer 2: prefix-cache gate ---
         best_scheduler = eligible_ids[0]
         best_num_hits = 0
@@ -583,6 +617,9 @@ class PrefixCacheAwarePolicy(LoadBalancer):
         hashes_by_block_size: dict[Optional[int], list[Optional[str]]] = {}
         first_hashes: dict[int, str] = {}
         prompt = request.prompt_tokens
+        mm_fingerprint, mm_placeholder_token_ids = _request_prefix_cache_mm_context(
+            request
+        )
         for sid in eligible_ids:
             block_size = self.instances_block_size.get(sid)
             cache = self.cached_blocks.get(sid)
@@ -591,8 +628,16 @@ class PrefixCacheAwarePolicy(LoadBalancer):
             if len(prompt) < block_size:
                 continue
             if block_size not in first_hashes:
-                first_hashes[block_size] = hash_fn_cached(
-                    (NONE_BLK_HASH, tuple(prompt[:block_size]))
+                first_tokens = tuple(prompt[:block_size])
+                block_mm_fingerprints = make_block_mm_fingerprints(
+                    first_tokens,
+                    mm_fingerprint=mm_fingerprint,
+                    mm_placeholder_token_ids=mm_placeholder_token_ids,
+                )
+                first_hashes[block_size] = make_block_hash(
+                    first_tokens,
+                    NONE_BLK_HASH,
+                    block_mm_fingerprints=block_mm_fingerprints,
                 )
             # A cache miss on the first block rules out the entire chain.
             if first_hashes[block_size] not in cache:

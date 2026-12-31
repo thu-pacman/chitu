@@ -96,8 +96,8 @@ def _blockfp8_weight_quant(
     identical between the two.
     """
     out_blk, in_blk = scale_block_shape
-    if out_blk != in_blk:
-        raise ValueError("blockfp8_weight_quant requires square scale blocks")
+    # Rectangular blocks (e.g. 1x32 MXFP8) are supported: the block grid is
+    # reshaped per chunk, and the padding below fills partial blocks.
     if w.dim() < 2:
         raise ValueError(f"Expected a >=2-D weight, got shape {tuple(w.shape)}")
     if w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -121,24 +121,25 @@ def _blockfp8_weight_quant(
         scale = torch.stack(scales).reshape(*leading_shape, *scales[0].shape)
         return weight, scale
 
-    block = int(out_blk)
+    out_blk = int(out_blk)
+    in_blk = int(in_blk)
     n, k = w.shape
-    nb, kb = ceil_div(n, block), ceil_div(k, block)
+    nb, kb = ceil_div(n, out_blk), ceil_div(k, in_blk)
     fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
     payload_dtype = torch.uint8 if uint8_storage else torch.float8_e4m3fn
     weight = torch.empty((n, k), dtype=payload_dtype, device=w.device)
     scale = torch.empty((nb, kb), dtype=torch.float32, device=w.device)
 
-    blocks_per_chunk = max(1, int(rows_per_chunk) // block)
-    pad_k = kb * block - k
+    blocks_per_chunk = max(1, int(rows_per_chunk) // out_blk)
+    pad_k = kb * in_blk - k
     for blk0 in range(0, nb, blocks_per_chunk):
         blk1 = min(blk0 + blocks_per_chunk, nb)
-        r0, r1 = blk0 * block, min(blk1 * block, n)
+        r0, r1 = blk0 * out_blk, min(blk1 * out_blk, n)
         chunk = w[r0:r1].float()
-        pad_n = (blk1 - blk0) * block - (r1 - r0)
+        pad_n = (blk1 - blk0) * out_blk - (r1 - r0)
         if pad_n or pad_k:
             chunk = torch.nn.functional.pad(chunk, (0, pad_k, 0, pad_n))
-        grid = chunk.view(blk1 - blk0, block, kb, block)
+        grid = chunk.view(blk1 - blk0, out_blk, kb, in_blk)
         amax = grid.abs().amax(dim=3).amax(dim=1)  # [nb_chunk, kb]
         chunk_scale = torch.where(amax > 0, amax, torch.ones_like(amax))
         if round_scale_to_pow2:
@@ -165,7 +166,7 @@ def _blockfp8_weight_quant(
             payload = _fp32_to_e4m3fn_bytes(quantized)
         else:
             payload = quantized.to(torch.float8_e4m3fn)
-        payload = payload.view((blk1 - blk0) * block, kb * block)
+        payload = payload.view((blk1 - blk0) * out_blk, kb * in_blk)
         weight[r0:r1].copy_(payload[: r1 - r0, :k])
         scale[blk0:blk1].copy_(chunk_scale)
     return weight, scale
@@ -180,11 +181,12 @@ def blockfp8_weight_quant(
     rows_per_chunk: int = 4096,
     impl: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a weight into FP8 using square scale blocks.
+    """Quantize a weight into FP8 using block scales.
 
     Scale blocks span the last two dimensions. All leading dimensions are batch
     dimensions with their own scales, e.g. per-expert MoE weights
-    ``[experts, out, in]`` get scales ``[experts, ceil(out/block), ceil(in/block)]``.
+    ``[experts, out, in]`` get scales
+    ``[experts, ceil(out/out_blk), ceil(in/in_blk)]``.
 
     By default, each block is normalized by its maximum absolute value.
     With ``round_scale_to_pow2=True``, use ``amax / 448`` rounded up to a

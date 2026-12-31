@@ -29,6 +29,7 @@ from chitu.global_vars import (
     is_pd_prefill_only,
     get_instance_id,
 )
+from chitu.mm_identity import build_mm_cache_identity
 from chitu.task_type import TaskType
 from chitu.tool_call import (
     ToolCallParams,
@@ -169,6 +170,11 @@ class UserRequest:
     grid_thw: Any | None
     prompt_len: int
     max_new_tokens: int
+    mm_fingerprint: Optional[str] = None
+    mm_hashes: tuple[str, ...] = field(default_factory=tuple)
+    mm_token_spans: tuple[tuple[int, int], ...] = field(default_factory=tuple)
+    mm_placeholder_token_ids: tuple[int, ...] = field(default_factory=tuple)
+    prefix_cache_shareable: bool = True
     response_format_params: ResponseFormatParams | None = None
     generated_tokens: list[int] = field(default_factory=list)
     ttft_deadline_ts: Optional[float] = None
@@ -297,9 +303,24 @@ class UserRequest:
             encoded = UserRequest.encode_request_params(params)
         prompt_tokens, pixel_values, grid_thw = encoded
         prompt_len = len(prompt_tokens)
+        truncated = False
         if max_prompt_len is not None and prompt_len > max_prompt_len:
             prompt_tokens = prompt_tokens[:max_prompt_len]
             prompt_len = max_prompt_len
+            truncated = True
+
+        (
+            mm_fingerprint,
+            mm_hashes,
+            mm_token_spans,
+            mm_placeholder_token_ids,
+            prefix_cache_shareable,
+        ) = build_mm_cache_identity(
+            prompt_tokens,
+            pixel_values,
+            grid_thw,
+            truncated=truncated,
+        )
 
         max_new_tokens = UserRequest.cap_max_new_tokens(
             params.max_new_tokens, prompt_len
@@ -318,6 +339,11 @@ class UserRequest:
             prompt_tokens=prompt_tokens,
             pixel_values=pixel_values,
             grid_thw=grid_thw,
+            mm_fingerprint=mm_fingerprint,
+            mm_hashes=mm_hashes,
+            mm_token_spans=mm_token_spans,
+            mm_placeholder_token_ids=mm_placeholder_token_ids,
+            prefix_cache_shareable=prefix_cache_shareable,
             prompt_len=prompt_len,
             max_new_tokens=max_new_tokens,
             response_format_params=response_format_params,
@@ -462,6 +488,18 @@ class UserRequest:
 
     @staticmethod
     def from_dict(data: dict) -> "UserRequest":
+        data = dict(data)
+        visual_keys = ("pixel_values", "grid_thw")
+        if any(isinstance(data.get(key), dict) for key in visual_keys):
+            from chitu.metadata_serializer import (
+                TENSOR_MSGPACK_MARKER,
+                _tensor_from_msg,
+            )
+
+            for key in visual_keys:
+                value = data.get(key)
+                if isinstance(value, dict) and value.get(TENSOR_MSGPACK_MARKER):
+                    data[key] = _tensor_from_msg(value)
         return dataclass_from_dict(data, UserRequest)
 
     def to_dict(self) -> dict:
@@ -708,6 +746,12 @@ class Task:
 
         # Request
         self.req = req
+        # Multimodal MRoPE offset computed by Prefill and forwarded to Decode.
+        # Kept on Task as well as req because DP/TP worker ranks reconstruct
+        # Tasks from metadata without a full UserRequest.
+        self.mm_rope_delta: int | None = (
+            getattr(req, "mm_rope_delta", None) if req is not None else None
+        )
 
         # Grammar. The grammar is defined entirely by grammar_params (a
         # ToolCallParams for tool calls, a ResponseFormatParams for
@@ -751,11 +795,25 @@ class Task:
             self._test_flag = req._test_flag
             self.grid_thw = req.grid_thw
             self.pixel_values = req.pixel_values
+            self.mm_fingerprint = req.mm_fingerprint
+            self.mm_hashes = tuple(getattr(req, "mm_hashes", ()))
+            self.mm_token_spans = tuple(
+                (int(start), int(end)) for start, end in req.mm_token_spans
+            )
+            self.mm_placeholder_token_ids = tuple(
+                int(token_id) for token_id in req.mm_placeholder_token_ids
+            )
+            self.prefix_cache_shareable = bool(req.prefix_cache_shareable)
         else:
             self.return_logprobs = False
             self._test_flag = False
             self.pixel_values = None
             self.grid_thw = None
+            self.mm_fingerprint = None
+            self.mm_hashes = ()
+            self.mm_token_spans = ()
+            self.mm_placeholder_token_ids = ()
+            self.prefix_cache_shareable = True
         self.logprobs = None
         self.token_idxs = None
         self._test_standard_tokens = None
@@ -1497,6 +1555,14 @@ class PackedTasksBase:
     # Used by PD Decode KV pull. Stores the prefix length of each request in the
     # current batch.
     prefix_lens: list[int] = field(default_factory=list)
+    # Image placeholder spans per task. Each span is ``[start, end)`` in the
+    # request's prompt token coordinates. Kept alongside batch metadata because
+    # MRoPE fast-forwarding and MM-cache cursor priming run on every TP rank.
+    mm_token_spans_list: list[list[list[int]]] = field(default_factory=list)
+    # Per-image identities used by the vision-embedding cache. Kept alongside
+    # the other multimodal batch metadata so every TP/PP rank makes the same
+    # hit/miss decision.
+    mm_hashes_list: list[list[str]] = field(default_factory=list)
 
     @property
     def req_ids(self):
@@ -1595,6 +1661,13 @@ class PackedTasks(PackedTasksBase):
         if any(task.inc_hit_tokens for task in self.tasks):
             self.inc_hit_tokens_list = [task.inc_hit_tokens for task in self.tasks]
         self.prefix_lens = [int(task.prefix_tokens_len) for task in self.tasks]
+        if any(task.mm_token_spans for task in self.tasks):
+            self.mm_token_spans_list = [
+                [[int(start), int(end)] for start, end in task.mm_token_spans]
+                for task in self.tasks
+            ]
+        if any(task.mm_hashes for task in self.tasks):
+            self.mm_hashes_list = [list(task.mm_hashes) for task in self.tasks]
 
         self.payload_type = (
             payload_type

@@ -89,6 +89,8 @@ from chitu.moe import init_moe_impl
 from chitu.boot.arg_utils import calculate_parallelism_sizes
 from chitu.global_vars import (
     get_multi_inst_config,
+    get_process_group_device,
+    get_rank_cuda_device,
     set_slot_handle,
     set_cuda_device,
 )
@@ -101,6 +103,7 @@ if TYPE_CHECKING:
     from chitu.scheduler import Scheduler
 
 from chitu.optdep import cpuinfer
+from chitu import optdep
 
 logger = getLogger(__name__)
 
@@ -371,15 +374,10 @@ class Backend:
         # initialized, so that the NCCL helper threads and the pinned host buffers are
         # allocated on the NUMA node that owns this rank's GPU. The device is passed
         # explicitly because `torch.cuda.current_device()` would initialize CUDA here.
+        rank_device = get_rank_cuda_device(args, rank)
         bind_process_to_numa(
             args.infer.bind_process_to_cpu,
-            device_id=(
-                args.infer.device_ids[rank]
-                if args.infer.op_impl != "cpu"
-                and args.infer.device_ids is not None
-                and rank < len(args.infer.device_ids)
-                else None
-            ),
+            device_id=rank_device.index if rank_device is not None else None,
         )
 
         # Bind process to GPU. Please put it before init_process_group
@@ -390,7 +388,20 @@ class Backend:
             if args.infer.op_impl == "cpu":
                 torch.distributed.init_process_group("gloo")
             else:
-                torch.distributed.init_process_group("nccl")
+                # torch>=2.16 binds an NCCL process group to `cuda:LOCAL_RANK`
+                # when no device is given, which does not follow
+                # `infer.device_ids` mappings like [2, 3]. Bind the group to
+                # this rank's device only when the lazy binding would pick a
+                # different device; see `get_process_group_device` for why the
+                # lazy binding is preferred otherwise. The binding requires the
+                # accelerator's device type to be registered in
+                # `torch.distributed`: on Ascend that happens when
+                # `transfer_to_npu` is imported, which `chitu.optdep.torch_npu`
+                # does (a no-op elsewhere), so load it first.
+                _ = optdep.torch_npu
+                torch.distributed.init_process_group(
+                    "nccl", device_id=get_process_group_device(args, rank)
+                )
 
         if Backend.use_gloo:
             Backend.group_gloo = torch.distributed.new_group(backend="gloo")

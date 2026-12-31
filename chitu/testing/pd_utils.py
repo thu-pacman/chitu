@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from chitu.global_vars import get_global_args
 from chitu.metrics import stop_metrics_monitor
@@ -47,6 +47,11 @@ _SHARED_SYSTEM_PROMPT = "\n\n".join(
     f"[背景说明 {i:02d}] {_BASE_SYSTEM_PROMPT}" for i in range(1, 9)
 )
 
+_TEST_IMAGE_PATHS = (
+    "test/test_images/test.jpg",
+    "test/test_images/test2.jpg",
+)
+
 
 class PDTestRunner:
     """Orchestrates PD-disaggregation smoke-test requests.
@@ -72,12 +77,15 @@ class PDTestRunner:
         # enable == 2 → inject a shared system prompt so that later
         # requests can hit the prefix cache.
         self._inject_system_prompt = test_cfg.enable == 2
+        self._multimodal = bool(test_cfg.multimodal)
         # phonebook → long shared phone-book body per request, with the answer
         # checked at the end. Supersedes the shared system prompt above: the
         # phone-book body is already long enough to fill several KV blocks.
         self._phonebook = bool(test_cfg.phonebook)
         self._phonebook_num_entries = int(test_cfg.phonebook_num_entries)
-        self._shared_prefix = self._inject_system_prompt or self._phonebook
+        self._shared_prefix = (
+            self._inject_system_prompt or self._multimodal or self._phonebook
+        )
         # request_id → expected phone number (phonebook mode only)
         self._expected: dict[str, str] = {}
 
@@ -85,6 +93,7 @@ class PDTestRunner:
             f"[PD_TEST] test mode enabled: num_requests={self.num_requests} "
             f"timeout={self.req_timeout:.1f}s output_len={self.output_len} "
             f"inject_system_prompt={self._inject_system_prompt} "
+            f"multimodal={self._multimodal} "
             f"phonebook={self._phonebook} "
             f"phonebook_num_entries={self._phonebook_num_entries}"
         )
@@ -120,18 +129,43 @@ class PDTestRunner:
         [{"role": "user", "content": "怎么避免加班?"}],
         [{"role": "user", "content": "what is the recipe of mayonnaise?"}],
     ]
+    _MULTIMODAL_QUESTIONS = [
+        "请描述这张图片的主要内容。",
+        "这张图片里最显眼的对象是什么?",
+        "这张图片的整体色调是怎样的?",
+        "这张图片的背景有什么特点?",
+        "如果要用一句话概括这张图片，你会怎么说?",
+        "这张图片给你怎样的第一印象?",
+    ]
 
-    def _build_message(self, i: int) -> tuple[list[dict[str, str]], Optional[str]]:
+    def _build_message(self, i: int) -> tuple[list[dict[str, Any]], Optional[str]]:
         """Build one test message, plus its expected answer when applicable.
 
         When ``pd_test.enable == 2``, every message is prefixed with a
         shared system prompt so that later requests hit the prefix cache.
+        When ``pd_test.multimodal`` is set, messages alternate between two
+        images, each followed by a shared text prefix and a generic question.
         When ``pd_test.phonebook`` is set, the message is instead a long
         phone-book prompt: every request shares the same body (fixed seed) and
         asks about a different entry, and the returned expected number is what
         the reply must contain — that is what turns a prefix-cache hit into a
         correctness check rather than a mere hit counter.
         """
+        if self._multimodal:
+            question = self._MULTIMODAL_QUESTIONS[i % len(self._MULTIMODAL_QUESTIONS)]
+            image_path = _TEST_IMAGE_PATHS[i % len(_TEST_IMAGE_PATHS)]
+            return [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": image_path},
+                        {
+                            "type": "text",
+                            "text": f"{_SHARED_SYSTEM_PROMPT}\n\n{question}",
+                        },
+                    ],
+                }
+            ], None
         if self._phonebook:
             exp_idx = (i * 7 + 3) % self._phonebook_num_entries
             prompt, expected = gen_phonebook_prompt(
@@ -162,7 +196,8 @@ class PDTestRunner:
             if expected is not None:
                 self._expected[req.request_id] = expected
             logger.debug(
-                f"[PD_TEST] request {req.request_id} prompt={msg[0]['content'][:40]}..."
+                f"[PD_TEST] request {req.request_id} input_len={req.prompt_len} "
+                f"multimodal={self._multimodal}"
             )
             await request_router.add_request(req)
             await token_router.register_request(req)
@@ -295,8 +330,8 @@ class PDTestRunner:
                 self.num_failed += 1
 
         # When prefix caching is enabled and the requests share a long prompt
-        # (test mode 2 or phone-book mode), verify that at least one request hit
-        # the prefix cache.
+        # (test mode 2, multimodal mode, or phone-book mode), verify that at
+        # least one request hit the prefix cache.
         if (
             get_global_args().infer.enable_prefix_caching
             and self._shared_prefix

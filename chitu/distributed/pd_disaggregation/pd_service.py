@@ -25,7 +25,11 @@ import chitu.serve.event_loop as event_loop_module
 
 from chitu.backend import Backend, BackendState
 from chitu.kv_cache import DeepSeekV4PagedKVCache
-from chitu.kv_cache.manager_names import MAIN_CACHE_NAME, SUPPORTED_CACHE_NAMES
+from chitu.kv_cache.manager_names import (
+    MAIN_CACHE_NAME,
+    NON_TRANSFERABLE_CACHE_NAMES,
+    TRANSFERABLE_CACHE_NAMES,
+)
 from chitu.models.registry import ModelType
 from chitu.distributed.parallel_state import (
     get_pcp_group,
@@ -227,7 +231,9 @@ class PDSchedulerService:
 
         if self.scheduler is not None:
             for name, cache in Backend.cache_dict.items():
-                if name in SUPPORTED_CACHE_NAMES:
+                if name in NON_TRANSFERABLE_CACHE_NAMES:
+                    continue
+                if name in TRANSFERABLE_CACHE_NAMES:
                     continue
                 # V4.1 names its sliding and compressed streams by ratio.
                 if not (

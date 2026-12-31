@@ -1,5 +1,9 @@
 # `ARG` used in a `FROM` must be defined on the top, and may be redefined below
-ARG base_image='pytorch/pytorch:2.9.1-cuda13.0-cudnn9-devel'
+# The base is torch 2.14.1 + CUDA 13.2, the newest torch whose nvshmem pin
+# (3.4.5) still works with our DeepEP fork. torch 2.15+ requires nvshmem
+# symbols only present in versions that break our DeepEP fork; see the
+# version matrix in requirements-build-deep_ep-cu13.txt.
+ARG base_image='pytorch/pytorch:2.14.1-cuda13.2-cudnn9-devel'
 ARG is_at_least_blackwell='false'
 
 #####################################
@@ -55,6 +59,11 @@ FROM env_is_at_least_blackwell_${is_at_least_blackwell} AS basic_deps
 
 ENV FLASH_ATTENTION_FORCE_BUILD="TRUE"
 ENV FLASH_ATTENTION_OFFLINE_BUILD="TRUE"
+# fast-hadamard-transform guesses a prebuilt-wheel URL from torch/CUDA versions,
+# but the guess never matches this image, and a failed download aborts the build
+# instead of falling back to the source build. Always build from source, which is
+# also the only way to honor `torch_cuda_arch_list`.
+ENV FAST_HADAMARD_TRANSFORM_FORCE_BUILD="TRUE"
 
 ENV CHITU_SETUP_JOBS=$chitu_setup_jobs
 ENV MAX_JOBS=$CHITU_SETUP_JOBS
@@ -65,9 +74,28 @@ ENV TZ=Etc/UTC
 
 ENV TORCH_CUDA_ARCH_LIST="${torch_cuda_arch_list}"
 
-RUN apt update -y && apt install -y \
-    git gcc-11 g++-11 libnuma-dev build-essential cmake ninja-build \
-    libibverbs1 ibverbs-providers libibverbs-dev rdma-core infiniband-diags curl
+# The base image ships `libcuda.so` only as a link-time stub under the CUDA toolkit's
+# `stubs` directory, and the real one is always provided by the host driver at runtime.
+# The stub must be on the linker's search path for extensions that link the CUDA driver
+# API directly (e.g. DeepEP and chitu's own backend). The NGC-based base images used to
+# set this, but the official PyTorch ones do not.
+ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
+
+# DeepJIT uses C++20 std::format and elfutils. Ubuntu 22.04's archive does not
+# ship GCC 13, so it needs the toolchain PPA. Ubuntu 24.04's archive already
+# ships GCC 13, so the PPA (and `software-properties-common` providing
+# `add-apt-repository`) is needed only on 22.04.
+RUN apt-get update && \
+    if [ "$(. /etc/os-release && echo "${VERSION_ID:-}")" = "22.04" ]; then \
+        apt-get install -y --no-install-recommends software-properties-common && \
+        add-apt-repository -y -n ppa:ubuntu-toolchain-r/test && \
+        apt-get update; \
+    fi && \
+    apt-get install -y \
+        git gcc-13 g++-13 libdw-dev libnuma-dev build-essential cmake ninja-build \
+        libibverbs1 ibverbs-providers libibverbs-dev rdma-core infiniband-diags curl && \
+    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 130 \
+        --slave /usr/bin/g++ g++ /usr/bin/g++-13
 
 # Backward compatibily of include path for software developed for CUDA 12
 RUN if python3 -c "import torch; print(int(torch.version.cuda.split('.')[0]) >= 13)" | grep -q "True"; then \
@@ -158,6 +186,12 @@ RUN --mount=type=secret,id=tos_id \
     rm -rf /workspace/grafana && \
     grafana-server -v
 
+# The base image's Python is Ubuntu's system Python, which is marked as externally
+# managed (PEP 668), and `pip install` refuses to run in such an environment. This
+# image intentionally installs every dependency into the system Python, so remove
+# the marker.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED
+
 # NOTE: Every pip step below that reaches the network mounts only pip's downloaded files
 #       (`http-v2`), never the whole `~/.cache/pip`. The whole cache would also keep the wheels pip
 #       builds itself, and those carry no record of the environment they were built in. Reusing
@@ -189,14 +223,20 @@ RUN --mount=type=cache,target=/root/.cache/pip/http-v2 \
     fi
 
 # Forcefully remove torch's constraint on nvidia-nvshmem-cu.*, because it is
-# too strict, and conflict with our requirements.
-RUN METADATA_FILE="$( \
-            find /opt/conda/lib/python3.11/site-packages -maxdepth 1 -name "torch-*.dist-info" -type d | head -1 \
-        )/METADATA"; \
-    if [ -f "${METADATA_FILE}" ]; then \
-        echo "Removing nvidia-nvshmem-cu.* from torch's constraint file: ${METADATA_FILE}"; \
-        sed -i '/nvidia-nvshmem-cu.*/d' "${METADATA_FILE}"; \
-    fi
+# too strict and conflicts with our requirements. Locate torch's dist-info via
+# `torch.__file__` so this works for any base image layout (conda or
+# dist-packages): `torch.__file__` is inside the torch package, so the
+# site-packages root is its grandparent directory.
+RUN SITE_PACKAGES="$(python3 -c 'import torch, os; print(os.path.dirname(os.path.dirname(torch.__file__)))')"; \
+    METADATA_FILE="$( \
+        find "${SITE_PACKAGES}" -maxdepth 1 -name "torch-*.dist-info" -type d | head -1 \
+    )/METADATA"; \
+    if [ ! -f "${METADATA_FILE}" ]; then \
+        echo "Cannot find torch's constraint file at ${METADATA_FILE}" >&2; \
+        exit 1; \
+    fi; \
+    echo "Removing nvidia-nvshmem-cu.* from torch's constraint file: ${METADATA_FILE}"; \
+    sed -i '/nvidia-nvshmem-cu.*/d' "${METADATA_FILE}"
 
 # Always install build time dependencies. Some dependencies may fail to build
 # if some build time dependencies are missing.
@@ -218,9 +258,11 @@ RUN --mount=type=cache,target=/root/.cache/pip/http-v2 \
         -c <(pip list --format freeze | grep -v -e "setuptools" -e "nvidia-nvshmem-cu.*")
 
 # Triton's built-in assembler may be too old for blackwell. Use the system assembler
-# as a workaround. See https://github.com/triton-lang/triton/issues/8539.
+# as a workaround. See https://github.com/triton-lang/triton/issues/8539. Locate
+# triton via `triton.__file__` so this works for any base image layout (conda or
+# dist-packages).
 RUN if [ "${is_at_least_blackwell}" = "true" ]; then \
-    ln -s --force `which ptxas` /opt/conda/lib/python3.11/site-packages/triton/backends/nvidia/bin/ptxas; \
+    ln -s --force `which ptxas` "$(python3 -c 'import triton, os; print(os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia", "bin", "ptxas"))')"; \
 fi
 
 
@@ -271,6 +313,35 @@ COPY ./script/pip-multi-indices.sh ./script/pip-multi-indices.sh
 #       thrown away. Compile it as a stub instead of building all its kernels, which is the most
 #       expensive part of this stage. Only do this when the local `flash_attn` extra is enabled:
 #       otherwise nothing would replace the stub.
+# TODO: gptqmodel 7.x dropped the prebuilt `gptqmodel_marlin_kernels` module
+#       that chitu imports (marlin moved to runtime JIT), so we pin 6.0.3, the
+#       last release shipping it. 6.0.3 hardcodes `-std=c++17`, which cannot
+#       compile against torch headers that require C++20: on those torch
+#       versions, download the 6.0.3 sdist, patch it to C++20, and install it
+#       from the patched source; the requirements install below then sees the
+#       `gptqmodel` requirement already satisfied. On torch that only requires
+#       C++17 (e.g. 2.9), the sdist builds as-is from PyPI and this step is
+#       skipped.
+#       `CUDA_ARCH_LIST` bypasses the setup's `nvidia-smi` probe, which cannot
+#       work inside a Docker build. `pypcre` is a build requirement of the
+#       sdist that `--no-build-isolation` does not provide.
+RUN --mount=type=cache,target=/root/.cache/pip/http-v2 \
+    if [[ ",${optional_deps}," == *",quant,"* ]] && \
+       grep -q "C++20 or later" "$(python3 -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "include", "torch", "csrc", "api", "include", "torch", "all.h"))')"; then \
+        export CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" && \
+        pip install pypcre && \
+        pip download gptqmodel==6.0.3 --no-deps --no-binary :all: --no-build-isolation -d /tmp/gptqmodel-src && \
+        tar -xzf /tmp/gptqmodel-src/gptqmodel-6.0.3.tar.gz -C /tmp/gptqmodel-src && \
+        sed -i 's/-std=c++17/-std=c++20/g' /tmp/gptqmodel-src/gptqmodel-6.0.3/setup.py && \
+        ./script/pip-multi-indices.sh install --no-build-isolation \
+            -c <(pip list --format freeze | grep -v -e "pillow" -e "fsspec" -e "numpy" -e "transformers" -e "pytest" -e "build" -e "click") \
+            -i "${pypi_mirror}" \
+            -i https://pypi.org/simple \
+            --timeout 60 --retries 10 \
+            /tmp/gptqmodel-src/gptqmodel-6.0.3 && \
+        rm -rf /tmp/gptqmodel-src; \
+    fi
+
 RUN --mount=type=cache,target=/root/.cache/pip/http-v2 \
     if [[ ",${optional_deps}," == *",flash_attn,"* ]]; then export FLASH_ATTENTION_SKIP_CUDA_BUILD=TRUE; fi; \
     ./script/pip-multi-indices.sh install --no-build-isolation -r /tmp/requirements-pypi.txt \
@@ -318,6 +389,25 @@ COPY ./third_party/cpu ./third_party/cpu
 COPY ./csrc/cpuinfer ./csrc/cpuinfer
 COPY --from=dependency_resolver /tmp/requirements-local.txt /tmp/requirements-local.txt
 COPY ./script/gen_flash_attn_cuda_archs.sh ./script/gen_flash_attn_cuda_archs.sh
+
+# TODO: The pinned flash-attention and hpc-ops hardcode C++17 (`-std=c++17` or
+# CMake `CXX_STANDARD 17`), but torch 2.14+ headers require C++20 (a hard
+# `#error` in torch/all.h rejects C++17, and they use C++20-only constructs
+# like `std::strong_ordering` in c10/util/intrusive_ptr.h), so building them
+# with C++17 fails. Patch them to C++20 at build time until the submodules
+# move to C++20 themselves. The requirement is detected from torch's own
+# headers so any base image works: on torch that only requires C++17 (e.g.
+# 2.9), the submodules keep their own C++17 flags. flash_attn_3 (hopper)
+# needs no patch: it uses torch's stable C API, which does not include those
+# headers.
+RUN if grep -q "C++20 or later" "$(python3 -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "include", "torch", "csrc", "api", "include", "torch", "all.h"))')"; then \
+        sed -i 's/-std=c++17/-std=c++20/g' \
+            third_party/nvidia/flash-attention/setup.py && \
+        sed -i -e 's/-std=c++17/-std=c++20/g' \
+               -e 's/CXX_STANDARD 17/CXX_STANDARD 20/g' \
+               -e 's/CUDA_STANDARD 17/CUDA_STANDARD 20/g' \
+            third_party/nvidia/hpc-ops/CMakeLists.txt; \
+    fi
 
 # Build wheels for the local kernels instead of installing them, so the final
 # image can install them without copying the whole conda environment.
@@ -441,10 +531,11 @@ COPY ./chitu/metrics/grafana ./grafana
 ENV NCCL_GRAPH_MIXING_SUPPORT=0
 ENV NCCL_GRAPH_REGISTER=0
 
-# Update entrypoint, which calls the original entrypoint of the base image.
+# Update entrypoint. The base image has no entrypoint of its own, so chitu's
+# entrypoint is the only one.
 #
 # If you want to change the base image, use
 # `docker inspect --format='Entrypoint: {{.Config.Entrypoint}}' <image>`
-# to check its entrypoint.
+# to check its entrypoint, and chain it here if it has one.
 COPY ./script/entrypoint.sh /chitu-entrypoint.sh
-ENTRYPOINT ["/chitu-entrypoint.sh", "/opt/nvidia/nvidia_entrypoint.sh"]
+ENTRYPOINT ["/chitu-entrypoint.sh"]

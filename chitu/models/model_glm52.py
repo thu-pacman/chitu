@@ -25,7 +25,12 @@ from chitu.dsa_indexer_backend import DSAIndexer
 from chitu.models.registry import ModelType, register_model
 from chitu.quantization import QuantizationRegistry
 from chitu.quantization.utils import get_layer_id_from_checkpoint_prefix
-from chitu.models.model import TransformerBlock, RMSNorm, RMSNormResidual
+from chitu.models.model import (
+    TransformerBlock,
+    RMSNorm,
+    RMSNormResidual,
+    maybe_fused_norm_fp8_quant,
+)
 from chitu.models.model_deepseek_v3 import (
     Indexer,
     AttentionDeepSeekV3,
@@ -380,6 +385,11 @@ class TransformerBlockGLM52(TransformerBlock):
             dtype=parse_dtype(args.rms_norm_dtype),
             eps=args.rms_norm_eps,
         )
+        self.input_layernorm.prequant_spec = self.self_attn.input_prequant_spec()
+        shared_spec_fn = getattr(self.mlp, "shared_experts_prequant_spec", None)
+        self.post_attention_layernorm.prequant_spec = (
+            shared_spec_fn() if shared_spec_fn is not None else None
+        )
 
     @override
     def forward(
@@ -389,19 +399,29 @@ class TransformerBlockGLM52(TransformerBlock):
         is_mtp: bool = False,
         residual: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            assert not isinstance(self.input_layernorm, RMSNormResidual)
-            normed_x = self.input_layernorm(x, compute_dtype=x.dtype)
-        else:
-            assert isinstance(self.input_layernorm, RMSNormResidual)
-            x, normed_x = self.input_layernorm(x, residual, compute_dtype=x.dtype)
-        x, normed_x = self.post_attention_layernorm(
-            self.self_attn(normed_x, freqs_cis, is_mtp),
+        combined, normed_x, x_quant = maybe_fused_norm_fp8_quant(
+            self.input_layernorm, x, residual, compute_dtype=x.dtype
+        )
+        if combined is not None:
+            x = combined
+        attn_out = self.self_attn(normed_x, freqs_cis, is_mtp, x_quant=x_quant)
+        # the post-attention norm feeds the router
+        # gate and the token dispatcher in BF16, and the shared experts' gate_up
+        # GEMM in block FP8. The fused kernel emits both, so the standalone
+        # act-quant kernel in front of the shared expert disappears while routing
+        # and dispatch are untouched.
+        x, normed_x, shared_quant = maybe_fused_norm_fp8_quant(
+            self.post_attention_layernorm,
+            attn_out,
             x,
             compute_dtype=x.dtype,
+            want_normed=True,
         )
         residual_x = x
-        x = self.mlp(normed_x)
+        if shared_quant is None:
+            x = self.mlp(normed_x)
+        else:
+            x = self.mlp(normed_x, shared_experts_input=shared_quant)
         return x, residual_x
 
 

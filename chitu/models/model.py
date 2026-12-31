@@ -32,6 +32,8 @@ from chitu.muxi_utils import (
     LinearMuxiLayoutContigY,
     LinearMuxiLayoutNativeY,
 )
+from chitu.ops.norm import rms_norm_fp8_quant, rms_norm_fp8_quant_available
+from chitu.quantization.blockfp8 import PreQuantizedBlockFp8Activation
 from chitu.ops import (
     apply_rotary_pos_emb,
     rms_norm,
@@ -307,6 +309,9 @@ class RMSNorm(nn.Module):
         self.dim = dim
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim, dtype=dtype), requires_grad=False)
+        # Recipe for emitting a pre-quantized FP8 activation alongside the norm
+        # output. Bound once at model construction; None means plain norm only.
+        self.prequant_spec = None
 
     def forward(
         self,
@@ -378,6 +383,64 @@ class RMSNormResidual(RMSNorm):
             compute_dtype=compute_dtype,
             impl=impl,
         )
+
+
+def maybe_fused_norm_fp8_quant(
+    norm: RMSNorm,
+    x: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    compute_dtype=None,
+    want_normed: bool = True,
+):
+    """Run `norm` (with optional residual add), also emitting a pre-quantized FP8 activation.
+
+    The single condition for fusing is the norm's `prequant_spec`: when it is
+    set and the fused kernel supports this input, the norm emits the FP8 values
+    and scales in the same kernel. Otherwise the plain norm path runs.
+
+    Returns ``(combined, normed, quant)``:
+
+    * ``combined`` is None when ``residual`` is None.
+    * ``normed`` is None only on the fused path with ``want_normed=False``.
+    * ``quant`` is a `PreQuantizedBlockFp8Activation` on the fused path and
+      None on the fallback path.
+    """
+    if compute_dtype is None:
+        compute_dtype = torch.float32
+    if residual is None:
+        assert not isinstance(norm, RMSNormResidual)
+    else:
+        assert isinstance(norm, RMSNormResidual)
+
+    spec = norm.prequant_spec
+    if (
+        spec is not None
+        and x.dim() == 2
+        and x.shape[-1] == spec["in_features"]
+        and rms_norm_fp8_quant_available(
+            x.shape,
+            block_size=spec["block_size"],
+            packed_ue8m0=spec["packed_ue8m0"],
+        )
+    ):
+        combined, normed, x_fp8, x_scale = rms_norm_fp8_quant(
+            x,
+            norm.weight,
+            residual=residual,
+            eps=norm.eps,
+            compute_dtype=compute_dtype,
+            block_size=spec["block_size"],
+            round_scale_to_pow2=spec["round_scale_to_pow2"],
+            packed_ue8m0=spec["packed_ue8m0"],
+            want_normed=want_normed,
+        )
+        return combined, normed, PreQuantizedBlockFp8Activation(x_fp8, x_scale)
+
+    if residual is None:
+        return None, norm(x, compute_dtype=compute_dtype), None
+    combined, normed = norm(x, residual, compute_dtype=compute_dtype)
+    return combined, normed, None
 
 
 class RMSNormBias(RMSNorm):
@@ -2885,8 +2948,30 @@ class ParallelMoeBlock(nn.Module):
             )
         self.prefill_memory_tolerance = prefill_memory_tolerance
 
+    def shared_experts_prequant_spec(self) -> Optional[dict]:
+        """Recipe for the shared experts' merged gate_up input, or None.
+
+        The post-attention norm feeds the router gate and token dispatcher in
+        BF16, and the shared experts' gate_up GEMM in block FP8. Only the last
+        consumer takes a pre-quantized activation. A non-merged gate/up pair
+        would need the same activation for two linears with possibly different
+        recipes, so it is not offered as a consumer.
+        """
+        shared = self.shared_experts
+        if shared is None or not getattr(shared, "merge_gate_up", False):
+            return None
+        gate_up_proj = getattr(shared, "gate_up_proj", None)
+        if gate_up_proj is None:
+            return None
+        return gate_up_proj.prequantized_activation_spec()
+
     def forward(
-        self, x: torch.Tensor, inplace: bool = True, *, experts_impl: str = "auto"
+        self,
+        x: torch.Tensor,
+        inplace: bool = True,
+        *,
+        experts_impl: str = "auto",
+        shared_experts_input: Optional[PreQuantizedBlockFp8Activation] = None,
     ) -> torch.Tensor:
         """
         Forward pass for the MoE block.
@@ -2894,10 +2979,17 @@ class ParallelMoeBlock(nn.Module):
         Args:
             x (torch.Tensor): Input tensor.
             inplace (bool): If True, this function may touch `x`.
-
+            shared_experts_input: The same activation as `x`, already
+                block-FP8-quantized by the producing RMSNorm to
+                `maybe_fused_norm_fp8_quant`. Used *only* for the
+                shared experts; the gate and the token dispatcher keep reading
+                the BF16 `x`.
         Returns:
             torch.Tensor: Output tensor after expert routing and computation.
         """
+        assert (
+            shared_experts_input is None or self.shared_experts is not None
+        ), "shared_experts_input given but this block has no separate shared experts"
         shape = x.shape  # [TODO] unify decode hidden states shape
         hidden_size = x.shape[-1]
         x = x.view(-1, hidden_size)
@@ -2957,7 +3049,11 @@ class ParallelMoeBlock(nn.Module):
                 ctx = torch.cuda.stream(self.shared_experts_stream)
                 x_in_use_simultenously = True
             with ctx:
-                shared_y = self.shared_experts(x)
+                # `shared_experts_input` is `x` in FP8 with the scales
+                # this projection would otherwise compute itself.
+                shared_y = self.shared_experts(
+                    x if shared_experts_input is None else shared_experts_input
+                )
 
         if need_token_dispatch:
             if dispatch_stream is not None:
