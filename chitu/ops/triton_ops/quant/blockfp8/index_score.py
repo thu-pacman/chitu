@@ -55,17 +55,15 @@ def blockfp8_index_score_dense_dsv32_triton_kernel(
     if n_end <= n_start:
         return
 
-    # Load q
+    # Load q. The tile covers the whole (H, D), so no mask is needed.
     q_offset = pid_b * stride_qb + pid_m * stride_qm
-    q_block_ptr = tl.make_block_ptr(
-        base=q_ptr + q_offset,
-        shape=(H, D),
-        strides=(stride_qh, stride_qd),
-        offsets=(0, 0),
-        block_shape=(H, D),
-        order=(1, 0),
+    q_ptrs = (
+        q_ptr
+        + q_offset
+        + tl.arange(0, H)[:, None] * stride_qh
+        + tl.arange(0, D)[None, :] * stride_qd
     )
-    q = tl.load(q_block_ptr, boundary_check=(0, 1))
+    q = tl.load(q_ptrs)
 
     # Load q_s
     q_s_offset = pid_b * stride_qsb + pid_m * stride_qsm
@@ -196,17 +194,15 @@ def blockfp8_index_score_ragged_q_dense_k_dsv32_triton_kernel(
     if n_end <= n_start:
         return
 
-    # Load q
+    # Load q. The tile covers the whole (H, D), so no mask is needed.
     q_offset = pid_bm * stride_qbm
-    q_block_ptr = tl.make_block_ptr(
-        base=q_ptr + q_offset,
-        shape=(H, D),
-        strides=(stride_qh, stride_qd),
-        offsets=(0, 0),
-        block_shape=(H, D),
-        order=(1, 0),
+    q_ptrs = (
+        q_ptr
+        + q_offset
+        + tl.arange(0, H)[:, None] * stride_qh
+        + tl.arange(0, D)[None, :] * stride_qd
     )
-    q = tl.load(q_block_ptr, boundary_check=(0, 1))
+    q = tl.load(q_ptrs)
 
     # Load q_s
     q_s_offset = pid_bm * stride_qsbm
@@ -493,17 +489,15 @@ def blockfp8_index_score_ragged_q_paged_k_dsv32_triton_kernel(
     )
     k_page_off = n_idx % PAGE_SIZE
 
-    # Load q
+    # Load q. The tile covers the whole (H, D), so no mask is needed.
     q_offset = pid_bm * stride_qbm
-    q_block_ptr = tl.make_block_ptr(
-        base=q_ptr + q_offset,
-        shape=(H, D),
-        strides=(stride_qh, stride_qd),
-        offsets=(0, 0),
-        block_shape=(H, D),
-        order=(1, 0),
+    q_ptrs = (
+        q_ptr
+        + q_offset
+        + tl.arange(0, H)[:, None] * stride_qh
+        + tl.arange(0, D)[None, :] * stride_qd
     )
-    q = tl.load(q_block_ptr, boundary_check=(0, 1))
+    q = tl.load(q_ptrs)
 
     # Load q_s
     q_s_offset = pid_bm * stride_qsbm

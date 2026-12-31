@@ -116,7 +116,13 @@ extras_require = {
         "bitsandbytes",
         "autoawq-kernels==0.0.9",
         "autoawq[kernels]",
-        "gptqmodel>=2.2.0,<4.0.0",  # <4.0.0: gptqmodel 4.x requires torch>=2.7.1 and numpy>=2.2.6, incompatible with base image torch==2.7.0
+        # 6.0.3 is the last release shipping the prebuilt
+        # `gptqmodel_marlin_kernels` module that chitu imports: 7.x moved
+        # marlin to runtime JIT. chitu's marlin path targets this kernel API,
+        # so the pin is unconditional: 6.0.3 builds on any torch (the
+        # Dockerfile patches its hardcoded `-std=c++17` when torch headers
+        # require C++20), while older releases use a different kernel API.
+        "gptqmodel==6.0.3",
         "tokenizers>=0.20.3",
     ],
     ##########################################################################

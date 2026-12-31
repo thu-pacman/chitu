@@ -140,15 +140,26 @@ def _gqa_sparse_fwd_kernel(
         off_t = tl.arange(0, BLOCK_SIZE_T)
         topk_idx = tl.load(t_ptr_j + off_t * stride_tk, mask=off_t < max_topk, other=-1)
         real_topk = tl.sum((topk_idx >= 0).to(tl.int32), axis=0)
-        q_ptrs = tl.make_block_ptr(
-            base=q_ptr + q_start * stride_qn + pid_h * stride_qh,
-            shape=(q_len, gqa_group_size, head_dim),
-            strides=(stride_qn, stride_qh, stride_qd),
-            offsets=(pid_q_j * BLOCK_SIZE_Q, 0, 0),
-            block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D),
-            order=(2, 1, 0),
+        # The (BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D) tile may be larger than the
+        # (q_len, gqa_group_size, head_dim) block it covers, so the out-of-range lanes
+        # are masked. `q_rows`/`off_h` are reused by the output store below.
+        q_rows = pid_q_j * BLOCK_SIZE_Q + tl.arange(0, BLOCK_SIZE_Q)
+        off_h = tl.arange(0, BLOCK_SIZE_H)
+        q_mask = (
+            (q_rows < q_len)[:, None, None]
+            & (off_h < gqa_group_size)[None, :, None]
+            & d_mask[None, None, :]
         )
-        q = tl.load(q_ptrs, boundary_check=(0, 1, 2), padding_option="zero")
+        q = tl.load(
+            q_ptr
+            + q_start * stride_qn
+            + pid_h * stride_qh
+            + q_rows[:, None, None] * stride_qn
+            + off_h[None, :, None] * stride_qh
+            + off_d[None, None, :] * stride_qd,
+            mask=q_mask,
+            other=0.0,
+        )
         off_q = (
             tl.arange(0, BLOCK_SIZE_Q)[:, None]
             + pid_q_j * BLOCK_SIZE_Q
@@ -205,15 +216,16 @@ def _gqa_sparse_fwd_kernel(
             lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
         acc_o = acc_o * tl.exp2(m_i - lse_i)[:, None]
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
-        o_ptrs = tl.make_block_ptr(
-            base=o_ptr + q_start * stride_on + pid_h * stride_oh,
-            shape=(q_len, gqa_group_size, head_dim),
-            strides=(stride_on, stride_oh, stride_od),
-            offsets=(pid_q_j * BLOCK_SIZE_Q, 0, 0),
-            block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D),
-            order=(2, 1, 0),
+        tl.store(
+            o_ptr
+            + q_start * stride_on
+            + pid_h * stride_oh
+            + q_rows[:, None, None] * stride_on
+            + off_h[None, :, None] * stride_oh
+            + off_d[None, None, :] * stride_od,
+            acc_o.to(o_ptr.dtype.element_ty),
+            mask=q_mask,
         )
-        tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1, 2))
 
 
 # ---------------------------------------------------------------------------
@@ -311,15 +323,20 @@ def _gqa_sparse_decode_kernel(
     m_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
     lse_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
     acc_o = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_D), dtype=tl.float32)
-    q_ptrs = tl.make_block_ptr(
-        base=q_ptr + pid_b * stride_qn + pid_h * stride_qh,
-        shape=(gqa_group_size, head_dim),
-        strides=(stride_qh, stride_qd),
-        offsets=(0, 0),
-        block_shape=(BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(1, 0),
+    # The (BLOCK_SIZE_H, BLOCK_SIZE_D) tile may be larger than the
+    # (gqa_group_size, head_dim) block it covers, so the out-of-range lanes are
+    # masked. `off_h`/`h_mask` are reused by the output stores below.
+    off_h = tl.arange(0, BLOCK_SIZE_H)
+    h_mask = off_h < gqa_group_size
+    q = tl.load(
+        q_ptr
+        + pid_b * stride_qn
+        + pid_h * stride_qh
+        + off_h[:, None] * stride_qh
+        + off_d[None, :] * stride_qd,
+        mask=h_mask[:, None] & d_mask[None, :],
+        other=0.0,
     )
-    q = tl.load(q_ptrs, boundary_check=(0, 1), padding_option="zero")
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
@@ -371,24 +388,25 @@ def _gqa_sparse_decode_kernel(
     # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
     scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
     acc_o = acc_o * scale[:, None]
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + pid_c * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h,
-        shape=(gqa_group_size, head_dim),
-        strides=(stride_o_h, stride_o_d),
-        offsets=(0, 0),
-        block_shape=(BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(1, 0),
+    tl.store(
+        o_ptr
+        + pid_c * stride_o_c
+        + pid_b * stride_o_b
+        + pid_h * stride_o_h
+        + off_h[:, None] * stride_o_h
+        + off_d[None, :] * stride_o_d,
+        acc_o.to(o_ptr.dtype.element_ty),
+        mask=h_mask[:, None] & d_mask[None, :],
     )
-    tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1))
-    lse_ptrs = tl.make_block_ptr(
-        base=lse_ptr + pid_c * stride_l_c + pid_b * stride_l_b + pid_h * stride_l_h,
-        shape=(gqa_group_size,),
-        strides=(stride_l_h,),
-        offsets=(0,),
-        block_shape=(BLOCK_SIZE_H,),
-        order=(0,),
+    tl.store(
+        lse_ptr
+        + pid_c * stride_l_c
+        + pid_b * stride_l_b
+        + pid_h * stride_l_h
+        + off_h * stride_l_h,
+        lse_i.to(lse_ptr.dtype.element_ty),
+        mask=h_mask,
     )
-    tl.store(lse_ptrs, lse_i.to(lse_ptr.dtype.element_ty), boundary_check=(0,))
 
 
 @triton.heuristics(
@@ -423,16 +441,18 @@ def _merge_topk_attn_out_kernel(
 
     off_c = tl.arange(0, NUM_TOPK_CHUNKS)
     off_d = tl.arange(0, BLOCK_SIZE_D)
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + pid_b * stride_o_b + pid_h * stride_o_h,
-        shape=(NUM_TOPK_CHUNKS, head_dim),
-        strides=(stride_o_c, stride_o_d),
-        offsets=(0, 0),
-        block_shape=(NUM_TOPK_CHUNKS, BLOCK_SIZE_D),
-        order=(1, 0),
-    )
+    d_mask = off_d < head_dim
     lse_ptrs = lse_ptr + pid_b * stride_l_b + pid_h * stride_l_h + off_c * stride_l_c
-    o = tl.load(o_ptrs, boundary_check=(0, 1), padding_option="zero")
+    # The tile covers every chunk on axis 0, so only the head_dim axis needs a mask.
+    o = tl.load(
+        o_ptr
+        + pid_b * stride_o_b
+        + pid_h * stride_o_h
+        + off_c[:, None] * stride_o_c
+        + off_d[None, :] * stride_o_d,
+        mask=d_mask[None, :],
+        other=0.0,
+    )
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
     lse_max = tl.max(lse, axis=0)
     weights = tl.exp2(lse - lse_max)
@@ -441,7 +461,7 @@ def _merge_topk_attn_out_kernel(
     out_ptrs = (
         out_ptr + pid_b * stride_out_n + pid_h * stride_out_h + off_d * stride_out_d
     )
-    tl.store(out_ptrs, o_merged.to(out_ptr.dtype.element_ty), mask=off_d < head_dim)
+    tl.store(out_ptrs, o_merged.to(out_ptr.dtype.element_ty), mask=d_mask)
 
 
 # ---------------------------------------------------------------------------

@@ -310,15 +310,14 @@ def bf16_index_score_ragged_qk_dsv32_qblock_triton_kernel(
     for m in tl.static_range(BLOCK_M):
         if m < n_rows:
             row = q_row0 + m
-            q_block = tl.make_block_ptr(
-                base=q_ptr + row * stride_qsq,
-                shape=(H, D),
-                strides=(stride_qh, stride_qd),
-                offsets=(0, 0),
-                block_shape=(H, D),
-                order=(1, 0),
+            # The tile covers the whole (H, D), so no mask is needed.
+            q_ptrs = (
+                q_ptr
+                + row * stride_qsq
+                + tl.arange(0, H)[:, None] * stride_qh
+                + tl.arange(0, D)[None, :] * stride_qd
             )
-            q = tl.load(q_block, boundary_check=(0, 1))  # [H, D]
+            q = tl.load(q_ptrs)  # [H, D]
             w = tl.load(w_ptr + row * stride_wsq + tl.arange(0, H) * stride_wh)  # [H]
             win_m = tl.load(ke_ptr + row * stride_kesq) - ks
 

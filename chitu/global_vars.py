@@ -718,6 +718,46 @@ class SlotHandle:
         return self.get_slot_start_end_idx(self.slot_idx)
 
 
+def get_rank_cuda_device(args, rank: int) -> Optional[torch.device]:
+    """Return the CUDA device that ``rank`` should use, according to
+    ``infer.device_ids[rank]``.
+
+    Returns ``None`` when the caller should let torch pick the device by
+    itself: for the CPU op implementation, or when ``infer.device_ids`` is not
+    filled in yet (the raw config keeps it ``None`` until preprocessing
+    expands it). On Ascend, ``transfer_to_npu`` maps the returned ``cuda``
+    device to the NPU device of the same index.
+    """
+    if args.infer.op_impl == "cpu":
+        return None
+    device_ids = args.infer.device_ids
+    if device_ids is None or rank >= len(device_ids):
+        return None
+    return torch.device("cuda", device_ids[rank])
+
+
+def get_process_group_device(args, rank: int) -> Optional[torch.device]:
+    """Return the device to bind the NCCL process group to, or ``None`` to let
+    torch bind the group lazily.
+
+    torch>=2.16 binds the group to ``cuda:LOCAL_RANK % device_count`` when no
+    device is given, which is wrong for ``infer.device_ids`` mappings like
+    [2, 3]. Return this rank's device only when the lazy binding would pick a
+    different one. When both agree, return ``None``: the eager binding
+    allocates the NCCL communicator (about half a GiB, outside torch's
+    allocator) before the KV cache is sized, which shrinks the cache on
+    memory-tight setups and can force mid-generation evictions, while the lazy
+    binding allocates it from the slack after the cache.
+    """
+    device = get_rank_cuda_device(args, rank)
+    if device is None:
+        return None
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    if device.index == local_rank % torch.cuda.device_count():
+        return None
+    return device
+
+
 def set_cuda_device():
     """Set the CUDA device for the current process/thread.
 

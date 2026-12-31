@@ -1,1 +1,17 @@
+# Pin nvshmem for the DeepEP build (appended to the build requirements when the
+# `deep_ep` extra is enabled; DeepEP itself has no nvshmem version requirement).
+# The version must satisfy BOTH of these constraints:
+# - Our DeepEP fork (third_party/nvidia/DeepEP), validated on the H20 cluster:
+#   3.4.5 works; 3.5.x fails to link (`nvshmemi_ibgda_device_state_d` is defined
+#   both in DeepEP's local ibgda copy and in nvshmem's static device library);
+#   3.6.5 builds and its team pool fits DeepEP's multi-node low-latency team
+#   splits, but the graphed decode crashes with cuBLAS errors; 3.7.x exhausts
+#   its team pool (hardcoded to 7 entries, and the documented NVSHMEM_MAX_TEAMS
+#   env var does not take effect) on those splits; 3.9.x restructures the
+#   internal headers DeepEP builds against.
+# - The base image's torch, which requires its build-time nvshmem symbols:
+#   torch 2.14 (our base) pins 3.4.5, while torch 2.15+ requires a symbol that
+#   only exists in 3.6.5 and later, which is broken for DeepEP as above.
+# 3.4.5 is currently the only version satisfying both, so the base image's torch
+# must not be newer than the latest version pinning it (2.14.x).
 nvidia-nvshmem-cu13==3.4.5

@@ -17,12 +17,15 @@ import torch
 import torch.distributed
 
 from chitu.chitu_main import chitu_init, warmup_engine, start_enhanced_scheduler_service
+from chitu.boot.arg_utils import apply_multi_inst_override
 from chitu.cuda_graph import reset_cuda_graphs
+from chitu import optdep
 from chitu.serve.common import start_worker
 from chitu.serve.crash import report_and_exit
 from chitu.task import TaskPool
 from chitu.distributed.infiniband import auto_set_ib_envs
 from chitu.global_vars import (
+    get_process_group_device,
     is_classic_pd_disagg,
     is_independent_multi_inst,
     set_cuda_device,
@@ -43,7 +46,30 @@ def init_dp_scheduler(args):
     # Initialize torch.distributed (if not already initialized)
     if not torch.distributed.is_initialized():
         auto_set_ib_envs()
-        torch.distributed.init_process_group("nccl")
+        # torch>=2.16 binds an NCCL process group to `cuda:LOCAL_RANK` when no
+        # device is given, which does not follow `infer.device_ids` mappings like
+        # [2, 3]. Bind the group to this rank's device only when the lazy
+        # binding would pick a different device; see `get_process_group_device`
+        # for why the lazy binding is preferred otherwise. `args` is still the
+        # raw config here (the global args are only set inside `chitu_init`
+        # below): a multi-instance process keeps its `infer.device_ids` in
+        # `multi_inst.inst_overrides` until preprocessing merges them, so apply
+        # that override manually. The binding requires the accelerator's device
+        # type to be registered in `torch.distributed`: on Ascend that happens
+        # when `transfer_to_npu` is imported, which `chitu.optdep.torch_npu`
+        # does (a no-op elsewhere), so load it first.
+        effective_args = (
+            apply_multi_inst_override(args)
+            if args.multi_inst.inst_id is not None
+            else args
+        )
+        _ = optdep.torch_npu
+        torch.distributed.init_process_group(
+            "nccl",
+            device_id=get_process_group_device(
+                effective_args, int(os.environ.get("RANK", 0))
+            ),
+        )
 
     world_size = torch.distributed.get_world_size()
 
