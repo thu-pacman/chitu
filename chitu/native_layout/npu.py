@@ -93,6 +93,58 @@ class Packed4BitWeightNPUNative(NativeLayoutTensor):
         )
 
 
+@dataclass
+class Blockfp8WeightNPU950(NativeLayoutTensor):
+    """FP8 weight layout consumed by CANN 9's MXFP8 matmuls.
+
+    Checkpoints store ``[..., N, K]``. ``npu_quant_matmul`` and
+    ``npu_grouped_matmul`` want ``[..., K, N]``; the bytes are unchanged, so a
+    transpose is the whole conversion.
+    """
+
+    @classmethod
+    @override
+    @plum.dispatch
+    def convert_from(cls, tensor: torch.Tensor) -> "Blockfp8WeightNPU950":
+        transposed = tensor.transpose(-2, -1)
+        if transposed.device.type == "meta":
+            return cls(
+                plain_shape=tensor.shape,
+                layout_tensor=torch.empty_like(transposed),
+            )
+        return cls(
+            plain_shape=tensor.shape,
+            layout_tensor=transposed.contiguous(),
+        )
+
+
+@dataclass
+class E8M0ScaleNPU950(NativeLayoutTensor):
+    """E8M0 weight scale in the paired layout CANN expects.
+
+    The layout is shared by MXFP8 (blockfp8) and MXFP4 weights, whose scales
+    are 32-wide E8M0 groups along K. Checkpoint scales are ``[..., N, K/32]``.
+    CANN reads ``[..., K/64, N, 2]``: adjacent K scales are paired, then the N
+    and K-pair axes are swapped.
+    """
+
+    @classmethod
+    @override
+    @plum.dispatch
+    def convert_from(cls, tensor: torch.Tensor) -> "E8M0ScaleNPU950":
+        *shapes, n, k = tensor.shape
+        if k % 2 != 0:
+            raise NotImplementedError(
+                f"E8M0 scales need an even number of K groups, got {k}"
+            )
+        reshaped = tensor.reshape(*shapes, n, k // 2, 2).transpose(-3, -2)
+        if tensor.device.type == "meta":
+            layout_tensor = torch.empty_like(reshaped)
+        else:
+            layout_tensor = reshaped.contiguous()
+        return cls(plain_shape=tensor.shape, layout_tensor=layout_tensor)
+
+
 # See https://www.hiascend.com/document/detail/zh/canncommercial/82RC1/API/appdevgapi/aclpythondevg_01_0914.html
 # for the layout ID
 ACL_FORMAT_FRACTAL_NZ = 29
