@@ -6,15 +6,16 @@ from typing import Any, Sequence, Optional, Callable, Iterable, TYPE_CHECKING
 import os
 import time
 from typing_extensions import override
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from logging import getLogger
 import torch
 from enum import Enum
-from collections import deque, defaultdict
+from collections import defaultdict
 from itertools import accumulate
 
 from chitu.cuda_graph import cuda_graph_safe_cached_property
 from chitu.global_vars import get_slot_handle, get_global_args
+from chitu.kv_cache.cache_manager import MMImageRuntime, MMPagedKVCacheManager
 from chitu.kv_cache.manager_names import MAIN_CACHE_NAME, MTP_CACHE_NAME
 from chitu.static_tensor import StaticTensor
 from chitu.batched_seq_len import BatchedSeqLen, BatchedSeqLenDelta
@@ -29,7 +30,11 @@ from chitu.utils import (
     get_step_times,
     reset_step_times,
 )
-from chitu.ops import fp8_pertensor_kvcache_quant, fp8_pertoken_kvcache_quant_dsa
+from chitu.ops import (
+    append_to_paged_kv_cache,
+    fp8_pertensor_kvcache_quant,
+    fp8_pertoken_kvcache_quant_dsa,
+)
 from chitu.kv_cache.kv_cache_sync_free import state_of
 
 if TYPE_CHECKING:
@@ -448,6 +453,7 @@ class KVCacheBase:
             {}
         )  # Map from task_id to cached kvcache length of the task
         self.curr_tids: Optional[list[str]] = None  # current task ids in model run.
+        self.curr_mm_hashes: Optional[list[list[str]]] = None
 
         prefill_chunk_size_global = get_global_args().infer.prefill_chunk_size
         # prefill_chunk_size is the GLOBAL budget across all DP and CP ranks. The
@@ -541,6 +547,8 @@ class KVCacheBase:
         raise NotImplementedError()
 
     def prepare_cache_prefill(self, tasks: "PackedTasksBase"):
+        self.curr_mm_token_spans = getattr(tasks, "mm_token_spans_list", None)
+        self.curr_mm_hashes = getattr(tasks, "mm_hashes_list", None)
         if tasks.inc_hit_tokens_list:
             cached_token_lens: list[int] = [
                 self.tid_to_cached_len.get(tid, 0) + tasks.inc_hit_tokens_list[i]
@@ -1785,36 +1793,59 @@ class SingletonPagedKVCache(PagedKVCache):
         self.tid_to_cached_len[tid] = int(prefix_length)
 
 
+@dataclass
+class MMRequestState:
+    """Per-request state for multimodal embeddings and their physical pages."""
+
+    images: list[MMImageRuntime] = field(default_factory=list)
+    flat_indices: list[int] = field(default_factory=list)
+    tensor_totals: dict[str, int] = field(default_factory=dict)
+    # Logical token cursor shared by all tensor keys; None means it has not
+    # been initialized yet.
+    consumed_tokens: Optional[int] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
 class MMPagedKVCache(PagedKVCache):
-    """Paged KV cache  with multimodal chunk-consumption helpers.
+    """Paged storage for post-vision multimodal embeddings.
 
-    This class is based on `PagedKVCache` and adds the extra APIs for
-    Qwen3-VL & Qwen-3.5 multimodal cache flow.
-
-    The seq_multimodal_len_delta tracks the consumption progress of multimodal tokens in a batched manner.
+    Multimodal embedding pages are managed by ``MMPagedKVCacheManager`` and
+    keyed by multimodal input identity. A request attaches the page groups of
+    its inputs in prompt order; its consumption cursor walks the concatenated
+    real multimodal tokens. This keeps pages shareable across requests while
+    preserving chunked-prefill consumption semantics.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.free_blocks = deque(range(self.num_blocks))
-        self.req_len: dict[str, dict[str, dict[str, int]]] = {}
-        self.request_metadata: dict[str, dict[str, Any]] = {}
-        self.tid_to_multimodal_len: dict[str, int] = {}
-        self.seq_multimodal_len_delta = BatchedSeqLenDelta(
-            device=self.device,
-            max_batch_size=self.num_hot_req,
-            max_total_len=self.max_total_len,
-            max_total_delta_len=self.max_total_delta_len,
-            use_prefix_lens_static_tensor=True,
-            use_position_ids_static_tensor=True,
-            use_seq_ids_static_tensor=True,
-            use_delta_position_ids_static_tensor=True,
-            use_delta_seq_ids_static_tensor=True,
+        self.mm_cache_manager = MMPagedKVCacheManager(
+            num_blocks=self.num_blocks,
+            block_size=self.block_size,
         )
+        self.request_states: dict[str, MMRequestState] = {}
+        self._current_flat_indices: Optional[torch.Tensor] = None
+        self._current_delta_lens: list[int] = []
+
+    def request_state(self, tid: str) -> MMRequestState:
+        state = self.request_states.get(tid)
+        if state is None:
+            state = MMRequestState()
+            self.request_states[tid] = state
+        return state
+
+    def get_request_metadata(self, tid: str, default: Any = None) -> Any:
+        state = self.request_states.get(tid)
+        return default if state is None else state.metadata
+
+    def request_ids(self) -> set[str]:
+        return set(self.request_states)
 
     def realloc(self, num_blocks):
         super().realloc(num_blocks)
-        self.free_blocks = deque(range(self.num_blocks))
+        self.mm_cache_manager.realloc(self.num_blocks)
+        self.request_states.clear()
+        self._current_flat_indices = None
+        self._current_delta_lens = []
 
     def register_tensor_for_consumption(
         self,
@@ -1822,11 +1853,13 @@ class MMPagedKVCache(PagedKVCache):
         tensor_key: str,
         total_tokens: int,
     ) -> None:
-        if tid not in self.req_len:
-            self.req_len[tid] = {}
-        self.req_len[tid][tensor_key] = {
-            "total": int(total_tokens),
-        }
+        self.request_state(tid).tensor_totals[tensor_key] = int(total_tokens)
+
+    def _mm_consumed_tokens(self, tid: str) -> int:
+        state = self.request_states.get(tid)
+        if state is None or state.consumed_tokens is None:
+            return 0
+        return state.consumed_tokens
 
     def prepare_multimodal_cache_prefill(
         self, task_ids: list[str], delta_seq_len: list[int]
@@ -1834,56 +1867,64 @@ class MMPagedKVCache(PagedKVCache):
         self.curr_tids = task_ids
         tensor_key = "vision_embeds"
 
-        prev_seq_len = BatchedSeqLen(
-            [self.tid_to_multimodal_len.get(tid, 0) for tid in task_ids],
-            device=self.device,
-            use_prefix_lens_static_tensor=False,
-            use_position_ids_static_tensor=False,
-            use_seq_ids_static_tensor=False,
-        )
-        next_seq_len = BatchedSeqLen(
-            [
-                min(
-                    self.tid_to_multimodal_len.get(tid, 0) + d,
-                    self.req_len.get(tid, {}).get(tensor_key, {}).get("total", 0),
-                )
-                for tid, d in zip(task_ids, delta_seq_len)
-            ],
-            device=self.device,
-            use_prefix_lens_static_tensor=False,
-            use_position_ids_static_tensor=False,
-            use_seq_ids_static_tensor=False,
-        )
-        self.seq_multimodal_len_delta.copy_from(prev_seq_len, next_seq_len)
+        current_lens = [self._mm_consumed_tokens(tid) for tid in task_ids]
+        next_lens: list[int] = []
+        delta_lens: list[int] = []
+        for tid, current, delta in zip(task_ids, current_lens, delta_seq_len):
+            state = self.request_states.get(tid)
+            total = 0 if state is None else state.tensor_totals.get(tensor_key, 0)
+            # A request without staged features may already have a read cursor
+            # primed by a prefix-cache hit. Preserve it instead of clamping to 0.
+            next_len = min(current + delta, total) if total > 0 else current
+            next_lens.append(next_len)
+            delta_lens.append(next_len - current)
 
-        for tid, seq_len in zip(task_ids, next_seq_len.lens_list):
-            self.tid_to_multimodal_len[tid] = seq_len
+        flat_indices: list[int] = []
+        for tid, current, next_len in zip(task_ids, current_lens, next_lens):
+            if next_len <= current:
+                continue
+            state = self.request_states.get(tid)
+            request_indices = None if state is None else state.flat_indices
+            if request_indices is None or len(request_indices) < next_len:
+                raise RuntimeError(
+                    "multimodal cache has no physical mapping for the requested "
+                    f"tokens: tid={tid} cursor={current}..{next_len} "
+                    f"mapped={0 if request_indices is None else len(request_indices)}"
+                )
+            flat_indices.extend(request_indices[current:next_len])
+        self._current_flat_indices = torch.tensor(
+            flat_indices, dtype=torch.long, device=self.device
+        )
+        self._current_delta_lens = delta_lens
+
+        for tid, seq_len in zip(task_ids, next_lens):
+            self.request_state(tid).consumed_tokens = seq_len
 
     def get_consumption_progress(self, tid: str, tensor_key: str) -> int:
-        info = self.req_len.get(tid, {}).get(tensor_key)
-        if info is None:
+        state = self.request_states.get(tid)
+        if state is None:
             return 0
-        return int(info["total"])
+        return int(state.tensor_totals.get(tensor_key, 0))
 
-    def prepare_cache_for_pre_layers_prefill(
-        self,
-        task_ids: list[str],
-        chunk_sizes: list[int],
-    ):
-        """Prepare for tracking the consumption progress of multimodal tokens."""
-        self.prepare_multimodal_cache_prefill(task_ids, chunk_sizes)
-        self._upd_gpu_block_table(task_ids)
+    def seed_mm_consumption_cursor(self, tid: str, consumed_tokens: int) -> None:
+        """Seed the MM-cache read cursor after a prefix-cache hit.
+
+        The cursor is concatenated across all images in a request. A prefix hit
+        may end inside one image, so the first remaining chunk must start at the
+        matching offset instead of re-consuming features from zero.
+        """
+        state = self.request_states.get(tid)
+        if state is not None and state.consumed_tokens is not None:
+            return
+        consumed_tokens = int(consumed_tokens)
+        if consumed_tokens > 0:
+            self.request_state(tid).consumed_tokens = consumed_tokens
 
     def batched_consume_next_chunk(
         self,
         task_ids: list[str],
         tensor_keys: list[str],
-        auto_free: bool = False,
-    ) -> tuple[list[list[torch.Tensor]], list[bool]]:
-
-        delta_pos = self.seq_multimodal_len_delta.delta_position_ids_tensor_device
-        delta_seq = self.seq_multimodal_len_delta.delta_seq_ids_tensor_device
-        gpu_block_table = self.gpu_block_table.get()
+    ) -> list[list[torch.Tensor]]:
 
         local_layer_id = self.layer_id_map.to_local(0)
         kv_data_list = []
@@ -1891,15 +1932,18 @@ class MMPagedKVCache(PagedKVCache):
             kv_data = self.paged_kv_cache[tensor_key][local_layer_id]
             kv_data_list.append(kv_data)
 
-        delta_lens = self.seq_multimodal_len_delta._delta.lens_list
+        delta_lens = self._current_delta_lens
 
-        if delta_pos.numel() > 0:
-            block_indices = delta_pos // (self.block_size * self.dcp_size)
-            offset_indices = delta_pos % self.block_size
-
-            page_ids = gpu_block_table[delta_seq.long(), block_indices.long()]
-            flat_indices = page_ids.long() * self.block_size + offset_indices.long()
-
+        if sum(delta_lens) > 0:
+            if self._current_flat_indices is None:
+                raise RuntimeError("multimodal flat index mapping is not prepared")
+            if self._current_flat_indices.numel() != sum(delta_lens):
+                raise RuntimeError(
+                    "multimodal flat index mapping size mismatch: "
+                    f"mapped={self._current_flat_indices.numel()} "
+                    f"expected={sum(delta_lens)}"
+                )
+            flat_indices = self._current_flat_indices
             gathered_list = [
                 kv_data.view(-1, *kv_data.shape[2:])[flat_indices]
                 for kv_data in kv_data_list
@@ -1919,63 +1963,115 @@ class MMPagedKVCache(PagedKVCache):
                     ]
                 )
 
-        complete_flags = []
-        for i, tid in enumerate(task_ids):
-            req_info = self.req_len.get(tid, {}).get(tensor_keys[0], {})
-            total = req_info.get("total", 0)
-            consumed = self.tid_to_multimodal_len[tid]
+        return results
 
-            is_complete = consumed >= total
-            complete_flags.append(is_complete)
+    def acquire_shared_image(
+        self,
+        tid: str,
+        mm_hash: str,
+        num_tokens: int,
+        has_deepstack: bool,
+    ) -> tuple["MMImageRuntime", bool]:
+        """Attach the pages of ``mm_hash`` to ``tid``.
 
-            if is_complete and auto_free:
-                for tensor_key in tensor_keys:
-                    self.req_len.get(tid, {}).pop(tensor_key, None)
-
-        return results, complete_flags
-
-    def get_free_block(self):
-        if len(self.free_blocks) == 0:
-            raise Exception(
-                f"No more free blocks: cache manager has total {self.num_blocks} blocks, all blocks has been used."
-            )
-        idx = self.free_blocks.popleft()
-        for key in self.paged_kv_cache:
-            self.paged_kv_cache[key][:, idx] = 0
-        return idx
-
-    def num_additional_blocks_req_need(self, tid: str, target_seq_len: int) -> int:
-        """Calculates the number of additional blocks needed to store tokens up to the target sequence length.
-            Computes the difference between the blocks required for the target sequence length and the blocks
-            currently allocated to the request. The result represents how many new blocks need to be allocated
-            beyond what the request already has.
-        Args:
-            tid: Unique id of the request
-            target_seq_len: Desired total sequence length including existing tokens
-        Return:
-            Number of additional kv_cache blocks required to reach the target sequence length
+        Returns ``(runtime, needs_encode)``. The caller must write the visual
+        features when ``needs_encode`` is true and then call
+        ``write_image_features``.
         """
-        if tid in self.block_table:
-            return max(
-                0,
-                ceil_div(target_seq_len, self.block_size * self.dcp_size)
-                - len(self.block_table[tid]),
-            )
-        return max(0, ceil_div(target_seq_len, self.block_size * self.dcp_size))
+        runtime, needs_encode = self.mm_cache_manager.acquire_shared_image(
+            mm_hash=mm_hash,
+            num_tokens=num_tokens,
+            has_deepstack=has_deepstack,
+        )
+        self._attach_image_pages(tid, runtime)
+        return runtime, needs_encode
 
-    def allocate_block_for_cache(self, tasks: "PackedTasksBase"):
-        """Allocate blocks for the requests to write into cache."""
-        KVCacheBase.prepare_cache_prefill(self, tasks)
-        for tid, new_seq_len in zip(tasks.task_ids, self.seq_len_delta.new.lens_list):
-            if tid not in self.block_table:
-                self.block_table[tid] = []
+    def acquire_private_image(
+        self, tid: str, num_tokens: int, has_deepstack: bool
+    ) -> "MMImageRuntime":
+        """Attach request-owned pages for callers without per-image hashes."""
+        runtime = self.mm_cache_manager.acquire_private_image(
+            num_tokens=num_tokens,
+            has_deepstack=has_deepstack,
+        )
+        self._attach_image_pages(tid, runtime)
+        return runtime
 
-            # Allocate blocks for the request
-            needs_blocks = self.num_additional_blocks_req_need(tid, new_seq_len)
-            self.block_table[tid].extend(
-                [self.get_free_block() for _ in range(needs_blocks)]
+    def _attach_image_pages(self, tid: str, runtime: "MMImageRuntime") -> None:
+        state = self.request_state(tid)
+        block_size = self.block_size
+        for token_index in range(runtime.num_tokens):
+            page_id = runtime.page_ids[token_index // block_size]
+            state.flat_indices.append(page_id * block_size + token_index % block_size)
+        state.images.append(runtime)
+
+    def write_image_features(
+        self,
+        runtime: "MMImageRuntime",
+        vision_embeds: torch.Tensor,
+        deepstack_embeds: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Write one image's features into its shared pages and mark it ready."""
+        num_tokens = int(vision_embeds.shape[0])
+        if num_tokens != runtime.num_tokens:
+            raise ValueError(
+                f"vision embedding token count mismatch: got {num_tokens}, "
+                f"expected {runtime.num_tokens} for {runtime.mm_hash}"
             )
-        self._upd_gpu_block_table(tasks.task_ids)
+        if deepstack_embeds is not None and deepstack_embeds.numel() == 0:
+            deepstack_embeds = None
+        if runtime.has_deepstack and deepstack_embeds is None:
+            raise ValueError(
+                f"image {runtime.mm_hash} was allocated with DeepStack embeds, "
+                "but none were provided"
+            )
+        if not runtime.has_deepstack and deepstack_embeds is not None:
+            raise ValueError(
+                f"image {runtime.mm_hash} was allocated without DeepStack embeds, "
+                "but some were provided"
+            )
+        if deepstack_embeds is not None:
+            if "deepstack_embeds" not in self.paged_kv_cache:
+                raise ValueError(
+                    "received DeepStack embeddings, but the multimodal cache has no "
+                    "deepstack_embeds tensor"
+                )
+            expected_shape = tuple(self.shape_per_token_dict["deepstack_embeds"])
+            if tuple(deepstack_embeds.shape[1:]) != expected_shape:
+                raise ValueError(
+                    "DeepStack embedding shape mismatch: "
+                    f"got {tuple(deepstack_embeds.shape[1:])}, expected {expected_shape}"
+                )
+
+        for kv in self.paged_kv_cache.values():
+            kv[:, runtime.page_ids] = 0
+
+        device = vision_embeds.device
+        page_table = torch.tensor(
+            runtime.page_ids, dtype=torch.int32, device=device
+        ).unsqueeze(0)
+        position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+        seq_ids = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        accessor = self.get_accessor(layer_id=0)
+
+        append_to_paged_kv_cache(
+            kv_cache=accessor.kv["vision_embeds"],
+            page_table=page_table,
+            this_kv=vision_embeds.contiguous(),
+            delta_position_ids=position_ids,
+            delta_seq_ids=seq_ids,
+            use_i64_offsets=self.use_i64_offsets,
+        )
+        if deepstack_embeds is not None:
+            append_to_paged_kv_cache(
+                kv_cache=accessor.kv["deepstack_embeds"],
+                page_table=page_table,
+                this_kv=deepstack_embeds.contiguous(),
+                delta_position_ids=position_ids,
+                delta_seq_ids=seq_ids,
+                use_i64_offsets=self.use_i64_offsets,
+            )
+        self.mm_cache_manager.mark_image_ready(runtime)
 
     @override
     def prepare_cache_prefill(self, tasks: "PackedTasksBase"):
@@ -1999,28 +2095,13 @@ class MMPagedKVCache(PagedKVCache):
     ) -> None:
         pass
 
-    def free_req_cache_blocks(self, tid: str):
-        for block_id in self.block_table[tid]:
-            self.free_blocks.append(block_id)
-        del self.block_table[tid]
-
     @override
     def finalize_cache_all_decode(self, tasks: "PackedTasksBase"):
         KVCacheBase.finalize_cache_all_decode(self, tasks)
         for tid in tasks.task_ids:
-            # NOTE: no tid_to_cached_len check here, because the base call just
-            # popped it.
-            if tid not in self.tid_to_multimodal_len:
-                # text-only request
-                continue
-            if tid in self.block_table:
-                self.free_req_cache_blocks(tid)
-            self.req_len.pop(tid, None)
-            self.request_metadata.pop(tid, None)
-            self.finalize_cache_all_decode_multimodal(tid)
-
-    def finalize_cache_all_decode_multimodal(self, tid: str):
-        del self.tid_to_multimodal_len[tid]
+            state = self.request_states.pop(tid, None)
+            if state is not None:
+                self.mm_cache_manager.release_images(state.images)
 
 
 class DenseKVCache(KVCacheBase):

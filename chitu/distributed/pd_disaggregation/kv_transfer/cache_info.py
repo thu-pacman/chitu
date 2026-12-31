@@ -135,6 +135,7 @@ def collect_rank_cache_infos(session_id: str) -> RankCacheInfos:
     from chitu.backend import Backend
     from chitu.distributed.parallel_state import get_tp_group, get_pcp_group
     from chitu.kv_cache.kv_cache import PagedKVCache
+    from chitu.kv_cache.manager_names import NON_TRANSFERABLE_CACHE_NAMES
 
     per_rank = RankCacheInfos(session_id=session_id)
     args = get_global_args()
@@ -146,7 +147,9 @@ def collect_rank_cache_infos(session_id: str) -> RankCacheInfos:
         group = get_tp_group()
     rank, gsize = int(group.rank_in_group), int(group.group_size)
 
-    for cache in Backend.cache_dict.values():
+    for cache_name, cache in Backend.cache_dict.items():
+        if cache_name in NON_TRANSFERABLE_CACHE_NAMES:
+            continue
         if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
             continue
         if cache.dcp_size > 1:

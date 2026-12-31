@@ -184,6 +184,9 @@ class PDTestConfig:
     req_num: int = MISSING  # number of test requests
     req_timeout: float = MISSING  # per-request timeout (seconds)
     output_len: int = MISSING  # max_new_tokens for each test request
+    # Multimodal prefix-cache test: alternate two images, each followed by a
+    # shared text prefix and a generic question.
+    multimodal: bool = MISSING
     # Phone-book test: every request carries a long phone book (same body, a
     # different entry asked each time) and the reply must contain that entry's
     # number. Supersedes the `enable == 2` shared system prompt, and needs

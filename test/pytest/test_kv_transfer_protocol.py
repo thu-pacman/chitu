@@ -181,6 +181,7 @@ class TestPrefillDone:
             req_id="done-1",
             first_token=101,
             num_hit_tokens=512,
+            mm_rope_delta=37,
         )
         packed = ProtocolSerializer.pack(msg)
         unpacked = ProtocolSerializer.unpack(packed)
@@ -188,6 +189,7 @@ class TestPrefillDone:
         assert unpacked.req_id == "done-1"
         assert unpacked.first_token == 101
         assert unpacked.num_hit_tokens == 512
+        assert unpacked.mm_rope_delta == 37
 
     def test_zero_values(self):
         msg = PrefillDone(req_id="cold", first_token=0, num_hit_tokens=0)
@@ -195,6 +197,7 @@ class TestPrefillDone:
         unpacked = ProtocolSerializer.unpack(packed)
         assert unpacked.first_token == 0
         assert unpacked.num_hit_tokens == 0
+        assert unpacked.mm_rope_delta is None
 
 
 class TestProtocolDispatcher:

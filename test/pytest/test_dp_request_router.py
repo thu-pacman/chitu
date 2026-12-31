@@ -36,6 +36,7 @@ def _build_router(
                     "max_seq_len": 8192,
                     "enable_prefix_caching": True,
                     "max_top_k_samples": 50,
+                    "mtp_size": 1,
                 },
                 "multi_inst": {
                     "n_insts": len(max_seq_lens),
@@ -189,6 +190,28 @@ def test_prefix_routing_checks_first_block_at_each_cache_block_size():
     ) as build:
         assert policy.select_scheduler(req, eligible_ids=[0, 1, 2]) == 1
         build.assert_called_once_with(req, 1)
+
+
+def test_router_block_hashes_match_cache_manager_mm_identity_chain():
+    policy = _build_router().policy
+    policy.instances_block_size[0] = 4
+    req = types.SimpleNamespace(
+        request_id="req-mm-hash",
+        prompt_tokens=[1, 2, 3, 4, 99, 99, 6, 7],
+        mm_fingerprint="image-a",
+        mm_placeholder_token_ids=(99,),
+        prefix_cache_shareable=True,
+    )
+
+    router_hashes = policy.build_req_block_hashes(req, local_instance_id=0)
+    builder = BlockIdentityChainBuilder("__pytest_router_mm_hash__", 4)
+    cache_identities = builder.make_identity_chain_from_tokens(
+        req.prompt_tokens,
+        mm_fingerprint=req.mm_fingerprint,
+        mm_placeholder_token_ids=req.mm_placeholder_token_ids,
+    )
+
+    assert router_hashes == [identity.blk_hash for identity in cache_identities]
 
 
 def test_remember_req_and_insert_req_blocks_and_forget_req():

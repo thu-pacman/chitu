@@ -41,7 +41,7 @@ from chitu.cp_linear_attention import segment_affine_transition
 from chitu.device_type import has_accelerator
 from chitu.dsa_indexer_backend import DSAIndexer
 from chitu.global_vars import get_global_args
-from chitu.kv_cache import KVCacheBase
+from chitu.kv_cache import KVCacheBase, MMPagedKVCache
 from chitu.lazy import eval_lazy
 from chitu.models.mm_cache_mixin_qwen_vl import QwenVLMmCacheCoreMixin
 from chitu.models.model import (
@@ -1421,6 +1421,11 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             self.vision_config is not None
             and not get_global_args().infer.language_model_only
         )
+        if getattr(get_global_args().multi_inst, "role", None) == "decode":
+            # Decode-only PD instances receive text KV from Prefill and never
+            # run the vision tower. Skipping it also lets them run without an
+            # MMPagedKVCache, which is P-local by design.
+            self.enable_vision = False
         if get_cp_context().pcp_size > 1:
             infer = get_global_args().infer
             if mla_absorb != "absorb-kv-only":
@@ -1470,7 +1475,7 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             **kwargs,
         )
 
-        self.mm_cache = cache_dict.get("multimodal")
+        self.mm_cache: Optional[MMPagedKVCache] = cache_dict.get("multimodal")
         if self.enable_vision and self.pp_stage == 0:
             if self.mm_cache is None:
                 raise ValueError(
@@ -1779,35 +1784,18 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             # Every destination request is already staged — a later chunk.
             return
 
-        feature_splits = self.get_image_features(pixel_values, grid_thw)
-
-        # Map per-image features to requests. Ambiguous packings are rejected
-        # rather than guessed (same rules as the Qwen3-VL path): single request
-        # with N images, N images mapped to the requests that need them, or a
-        # batch with exactly one image per request.
-        if len(curr_tids) == 1:
-            mapping = [0] * len(feature_splits)
-        elif len(feature_splits) == len(req_indices) and len(req_indices) > 0:
-            mapping = list(req_indices)
-        elif len(feature_splits) == len(curr_tids):
-            mapping = list(range(len(curr_tids)))
-        else:
-            raise ValueError(
-                f"Chunked multimodal prefill needs an unambiguous mapping from "
-                f"images to requests: batch_size={len(curr_tids)}, "
-                f"images={len(feature_splits)}, candidate_requests={len(req_indices)}. "
-                f"Supported: single request with N images, images mapped to the "
-                f"requests that need them in this chunk, or one image per request."
-            )
-
-        per_req_feats: dict[str, list[torch.Tensor]] = {}
-        for split_idx, req_idx in enumerate(mapping):
-            per_req_feats.setdefault(curr_tids[req_idx], []).append(
-                feature_splits[split_idx]
-            )
-
-        self._write_vision_to_mm_cache(
-            kind="image", per_req_feats=per_req_feats, per_req_ds={}
+        if not req_indices:
+            return
+        self._prepare_vision_cache(
+            pixel_values=pixel_values,
+            grid_thw=grid_thw,
+            req_ids=curr_tids,
+            req_indices=req_indices,
+            kind="image",
+            encode_images=lambda miss_pixels, miss_grid: (
+                list(self.get_image_features(miss_pixels, miss_grid)),
+                None,
+            ),
         )
 
     @override
@@ -1841,6 +1829,11 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             # task), so there is nothing to stage or consume here.
             return inputs_embeds
 
+        if not bool((input_ids_flat == self.media_placeholder_token_id).any()):
+            # No media positions in this chunk: the vision tower output cannot
+            # be consumed here, and a later chunk that carries pads will run it.
+            return inputs_embeds
+
         curr_tids = getattr(self.cache_dict["main"], "curr_tids", None) or []
         if len(curr_tids) == 0:
             return inputs_embeds
@@ -1868,6 +1861,9 @@ class TransformerKimiK3(QwenVLMmCacheCoreMixin, TransformerDeepSeekV3):
             seq_ids=seq_ids,
             input_ids_flat=input_ids_flat,
             tensor_keys=["vision_embeds"],
+            prefix_consumed_tokens=self._prefix_consumed_multimodal_tokens(
+                list(curr_tids)
+            ),
         )
         if vis_pos is not None and vis_pos.numel() > 0:
             if vis_cat is None or vis_cat.shape[0] != vis_pos.numel():

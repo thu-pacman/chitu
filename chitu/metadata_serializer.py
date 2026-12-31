@@ -29,12 +29,19 @@ from chitu.tool_call.type_def import ToolCallParams, ResponseFormatParams
 logger = getLogger(__name__)
 
 
+# Marker used by ``UserRequest.from_dict`` to distinguish a serialized tensor
+# from an ordinary dict-valued request field. Only the encoder's own dicts carry
+# it, so decoding stays unambiguous even if a future request field is a dict.
+TENSOR_MSGPACK_MARKER = "__chitu_tensor__"
+
+
 def _tensor_to_msg(tensor: "torch.Tensor") -> Dict[str, Any]:
     """Serialize a CPU tensor into a msgpack-friendly dict (shape/dtype/bytes)."""
     import numpy as np
 
     arr = tensor.detach().cpu().numpy()
     return {
+        TENSOR_MSGPACK_MARKER: True,
         "shape": list(arr.shape),
         "dtype": str(arr.dtype),
         "data": arr.tobytes(),
@@ -347,6 +354,12 @@ class MetadataSerializer:
             tasks_data = []
             for task in tasks.tasks:
                 task_data: Dict[str, Any] = {"task_id": task.task_id}
+                # The MRoPE offset is produced by Prefill after the Decode task
+                # may already exist on worker ranks, so send it on every
+                # metadata hop rather than only the first task transmission.
+                mm_rope_delta = getattr(task, "mm_rope_delta", None)
+                if mm_rope_delta is not None:
+                    task_data["mm_rope_delta"] = int(mm_rope_delta)
 
                 # 判断是否是新任务
                 is_new_task = task.task_id in new_task_ids_set
@@ -373,6 +386,17 @@ class MetadataSerializer:
                                 task.pixel_values
                             )
                             task_data["grid_thw"] = _tensor_to_msg(task.grid_thw)
+                        task_data["mm_fingerprint"] = task.mm_fingerprint
+                        task_data["mm_hashes"] = list(task.mm_hashes)
+                        task_data["mm_token_spans"] = [
+                            [int(start), int(end)] for start, end in task.mm_token_spans
+                        ]
+                        task_data["mm_placeholder_token_ids"] = list(
+                            task.mm_placeholder_token_ids
+                        )
+                        task_data["prefix_cache_shareable"] = bool(
+                            task.prefix_cache_shareable
+                        )
                     # Grammar constraint params (tool call or response_format):
                     # new tasks must carry them, and they must not be tied to
                     # include_tokens — configs like full-prefix-hit-to-Decode
@@ -442,6 +466,10 @@ class MetadataSerializer:
             msg_dict["inc_hit_tokens_list"] = tasks.inc_hit_tokens_list
         if tasks.prefix_lens:
             msg_dict["prefix_lens"] = tasks.prefix_lens
+        if tasks.mm_token_spans_list:
+            msg_dict["mm_token_spans_list"] = tasks.mm_token_spans_list
+        if tasks.mm_hashes_list:
+            msg_dict["mm_hashes_list"] = tasks.mm_hashes_list
 
         # 序列化
         return msgpack.packb(msg_dict, use_bin_type=True)
@@ -492,6 +520,8 @@ class MetadataSerializer:
                 new_cache_ids_list=msg_dict.get("new_cache_ids_list", []),
                 inc_hit_tokens_list=msg_dict.get("inc_hit_tokens_list", []),
                 prefix_lens=msg_dict.get("prefix_lens", []),
+                mm_token_spans_list=msg_dict.get("mm_token_spans_list", []),
+                mm_hashes_list=msg_dict.get("mm_hashes_list", []),
                 num_tokens=num_tokens,
                 has_outputs=msg_dict.get("has_outputs", []),
             )
@@ -526,6 +556,8 @@ class MetadataSerializer:
                     task_id, task_data, task_type=task_type
                 )
                 TaskPool.add(task)
+            if "mm_rope_delta" in task_data:
+                task.mm_rope_delta = int(task_data["mm_rope_delta"])
 
             # Prefill
             if "consumed_req_tokens" in task_data:
@@ -554,6 +586,8 @@ class MetadataSerializer:
         packed_tasks.new_cache_ids_list = msg_dict.get("new_cache_ids_list", [])
         packed_tasks.inc_hit_tokens_list = msg_dict.get("inc_hit_tokens_list", [])
         packed_tasks.prefix_lens = msg_dict.get("prefix_lens", [])
+        packed_tasks.mm_token_spans_list = msg_dict.get("mm_token_spans_list", [])
+        packed_tasks.mm_hashes_list = msg_dict.get("mm_hashes_list", [])
 
         return payload_type, packed_tasks, slot_idx, extra_info
 
@@ -598,6 +632,18 @@ class MetadataSerializer:
         if "pixel_values" in task_data:
             task.pixel_values = _tensor_from_msg(task_data["pixel_values"])
             task.grid_thw = _tensor_from_msg(task_data["grid_thw"])
+        task.mm_fingerprint = task_data.get("mm_fingerprint")
+        task.mm_hashes = tuple(task_data.get("mm_hashes", ()))
+        task.mm_token_spans = tuple(
+            (int(span[0]), int(span[1])) for span in task_data.get("mm_token_spans", [])
+        )
+        task.mm_placeholder_token_ids = tuple(
+            int(token_id) for token_id in task_data.get("mm_placeholder_token_ids", [])
+        )
+        task.prefix_cache_shareable = bool(
+            task_data.get("prefix_cache_shareable", True)
+        )
+        task.mm_rope_delta = task_data.get("mm_rope_delta")
         if task_type in (TaskType.Prefill, TaskType.Decode):
             task.task_type = task_type
         return task

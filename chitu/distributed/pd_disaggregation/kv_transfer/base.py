@@ -34,6 +34,7 @@ from chitu.distributed.infiniband import detect_ib_devices
 from chitu.log_categories import LogCategory, get_category_logger
 from chitu.distributed.coordinator import set_value, get_value
 from chitu.kv_cache.kv_cache import PagedKVCache
+from chitu.kv_cache.manager_names import NON_TRANSFERABLE_CACHE_NAMES
 from .cache_info import CacheInfo, RankCacheInfos, InstanceCacheInfos
 from .cache_info import (
     collect_rank_cache_infos,
@@ -160,7 +161,9 @@ class KVManagerBase:
         if torch.cuda.is_available():
             set_cuda_device()
 
-        for cache in Backend.cache_dict.values():
+        for name, cache in Backend.cache_dict.items():
+            if name in NON_TRANSFERABLE_CACHE_NAMES:
+                continue
             if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
                 continue
             for _, tensor, _ in cache.iter_transfer_tensors():

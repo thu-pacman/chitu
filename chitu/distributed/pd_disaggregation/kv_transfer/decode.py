@@ -8,6 +8,7 @@ import numpy as np
 
 from chitu.backend import Backend
 from chitu.kv_cache.kv_cache import PagedKVCache, SingletonPagedKVCache
+from chitu.kv_cache.manager_names import NON_TRANSFERABLE_CACHE_NAMES
 from chitu.serve.crash import report_and_exit
 from chitu.testing.exception import (
     test_inject_exception_mark_prefill_failed,
@@ -144,6 +145,8 @@ class KVManagerDecode(KVManagerBase):
         info.recv_bytes = 0
 
         for cache_name, cache in Backend.cache_dict.items():
+            if cache_name in NON_TRANSFERABLE_CACHE_NAMES:
+                continue
             assert isinstance(cache, PagedKVCache)
             new_block_ids = info.cache_manager_new_block_ids[cache.manager_name]
 
@@ -288,6 +291,14 @@ class KVManagerDecode(KVManagerBase):
             )
             return
 
+        if msg.mm_rope_delta is not None:
+            task = TaskPool.pool.get(msg.req_id)
+            if task is not None:
+                task.mm_rope_delta = int(msg.mm_rope_delta)
+                req = getattr(task, "req", None)
+                if req is not None:
+                    req.mm_rope_delta = int(msg.mm_rope_delta)
+
         info.first_token = msg.first_token
         info.num_hit_tokens = msg.num_hit_tokens
         info.is_prefill_done = True
@@ -318,6 +329,8 @@ class KVManagerDecode(KVManagerBase):
         remote_dists = self.remote_cache_dists[prefill_inst_id]
 
         for cache_name, cache in Backend.cache_dict.items():
+            if cache_name in NON_TRANSFERABLE_CACHE_NAMES:
+                continue
             assert isinstance(cache, PagedKVCache)
             full_block_ids = info.cache_new_block_ids[cache_name]
             transfer_block_ids = info.cache_transfer_block_ids.get(cache_name, [])

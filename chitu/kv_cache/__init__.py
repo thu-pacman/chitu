@@ -41,6 +41,7 @@ from chitu.kv_cache.kv_cache import (
     PagedKVCache,
     SingletonPagedKVCache,
     MMPagedKVCache,
+    MMRequestState,
     DenseKVCache,
     DeepSeekV4DenseKVCache,
     DeepSeekV4PagedKVCache,
@@ -55,4 +56,6 @@ from chitu.kv_cache.cache_manager import (
     DeepSeekV4SlidingKVCacheManager,
     DeepSeekV4CompressedKVCacheManager,
     SingletonPagedKVCacheManager,
+    MMPagedKVCacheManager,
+    MMImageRuntime,
 )

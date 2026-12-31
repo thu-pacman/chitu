@@ -16,6 +16,7 @@ import zmq
 from chitu.utils import DaemonThreadPoolExecutor
 from chitu.backend import Backend
 from chitu.kv_cache.kv_cache import PagedKVCache, SingletonPagedKVCache
+from chitu.kv_cache.manager_names import NON_TRANSFERABLE_CACHE_NAMES
 from chitu.global_vars import get_global_args
 from chitu.serve.crash import report_and_exit
 from chitu.distributed.parallel_state import get_world_group
@@ -217,7 +218,9 @@ class KVManagerPrefill(KVManagerBase):
         as usual.
         """
         send_buffers = TransferBuffers()
-        for cache in Backend.cache_dict.values():
+        for cache_name, cache in Backend.cache_dict.items():
+            if cache_name in NON_TRANSFERABLE_CACHE_NAMES:
+                continue
             if isinstance(cache, PagedKVCache) and cache.dcp_size > 1:
                 raise TypeError("Decode CP is not allowed inPrefill instance")
             if not isinstance(cache, PagedKVCache) or cache.paged_kv_cache is None:
@@ -655,6 +658,7 @@ class KVManagerPrefill(KVManagerBase):
                             first_token=info.first_token,
                             num_hit_tokens=info.num_hit_tokens,
                             input_cached_tokens=task.req.num_hit_tokens,
+                            mm_rope_delta=getattr(task, "mm_rope_delta", None),
                             rank_bytes=info.rank_bytes,
                             trace_dict=(
                                 {} if info.trace is None else info.trace.dump()

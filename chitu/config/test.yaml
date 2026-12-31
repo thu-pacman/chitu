@@ -7,6 +7,9 @@ pd_test:
   req_num: 8
   req_timeout: 300
   output_len: 128
+  # Multimodal prefix-cache test: alternate two images, each followed by a
+  # shared text prefix and a generic question.
+  multimodal: false
   # Long prompt per request (a phone book), with the answer checked at the end.
   # See chitu/testing/phonebook.py.
   phonebook: false

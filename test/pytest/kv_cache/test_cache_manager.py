@@ -1102,3 +1102,61 @@ class TestBlockBuilderInterfaces:
         assert identities[0].blk_hash is not None
         assert identities[1].pre_blk_hash == identities[0].blk_hash
         assert identities[0].blk_hash in builder.hashed_block_pool
+
+
+class TestMultimodalPrefixCache:
+    def _make_task(
+        self,
+        request_id: str,
+        tokens: list[int],
+        mm_fingerprint: str,
+        *,
+        prefix_cache_shareable: bool = True,
+    ) -> Task:
+        req = UserRequest.create_mock(
+            input_len=len(tokens), request_id=request_id, enable_thinking=False
+        )
+        req.prompt_tokens = list(tokens)
+        req.prompt_len = len(tokens)
+        req.mm_fingerprint = mm_fingerprint
+        req.mm_token_spans = ((4, 8),)
+        req.mm_placeholder_token_ids = (99,)
+        req.prefix_cache_shareable = prefix_cache_shareable
+        return Task(request_id, req)
+
+    def _manager(self) -> PagedKVCacheManager:
+        return PagedKVCacheManager(
+            num_blocks=100,
+            num_hot_req=10,
+            max_seq_len=2048,
+            dp_rank=0,
+            block_size=4,
+            enable_prefix_caching=True,
+        )
+
+    def test_same_image_reuses_image_blocks_but_different_image_does_not(self):
+        manager = self._manager()
+        tokens = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8]
+
+        first = self._make_task("first", tokens, "image-a")
+        manager.prepare_metadata_before_prefill(first)
+
+        same_image = self._make_task("same-image", tokens, "image-a")
+        assert manager.num_cached_blocks(same_image) == 3
+
+        different_image = self._make_task("different-image", tokens, "image-b")
+        # Block 0 is pure text before the image, so it remains shareable. The
+        # image block and the following text block must not match.
+        assert manager.num_cached_blocks(different_image) == 1
+
+    def test_unsafe_multimodal_request_does_not_reuse_or_publish_blocks(self):
+        manager = self._manager()
+        tokens = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8]
+
+        unsafe = self._make_task(
+            "unsafe", tokens, "image-a", prefix_cache_shareable=False
+        )
+        manager.prepare_metadata_before_prefill(unsafe)
+
+        following = self._make_task("following", tokens, "image-a")
+        assert manager.num_cached_blocks(following) == 0

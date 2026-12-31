@@ -15,6 +15,7 @@ from chitu.kv_cache import (
     NONE_BLK_HASH,
     TokenBlock,
 )
+from chitu.kv_cache.prefix_caching import make_block_mm_fingerprints
 
 _BUILDER_NAME = "__pytest_token_block__"
 _BLOCK_SIZE = 4
@@ -109,3 +110,58 @@ def test_token_block_len_full_block():
     identity = builder.make_identity([1, 2, 3, 4], NONE_BLK_HASH)
     block = TokenBlock(identity=identity, runtime=BlockRuntime())
     assert len(block) == _BLOCK_SIZE
+
+
+def test_mm_fingerprint_only_attached_to_blocks_with_image_placeholder():
+    ids = (99,)
+    assert (
+        make_block_mm_fingerprints(
+            [1, 2, 3, 4],
+            mm_fingerprint="image-a",
+            mm_placeholder_token_ids=ids,
+        )
+        == ()
+    )
+    assert make_block_mm_fingerprints(
+        [1, 99, 3, 4],
+        mm_fingerprint="image-a",
+        mm_placeholder_token_ids=ids,
+    ) == ("image-a",)
+
+
+def test_same_image_tokens_different_image_fingerprint_do_not_reuse_block():
+    builder = BlockIdentityChainBuilder.acquire(_BUILDER_NAME, _BLOCK_SIZE)
+    image_a = builder.make_identity(
+        [1, 99, 3, 4], NONE_BLK_HASH, block_mm_fingerprints=("image-a",)
+    )
+    image_b = builder.make_identity(
+        [1, 99, 3, 4], NONE_BLK_HASH, block_mm_fingerprints=("image-b",)
+    )
+    image_a_again = builder.make_identity(
+        [1, 99, 3, 4], NONE_BLK_HASH, block_mm_fingerprints=("image-a",)
+    )
+
+    assert image_a.blk_hash != image_b.blk_hash
+    assert image_a is image_a_again
+
+
+def test_text_prefix_before_image_stays_shareable_for_different_images():
+    builder = BlockIdentityChainBuilder.acquire(_BUILDER_NAME, _BLOCK_SIZE)
+    tokens = [1, 2, 3, 4, 99, 99, 99, 99, 6, 7, 8, 9]
+    ids = (99,)
+    chain_a = builder.make_identity_chain_from_tokens(
+        tokens,
+        mm_fingerprint="image-a",
+        mm_placeholder_token_ids=ids,
+    )
+    chain_b = builder.make_identity_chain_from_tokens(
+        tokens,
+        mm_fingerprint="image-b",
+        mm_placeholder_token_ids=ids,
+    )
+
+    # Block 0 is pure text before the image and must keep the same identity.
+    assert chain_a[0].blk_hash == chain_b[0].blk_hash
+    # Block 1 contains image placeholders, and block 2 inherits its chain hash.
+    assert chain_a[1].blk_hash != chain_b[1].blk_hash
+    assert chain_a[2].blk_hash != chain_b[2].blk_hash

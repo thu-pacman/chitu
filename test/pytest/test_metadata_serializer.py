@@ -219,6 +219,28 @@ class TestTPDispatch:
         )
         assert out.prefix_lens == base.prefix_lens
 
+    def test_prefill_roundtrip_keeps_mm_hashes(
+        self, prefill_task_factory, record_benchmark
+    ):
+        from chitu.metadata_serializer import MetadataSerializer
+        from chitu.task import PackedTasks
+
+        task = prefill_task_factory("00000091", [1, 2, 3, 4], consumed=0)
+        task.mm_hashes = ("image-a", "image-b")
+        packed = PackedTasks([], tasks=[task])
+
+        serializer = MetadataSerializer(mode="TP")
+
+        def roundtrip():
+            data = serializer.serialize_metadata(packed)
+            return serializer.deserialize_metadata(data)
+
+        _, out, _, _ = record_benchmark.run(
+            roundtrip, num_tasks=1, impl="tp_prefill_mm_hashes"
+        )
+
+        assert out.mm_hashes_list == [["image-a", "image-b"]]
+
     def test_empty_prefill(self, configured_packed_tasks_base, record_benchmark):
         """TP Empty Prefill"""
         from chitu.metadata_serializer import MetadataSerializer
@@ -528,6 +550,29 @@ class TestDPDispatchWithTask:
         TaskPool.remove("000000de")
         _, out, _, _ = MetadataSerializer(mode="DP").deserialize_metadata(first_data)
         assert out.pixel_values and out.pixel_values[0].shape == (6, 588)
+
+    def test_pd_decode_carries_mm_rope_delta(
+        self, decode_task_factory, cleanup_task_pool
+    ):
+        """A Decode worker builds its Task from metadata alone, so the MRoPE
+        offset must ride the new-task fields rather than only ``task.req``."""
+        from chitu.metadata_serializer import MetadataSerializer, MetadataConfig
+        from chitu.task import PackedTasks, TaskPool
+
+        task = decode_task_factory("000000df", [10, 20, 30])
+        task.mm_rope_delta = 11
+        packed = PackedTasks([], tasks=[task])
+
+        serializer = MetadataSerializer(mode="DP")
+        data = serializer.serialize_metadata(
+            packed, config=MetadataConfig.for_pd_decode_rank()
+        )
+        msg = msgpack.unpackb(data, raw=False)
+        assert msg["tasks"][0]["mm_rope_delta"] == 11
+
+        TaskPool.remove("000000df")
+        _, out, _, _ = MetadataSerializer(mode="DP").deserialize_metadata(data)
+        assert out.tasks[0].mm_rope_delta == 11
 
 
 # ============================================================================
