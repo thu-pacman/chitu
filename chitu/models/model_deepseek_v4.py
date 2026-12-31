@@ -26,6 +26,7 @@ from chitu.kv_cache import (
     PagedKVCacheAccessor,
 )
 from chitu.global_vars import get_global_args
+from chitu.lazy import eval_lazy
 from chitu.models.model import (
     Attention,
     MoeGate,
@@ -760,7 +761,9 @@ class CompressorDeepSeekV4(nn.Module):
         values = values_b.squeeze(0)
 
         if self.use_hadamard:
-            values = hadamard_transform(values, scale=values.size(-1) ** -0.5)
+            values = eval_lazy(
+                hadamard_transform(values, scale=values.size(-1) ** -0.5)
+            )
 
         self._write_kv_cache_flat(
             write_cache_slots,
@@ -972,8 +975,8 @@ class CompressorDeepSeekV4(nn.Module):
         out_kv_typed = out_kv_b.squeeze(0)
 
         if self.use_hadamard:
-            out_kv_typed = hadamard_transform(
-                out_kv_typed, scale=out_kv_typed.size(-1) ** -0.5
+            out_kv_typed = eval_lazy(
+                hadamard_transform(out_kv_typed, scale=out_kv_typed.size(-1) ** -0.5)
             )
 
         # ---- final cache write: shared for torch and Triton backends ----
@@ -1410,7 +1413,7 @@ class IndexerDeepSeekV4(DeepSeekV4IndexProjections):
             self.freqs_cis[query_positions.reshape(-1)],
             rope_dim=rope_dim,
         )
-        q = hadamard_transform(q, scale=q.size(-1) ** -0.5)
+        q = eval_lazy(hadamard_transform(q, scale=q.size(-1) ** -0.5))
 
         self.compressor.forward_decode_mtp(
             x,
@@ -1499,7 +1502,9 @@ class IndexerDeepSeekV4(DeepSeekV4IndexProjections):
             self.freqs_cis[query_positions],
             rope_dim=rope_dim,
         )
-        q = hadamard_transform(q_batched, scale=q_batched.size(-1) ** -0.5).squeeze(0)
+        q = eval_lazy(
+            hadamard_transform(q_batched, scale=q_batched.size(-1) ** -0.5)
+        ).squeeze(0)
 
         self.compressor._forward_prefill(
             x,
@@ -1577,7 +1582,7 @@ class IndexerDeepSeekV4(DeepSeekV4IndexProjections):
         self.compressor.freqs_cis = self.freqs_cis
         q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
         apply_rotary_emb_v4(q, freqs_cis, rope_dim=rope_dim)
-        q = hadamard_transform(q, scale=q.size(-1) ** -0.5)
+        q = eval_lazy(hadamard_transform(q, scale=q.size(-1) ** -0.5))
         self.compressor(
             x,
             [start_pos],

@@ -507,12 +507,12 @@ class AttentionKimiK3(AttentionDeepSeekV3):
         return self.o_proj(out).view(n_tokens, -1)
 
     @override
-    def forward(self, x, freqs_cis, is_mtp=False):
+    def forward(self, x, freqs_cis, is_mtp=False, *, x_quant=None):
         cp = get_cp_context()
         delta = self.cache.get_seq_len_delta(is_mtp)
         cp_active_prefill = cp.step_active and not delta.is_decode_stage
         if not cp_active_prefill:
-            return super().forward(x, freqs_cis, is_mtp=is_mtp)
+            return super().forward(x, freqs_cis, is_mtp=is_mtp, x_quant=x_quant)
         if self.mla_absorb != "absorb-kv-only":
             raise NotImplementedError(
                 "Kimi-K3 PCP currently supports only "

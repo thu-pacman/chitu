@@ -42,6 +42,8 @@ from chitu.ops.triton_ops.quant import (
     blockfp8_weight_dequant_emulated_triton,
     blockfp8_act_quant_triton,
     silu_and_mul_and_blockfp8_act_quant_triton,
+    hadamard_blockfp8_act_quant,
+    hadamard_blockfp8_act_quant_supported,
     mixq_w8a8_gemm_triton,
     mixq_w4a4_gemm_triton,
     blockfp8_index_score_dense_dsv32_triton,

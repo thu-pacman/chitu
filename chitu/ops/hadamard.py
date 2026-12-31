@@ -5,16 +5,22 @@
 import functools
 import torch
 
+from chitu.lazy import make_lazy_op
 from chitu.ops.utils import make_op_dispatcher
 from chitu.utils import is_power_of_two, next_power_of_two
 
 from chitu.optdep import scipy, fast_hadamard_transform
 
 
+@make_lazy_op
 @make_op_dispatcher
 def hadamard_transform(
     x: torch.Tensor, scale: float, impl: str = "auto"
 ) -> torch.Tensor:
+    """Defer the transform for fusion with block-FP8 quantization.
+
+    Use ``eval_lazy`` when the consumer requires a tensor.
+    """
     raise NotImplementedError
 
 
@@ -46,6 +52,8 @@ def get_hadamard_matrix_torch(
 @hadamard_transform.register("torch")
 def hadamard_transform_torch(x: torch.Tensor, scale: float) -> torch.Tensor:
     """Portable fallback for platforms without scipy / fast_hadamard_transform."""
+    if x.is_meta:
+        return x
     dim = x.shape[-1]
     if not is_power_of_two(dim):
         dim_padded = next_power_of_two(dim)
@@ -69,6 +77,8 @@ def get_hadamard_matrix_scipy(
 
 @hadamard_transform.register("scipy", available=bool(scipy))
 def hadamard_transform_scipy(x: torch.Tensor, scale: float) -> torch.Tensor:
+    if x.is_meta:
+        return x
     dim = x.shape[-1]
     if not is_power_of_two(dim):
         dim_padded = next_power_of_two(dim)
@@ -89,6 +99,6 @@ def hadamard_transform_scipy(x: torch.Tensor, scale: float) -> torch.Tensor:
 def hadamard_transform_fast_hadamard_transform(
     x: torch.Tensor, scale: float
 ) -> torch.Tensor:
-    if x.numel() == 0:
+    if x.is_meta or x.numel() == 0:
         return x
     return fast_hadamard_transform.hadamard_transform(x, scale=scale)  # type: ignore

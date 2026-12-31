@@ -147,6 +147,45 @@ def _blockfp8_act_scale_block_size(
     return act_scale_block_size
 
 
+class PreQuantizedBlockFp8Activation:
+    """An FP8 activation plus its block scales, standing in for a BF16 one.
+
+    the RMSNorm that produces a dense linear's input quantizes it in the
+    same kernel and hands the pair to the linear through the linear's normal
+    activation argument. Going through the argument (instead of an extra keyword)
+    means the tensor-parallel wrappers in `chitu.tensor_parallel`, which only
+    post-process the *output*, keep working untouched.
+
+    `linear_blockfp8` unpacks it; anything else that receives one will fail
+    loudly rather than silently treat it as a tensor.
+    """
+
+    __slots__ = ("data", "scale")
+
+    def __init__(self, data: torch.Tensor, scale: torch.Tensor):
+        assert data.dtype == torch.float8_e4m3fn
+        self.data = data
+        self.scale = scale
+
+    @property
+    def dtype(self):
+        return self.data.dtype
+
+    @property
+    def shape(self):
+        return self.data.shape
+
+    @property
+    def device(self):
+        return self.data.device
+
+    def dim(self) -> int:
+        return self.data.dim()
+
+    def size(self, *args):
+        return self.data.size(*args)
+
+
 def linear_blockfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -185,6 +224,12 @@ def linear_blockfp8(
     """
 
     assert weight.element_size() == 1
+
+    if isinstance(x, PreQuantizedBlockFp8Activation):
+        # the producing RMSNorm already emitted the FP8 values and the
+        # scales this GEMM wants.
+        assert x_scale is None
+        x, x_scale = x.data, x.scale
 
     x_shape = x.shape
     if x.dtype in {torch.float16, torch.bfloat16}:
@@ -578,6 +623,30 @@ class Blockfp8LinearMarlinLayout(NativeLayoutMixin, Blockfp8LinearWeightOnly):
     priority=1,
 )
 class Blockfp8LinearDeepGemm(NativeLayoutMixin, Blockfp8Linear):
+    def prequantized_activation_spec(self) -> Optional[dict]:
+        """Recipe for a pre-quantized activation this linear accepts, or None.
+
+        Applicable only when the activation scales are UE8M0 and DeepGEMM's
+        packed UE8M0 layout is selected on the current platform.
+        """
+        if not fp8_hw_instructions_allowed():
+            return None
+        if (
+            blockfp8_act_scale_format(
+                weight_round_scale_to_pow2=self.weight_round_scale_to_pow2,
+                act_round_scale_to_pow2=self.act_round_scale_to_pow2,
+                scale_block_shape=self.scale_block_shape,
+            )
+            is not ActScaleFormat.PACKED_UE8M0
+        ):
+            return None
+        return {
+            "block_size": self.act_scale_block_size,
+            "round_scale_to_pow2": True,
+            "packed_ue8m0": True,
+            "in_features": self.in_features,
+        }
+
     def init_native_layout(self):
         super().init_native_layout()
         self.apply_native_layout(

@@ -70,6 +70,13 @@ class QuantizedLinearBase(QuantizedModuleBase):
     Defines the interface that all quantized linear implementations must follow.
     """
 
+    def prequantized_activation_spec(self) -> Optional[dict]:
+        """Recipe for a pre-quantized activation this linear accepts, or None.
+
+        Override in subclasses that can consume a pre-quantized activation.
+        """
+        return None
+
     def __init__(
         self,
         in_features: int,

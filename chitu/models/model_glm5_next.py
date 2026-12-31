@@ -700,10 +700,10 @@ class AttentionGLM5Next(AttentionGLM52):
             del self.indexer.index_kpool_compress_gate
 
     @override
-    def forward(self, x, freqs_cis, is_mtp=False):
+    def forward(self, x, freqs_cis, is_mtp=False, *, x_quant=None):
         cp = get_cp_context()
         if not cp.step_active or getattr(cp, "layout", "interleaved") == "interleaved":
-            return super().forward(x, freqs_cis, is_mtp=is_mtp)
+            return super().forward(x, freqs_cis, is_mtp=is_mtp, x_quant=x_quant)
 
         # Sparse MLA consumes interleaved local rows. Convert around the layer
         # when the residual stream uses a different CP layout.
@@ -718,7 +718,10 @@ class AttentionGLM5Next(AttentionGLM52):
                 is_decode_stage=False,
             )
         with use_cp_context(interleaved_ctx):
-            out = super().forward(x_interleaved, freqs_cis, is_mtp=is_mtp)
+            # `x_quant` was quantized from `x` in the residual layout; the
+            # all-to-all above hands this rank different rows, so it cannot be
+            # reused. Let the projection quantize `x_interleaved` itself.
+            out = super().forward(x_interleaved, freqs_cis, is_mtp=is_mtp, x_quant=None)
         return from_layout(out, restore_route, cp)
 
     @override

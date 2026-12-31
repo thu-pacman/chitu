@@ -9,6 +9,10 @@ from chitu.ops.triton_ops.quant.blockfp8.convert import (
     silu_and_mul_and_blockfp8_act_quant_triton,
     fp8_e4m3fn_quant_per_tensor_triton,
 )
+from chitu.ops.triton_ops.quant.blockfp8.hadamard_quant import (
+    hadamard_blockfp8_act_quant,
+    hadamard_blockfp8_act_quant_supported,
+)
 from chitu.ops.triton_ops.quant.blockfp8.matmul import (
     blockfp8_gemm_triton,
     weight_only_blockfp8_gemm_triton,
